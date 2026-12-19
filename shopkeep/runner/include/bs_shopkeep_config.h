@@ -22,7 +22,11 @@ extern "C" {
 
 int         bs_shopkeep_config_anchor_dir(char *out_dir, size_t cap);
 int         bs_shopkeep_config_default_file(char *out_path, size_t cap);
+int         bs_shopkeep_config_resolve(const bs_config_paths_t *overrides_or_null,
+                                       bs_config_paths_t *out);
 int         bs_shopkeep_config_load_file(const char *conf_path, bs_config_paths_t *out);
+int         bs_shopkeep_config_save_file(const char *conf_path_or_null,
+                                         const bs_config_paths_t *paths);
 int         bs_shopkeep_config_ensure_dirs(const bs_config_paths_t *paths);
 const char *bs_shopkeep_config_get_dir(const bs_config_paths_t *paths, bs_config_dir_kind_t kind);
 const char *bs_shopkeep_config_dir_key(bs_config_dir_kind_t kind);

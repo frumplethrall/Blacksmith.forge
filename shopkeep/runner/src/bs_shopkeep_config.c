@@ -35,6 +35,14 @@ static const char *const kCfgDefaultSubs[BS_CONFIG_DIR_COUNT] = {
     "", "Patrons", "Runtime", "Logs", "Runners", "Config", "Shelves", "Casts", "SDK", "Cache",
 };
 
+static const char *const kCfgEnvVars[BS_CONFIG_DIR_COUNT][2] = {
+    { "BLACKSMITH_DIR", "BLACKSMITH_APP_DATA_DIR" }, { "BLACKSMITH_PATRONS_DIR", NULL },
+    { "BLACKSMITH_FORGE_DIR", "BLACKSMITH_RUNTIME_DIR" }, { "BLACKSMITH_LOGS_DIR", NULL },
+    { "BLACKSMITH_WINE_DIR", NULL }, { "BLACKSMITH_CONFIG_DIR", NULL },
+    { "BLACKSMITH_SHELVES_DIR", NULL }, { "BLACKSMITH_CASTS_DIR", NULL },
+    { "BLACKSMITH_SDK_DIR", NULL }, { "BLACKSMITH_CACHE_DIR", NULL },
+};
+
 static int cfg_copy_norm(char *dst, size_t cap, const char *src) {
     if (!dst || cap == 0u) return BS_CONFIG_ERR_INVALID;
     dst[0] = '\0';
@@ -168,6 +176,83 @@ int bs_shopkeep_config_load_file(const char *conf_path, bs_config_paths_t *out) 
     uint32_t set_mask = 0u;
     int rc = cfg_load_into(conf_path, out, &set_mask);
     cfg_finalize_defaults(out, set_mask);
+    return rc;
+}
+
+int bs_shopkeep_config_resolve(const bs_config_paths_t *overrides_or_null,
+                               bs_config_paths_t *out) {
+    if (!out) return BS_CONFIG_ERR_INVALID;
+    (void)bs_mem_zero(NULL, out, sizeof(*out));
+    int anchor_rc = bs_shopkeep_config_anchor_dir(out->dirs[BS_CONFIG_DIR_BLACKSMITH], BS_CONFIG_PATH_MAX);
+    (void)bs_shopkeep_config_default_file(out->config_file, sizeof(out->config_file));
+    uint32_t set_mask = 0u;
+    if (out->config_file[0]) (void)cfg_load_into(out->config_file, out, &set_mask);
+    for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
+        const char *ev = bs_os_getenv(kCfgEnvVars[i][0]);
+        if ((!ev || !ev[0]) && kCfgEnvVars[i][1]) ev = bs_os_getenv(kCfgEnvVars[i][1]);
+        if (ev && ev[0] && cfg_copy_norm(out->dirs[i], BS_CONFIG_PATH_MAX, ev) == BS_CONFIG_OK) {
+            set_mask |= BS_CONFIG_CUSTOM_BIT(i);
+        }
+    }
+    if (overrides_or_null) {
+        for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
+            if (overrides_or_null->dirs[i][0] &&
+                cfg_copy_norm(out->dirs[i], BS_CONFIG_PATH_MAX, overrides_or_null->dirs[i]) == BS_CONFIG_OK) {
+                set_mask |= BS_CONFIG_CUSTOM_BIT(i);
+            }
+        }
+    }
+    if (!out->dirs[BS_CONFIG_DIR_BLACKSMITH][0]) return (anchor_rc != BS_CONFIG_OK) ? anchor_rc : BS_CONFIG_ERR_NOENT;
+    cfg_finalize_defaults(out, set_mask);
+    return BS_CONFIG_OK;
+}
+
+static int cfg_write_atomic(const char *path, const bs_config_paths_t *paths) {
+    char buf[8192];
+    int n = snprintf(buf, sizeof(buf), "# Blacksmith Universal Configuration Manager\n");
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return BS_CONFIG_ERR_IO;
+    size_t pos = (size_t)n;
+    for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
+        if (!paths->dirs[i][0] || (i > 0u && (paths->custom_mask & BS_CONFIG_CUSTOM_BIT(i)) == 0u)) continue;
+        int wn = snprintf(buf + pos, sizeof(buf) - pos, "%s = %s\n", kCfgDirSpecs[i].key, paths->dirs[i]);
+        if (wn <= 0 || (size_t)wn >= sizeof(buf) - pos) return BS_CONFIG_ERR_IO;
+        pos += (size_t)wn;
+    }
+    const char *sl = strrchr(path, '/');
+    if (sl && sl > path && (size_t)(sl - path) < BS_CONFIG_PATH_MAX) {
+        char pdir[BS_CONFIG_PATH_MAX];
+        (void)bs_mem_copy(NULL, pdir, sizeof(pdir), path, (size_t)(sl - path));
+        pdir[sl - path] = '\0';
+        (void)bs_os_mkdir_p(pdir);
+    }
+    return (bs_os_write_file_atomic(path, buf, pos) == 0) ? BS_CONFIG_OK : BS_CONFIG_ERR_IO;
+}
+
+int bs_shopkeep_config_save_file(const char *conf_path_or_null, const bs_config_paths_t *paths) {
+    if (!paths || !paths->dirs[BS_CONFIG_DIR_BLACKSMITH][0]) return BS_CONFIG_ERR_INVALID;
+    bs_config_paths_t norm;
+    (void)bs_mem_zero(NULL, &norm, sizeof(norm));
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
+        if (!paths->dirs[i][0]) continue;
+        if (cfg_copy_norm(norm.dirs[i], BS_CONFIG_PATH_MAX, paths->dirs[i]) != BS_CONFIG_OK) return BS_CONFIG_ERR_INVALID;
+        mask |= BS_CONFIG_CUSTOM_BIT(i);
+    }
+    cfg_finalize_defaults(&norm, mask);
+    char target[BS_CONFIG_PATH_MAX];
+    if (conf_path_or_null && conf_path_or_null[0]) {
+        return (cfg_copy_norm(target, sizeof(target), conf_path_or_null) == BS_CONFIG_OK)
+                   ? cfg_write_atomic(target, &norm) : BS_CONFIG_ERR_INVALID;
+    }
+    int rc = bs_shopkeep_config_default_file(target, sizeof(target));
+    if (rc != BS_CONFIG_OK) return rc;
+    rc = cfg_write_atomic(target, &norm);
+    char reloc[BS_CONFIG_PATH_MAX];
+    if (rc == BS_CONFIG_OK &&
+        cfg_join(reloc, sizeof(reloc), norm.dirs[BS_CONFIG_DIR_CONFIG], "blacksmith.conf") == BS_CONFIG_OK &&
+        strcmp(reloc, target) != 0) {
+        (void)cfg_write_atomic(reloc, &norm);
+    }
     return rc;
 }
 
