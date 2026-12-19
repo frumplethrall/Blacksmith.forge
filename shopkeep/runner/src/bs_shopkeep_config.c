@@ -35,6 +35,10 @@ static const char *const kCfgDefaultSubs[BS_CONFIG_DIR_COUNT] = {
     "", "Patrons", "Runtime", "Logs", "Runners", "Config", "Shelves", "Casts", "SDK", "Cache",
 };
 
+static const char *const kCfgShortTags[BS_CONFIG_DIR_COUNT] = {
+    "Blacksmith", "Patrons", "Forge", "Logs", "WINE", "Config", "Shelves", "Casts", "SDK", "Cache",
+};
+
 static const char *const kCfgEnvVars[BS_CONFIG_DIR_COUNT][2] = {
     { "BLACKSMITH_DIR", "BLACKSMITH_APP_DATA_DIR" }, { "BLACKSMITH_PATRONS_DIR", NULL },
     { "BLACKSMITH_FORGE_DIR", "BLACKSMITH_RUNTIME_DIR" }, { "BLACKSMITH_LOGS_DIR", NULL },
@@ -262,6 +266,51 @@ int bs_shopkeep_config_ensure_dirs(const bs_config_paths_t *paths) {
         if (!paths->dirs[i][0]) continue;
         if (bs_os_mkdir_p(paths->dirs[i]) != 0) return BS_CONFIG_ERR_IO;
     }
+    return BS_CONFIG_OK;
+}
+
+static int cfg_is_home_path(const char *norm) {
+    const char *home = bs_os_getenv("HOME");
+    if (!home || !home[0]) return 0;
+    char hnorm[BS_CONFIG_PATH_MAX], priv[BS_CONFIG_PATH_MAX];
+    if (cfg_copy_norm(hnorm, sizeof(hnorm), home) != BS_CONFIG_OK || !hnorm[0]) return 0;
+    if (strcmp(norm, hnorm) == 0) return 1;
+    int pn = snprintf(priv, sizeof(priv), "/private%s", hnorm);
+    return (pn > 0 && (size_t)pn < sizeof(priv) && strcmp(norm, priv) == 0);
+}
+
+int bs_shopkeep_config_format_display(const bs_config_paths_t *paths, const char *abs_path,
+                                      char *out, size_t cap) {
+    if (!out || cap == 0u) return BS_CONFIG_ERR_INVALID;
+    out[0] = '\0';
+    if (!abs_path || !abs_path[0]) return BS_CONFIG_OK;
+    char norm[BS_CONFIG_PATH_MAX];
+    if (cfg_copy_norm(norm, sizeof(norm), abs_path) != BS_CONFIG_OK) return BS_CONFIG_ERR_INVALID;
+    int best = -1;
+    size_t best_len = 0u;
+    if (paths) {
+        for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
+            const char *d = paths->dirs[i];
+            size_t dl = strlen(d);
+            if (dl == 0u || dl <= best_len) continue;
+            if (strncmp(norm, d, dl) == 0 && (norm[dl] == '\0' || norm[dl] == '/')) {
+                best = (int)i;
+                best_len = dl;
+            }
+        }
+    }
+    int n = 0;
+    if (best >= 0 && norm[best_len] == '/') {
+        n = snprintf(out, cap, "%s/%s", kCfgShortTags[best], norm + best_len + 1u);
+    } else if (best >= 0 && (paths->custom_mask & BS_CONFIG_CUSTOM_BIT((uint32_t)best)) == 0u) {
+        n = snprintf(out, cap, "%s", kCfgShortTags[best]);
+    } else if (cfg_is_home_path(norm)) {
+        n = snprintf(out, cap, "~");
+    } else {
+        const char *sl = strrchr(norm, '/');
+        n = (sl && sl[1]) ? snprintf(out, cap, "\xe2\x80\xa6/%s", sl + 1) : snprintf(out, cap, "%s", norm);
+    }
+    if (n < 0 || (size_t)n >= cap) { out[cap - 1u] = '\0'; return BS_CONFIG_ERR_INVALID; }
     return BS_CONFIG_OK;
 }
 
