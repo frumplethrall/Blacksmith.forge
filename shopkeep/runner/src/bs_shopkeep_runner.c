@@ -243,31 +243,6 @@ static void resolve_shelves_dir(const bs_runner_req_t *req, bs_runner_paths_t *p
 }
 
 static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t *p) {
-    if (req->tool_dir && req->tool_dir[0]) {
-        bs_runner_str_copy(p->tool_dir, sizeof(p->tool_dir), req->tool_dir);
-        bs_runner_canonicalize(p->tool_dir, sizeof(p->tool_dir));
-    }
-    if (req->build_dir && req->build_dir[0]) bs_runner_str_copy(p->build_dir, sizeof(p->build_dir), req->build_dir);
-    else if (p->tool_dir[0]) {
-        char b1[512], b2[512], b3[512];
-        (void)bs_runner_join(b1, sizeof(b1), p->tool_dir, "bin");
-        (void)bs_runner_join(b2, sizeof(b2), p->tool_dir, "build");
-        (void)bs_runner_join(b3, sizeof(b3), p->tool_dir, "../build");
-        const char *bc[3] = { b1, b2, b3 };
-        pick_first_dir(p->build_dir, sizeof(p->build_dir), bc, 3u);
-    }
-    bs_runner_canonicalize(p->build_dir, sizeof(p->build_dir));
-
-    if (req->drv_dir && req->drv_dir[0]) bs_runner_str_copy(p->drv_dir, sizeof(p->drv_dir), req->drv_dir);
-    else if (p->build_dir[0]) {
-        char d1[512], d2[512];
-        (void)bs_runner_join(d1, sizeof(d1), p->build_dir, "drv");
-        (void)bs_runner_join(d2, sizeof(d2), p->build_dir, "../wine/drv");
-        const char *dc[2] = { d1, d2 };
-        pick_first_dir(p->drv_dir, sizeof(p->drv_dir), dc, 2u);
-    }
-    bs_runner_canonicalize(p->drv_dir, sizeof(p->drv_dir));
-
     bs_config_paths_t ov;
     (void)bs_mem_zero(NULL, &ov, sizeof(ov));
     if (req->app_data_dir && req->app_data_dir[0]) {
@@ -284,6 +259,36 @@ static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t 
                        bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_BLACKSMITH));
     bs_runner_strip_slashes(p->app_data_dir);
     p->strict_app_root = req->strict_app_root ? 1 : 0;
+
+    if (req->tool_dir && req->tool_dir[0]) {
+        bs_runner_str_copy(p->tool_dir, sizeof(p->tool_dir), req->tool_dir);
+        bs_runner_canonicalize(p->tool_dir, sizeof(p->tool_dir));
+    }
+    if (req->build_dir && req->build_dir[0]) bs_runner_str_copy(p->build_dir, sizeof(p->build_dir), req->build_dir);
+    else {
+        char b1[512], b2[512], b3[512], b4[512];
+        b1[0] = b2[0] = b3[0] = b4[0] = '\0';
+        if (p->tool_dir[0]) {
+            (void)bs_runner_join(b1, sizeof(b1), p->tool_dir, "bin");
+            (void)bs_runner_join(b2, sizeof(b2), p->tool_dir, "build");
+            (void)bs_runner_join(b3, sizeof(b3), p->tool_dir, "../build");
+        }
+        const char *fdir = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_FORGE);
+        if (fdir[0]) (void)bs_runner_join(b4, sizeof(b4), fdir, "bin");
+        const char *bc[4] = { b1, b2, b3, b4 };
+        pick_first_dir(p->build_dir, sizeof(p->build_dir), bc, 4u);
+    }
+    bs_runner_canonicalize(p->build_dir, sizeof(p->build_dir));
+
+    if (req->drv_dir && req->drv_dir[0]) bs_runner_str_copy(p->drv_dir, sizeof(p->drv_dir), req->drv_dir);
+    else if (p->build_dir[0]) {
+        char d1[512], d2[512];
+        (void)bs_runner_join(d1, sizeof(d1), p->build_dir, "drv");
+        (void)bs_runner_join(d2, sizeof(d2), p->build_dir, "../wine/drv");
+        const char *dc[2] = { d1, d2 };
+        pick_first_dir(p->drv_dir, sizeof(p->drv_dir), dc, 2u);
+    }
+    bs_runner_canonicalize(p->drv_dir, sizeof(p->drv_dir));
 
     resolve_shelves_dir(req, p);
     resolve_patrons_dir(req, p);
