@@ -6,6 +6,7 @@
  * ZERO Forge/Core/OS dependencies outside Bellows (Gate A27).
  */
 #include "bs_shopkeep_policy.h"
+#include "bs_shopkeep_config.h"
 
 #include "bs_bellows_lock.h"
 #include "bs_bellows_os.h"
@@ -357,23 +358,12 @@ int bs_shopkeep_policy_pin_at(const bs_shopkeep_policy_t *pol, uint32_t idx,
 int bs_shopkeep_app_data_dir(char *out_dir, size_t cap) {
     if (!out_dir || cap == 0u) return BS_POLICY_ERR_INVALID;
     out_dir[0] = '\0';
-    const char *env_dir = bs_os_getenv("BLACKSMITH_APP_DATA_DIR");
-    if (env_dir && env_dir[0] != '\0') {
-        pol_copy_str(out_dir, cap, env_dir);
-        size_t n = strlen(out_dir);
-        while (n > 1u && out_dir[n - 1u] == '/') out_dir[--n] = '\0';
-        return BS_POLICY_OK;
-    }
-    const char *home = bs_os_getenv("HOME");
-    if (!home || home[0] == '\0') return BS_POLICY_ERR_NOENT;
-    size_t hlen = strlen(home);
-    while (hlen > 1u && home[hlen - 1u] == '/') hlen--;
-    int n = snprintf(out_dir, cap, "%.*s/Library/Application Support/Blacksmith",
-                     (int)hlen, home);
-    if (n <= 0 || (size_t)n >= cap) {
-        out_dir[0] = '\0';
-        return BS_POLICY_ERR_INVALID;
-    }
+    bs_config_paths_t cfg;
+    int rc = bs_shopkeep_config_resolve(NULL, &cfg);
+    if (rc != BS_CONFIG_OK) return (rc == BS_CONFIG_ERR_NOENT) ? BS_POLICY_ERR_NOENT : BS_POLICY_ERR_INVALID;
+    const char *root = bs_shopkeep_config_get_dir(&cfg, BS_CONFIG_DIR_BLACKSMITH);
+    if (!root || !root[0] || strlen(root) >= cap) return BS_POLICY_ERR_INVALID;
+    pol_copy_str(out_dir, cap, root);
     return BS_POLICY_OK;
 }
 
@@ -386,10 +376,11 @@ int bs_shopkeep_policy_resolve_path(const char *build_dir, char *out_path, size_
         return BS_POLICY_OK;
     }
 
-    char app_data[512];
-    if (bs_shopkeep_app_data_dir(app_data, sizeof(app_data)) == BS_POLICY_OK) {
+    bs_config_paths_t cfg;
+    if (bs_shopkeep_config_resolve(NULL, &cfg) == BS_CONFIG_OK) {
         char cand[640];
-        int n = snprintf(cand, sizeof(cand), "%s/Config/patrons.conf", app_data);
+        int n = snprintf(cand, sizeof(cand), "%s/patrons.conf",
+                         bs_shopkeep_config_get_dir(&cfg, BS_CONFIG_DIR_CONFIG));
         bs_os_stat_t st;
         if (n > 0 && (size_t)n < sizeof(cand) && bs_os_stat(cand, &st) == 0 && !st.is_dir) {
             if (bs_os_realpath(cand, out_path, cap) != 0) pol_copy_str(out_path, cap, cand);

@@ -7,7 +7,7 @@
  * Virtual keycodes verified directly against macOS SDK HIToolbox/Events.h.
  */
 #include "bs_shopkeep_hotkeys.h"
-#include "bs_shopkeep_policy.h"
+#include "bs_shopkeep_config.h"
 
 #include "bs_bellows_mem_ops.h"
 #include "bs_bellows_os.h"
@@ -224,9 +224,10 @@ int bs_shopkeep_hotkeys_default_save_path(const char *app_data_dir,
         int n = snprintf(out_path, cap, "%s/Config/hotkeys.conf", app_data_dir);
         return (n > 0 && (size_t)n < cap) ? BS_HOTKEYS_OK : BS_HOTKEYS_ERR_INVALID;
     }
-    char data_root[512];
-    if (bs_shopkeep_app_data_dir(data_root, sizeof(data_root)) == BS_POLICY_OK) {
-        int n = snprintf(out_path, cap, "%s/Config/hotkeys.conf", data_root);
+    bs_config_paths_t cfg;
+    if (bs_shopkeep_config_resolve(NULL, &cfg) == BS_CONFIG_OK) {
+        int n = snprintf(out_path, cap, "%s/hotkeys.conf",
+                         bs_shopkeep_config_get_dir(&cfg, BS_CONFIG_DIR_CONFIG));
         return (n > 0 && (size_t)n < cap) ? BS_HOTKEYS_OK : BS_HOTKEYS_ERR_INVALID;
     }
     return BS_HOTKEYS_ERR_NOENT;
@@ -244,9 +245,10 @@ int bs_shopkeep_hotkeys_resolve_path(const char *app_data_dir,
     if (app_data_dir && app_data_dir[0]) {
         (void)snprintf(cands[1], sizeof(cands[1]), "%s/Config/hotkeys.conf", app_data_dir);
     }
-    char data_root[512];
-    if (bs_shopkeep_app_data_dir(data_root, sizeof(data_root)) == BS_POLICY_OK) {
-        (void)snprintf(cands[2], sizeof(cands[2]), "%s/Config/hotkeys.conf", data_root);
+    bs_config_paths_t cfg;
+    if (bs_shopkeep_config_resolve(NULL, &cfg) == BS_CONFIG_OK) {
+        (void)snprintf(cands[2], sizeof(cands[2]), "%s/hotkeys.conf",
+                       bs_shopkeep_config_get_dir(&cfg, BS_CONFIG_DIR_CONFIG));
     }
 
     for (size_t i = 0u; i < 3u; i++) {

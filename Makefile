@@ -484,10 +484,10 @@ $(OBJ)/bs_shopkeep_host_hud.o: shopkeep/host/src/bs_shopkeep_host_hud.c shopkeep
 $(OBJ)/bs_shopkeep_config.o: shopkeep/runner/src/bs_shopkeep_config.c shopkeep/runner/include/bs_shopkeep_config.h abi/bs_abi_config.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_SHOPKEEP_RUNNER) -c $< -o $@
 
-$(OBJ)/bs_shopkeep_policy.o: shopkeep/runner/src/bs_shopkeep_policy.c shopkeep/runner/include/bs_shopkeep_policy.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
+$(OBJ)/bs_shopkeep_policy.o: shopkeep/runner/src/bs_shopkeep_policy.c shopkeep/runner/include/bs_shopkeep_policy.h shopkeep/runner/include/bs_shopkeep_config.h abi/bs_abi_config.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_SHOPKEEP_RUNNER) -c $< -o $@
 
-$(OBJ)/bs_shopkeep_hotkeys.o: shopkeep/runner/src/bs_shopkeep_hotkeys.c shopkeep/runner/include/bs_shopkeep_hotkeys.h shopkeep/runner/include/bs_shopkeep_policy.h abi/bs_abi_window_types.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
+$(OBJ)/bs_shopkeep_hotkeys.o: shopkeep/runner/src/bs_shopkeep_hotkeys.c shopkeep/runner/include/bs_shopkeep_hotkeys.h shopkeep/runner/include/bs_shopkeep_config.h abi/bs_abi_config.h abi/bs_abi_window_types.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_SHOPKEEP_RUNNER) -c $< -o $@
 
 $(OBJ)/bs_shopkeep_version.o: shopkeep/runner/src/bs_shopkeep_version.c shopkeep/runner/include/bs_shopkeep_version.h abi/bs_abi_version.h bellows/contract/bs_bellows_mem_ops.h | $(OBJ)
