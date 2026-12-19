@@ -58,18 +58,6 @@ LEGACY_STUB_RATCHET: frozenset[str] = frozenset()
 LEGACY_UNWIRED_DYN_RATCHET: frozenset[str] = frozenset()
 
 
-def find_vk_xml():
-    cands = []
-    home = os.path.expanduser("~")
-    cands.extend(sorted(glob.glob(os.path.join(home, "VulkanSDK", "*", "macOS", "share", "vulkan", "registry", "vk.xml")), reverse=True))
-    cands.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "tools", "vk-gl-cts", "external", "vulkan-docs", "src", "xml", "vk.xml")))
-    cands.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "deps", "fex-2611.1", "External", "Vulkan-Headers", "registry", "vk.xml")))
-    for p in cands:
-        if os.path.isfile(p):
-            return p
-    return None
-
-
 def api_ok(elem):
     api = elem.get("api")
     return (not api) or ("vulkan" in api.split(","))
@@ -274,7 +262,7 @@ def main():
         return
 
     root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    vk_xml = find_vk_xml()
+    vk_xml = vk_ext_reg.find_vk_xml()
     if not vk_xml:
         sys.exit("[FAIL] Gate A18: Khronos vk.xml not found (vacuous pass forbidden)!")
 
