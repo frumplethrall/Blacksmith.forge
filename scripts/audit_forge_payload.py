@@ -171,6 +171,7 @@ def check_payload_headers():
         "include/bs_abi_guest_rpc.h",
         "include/bs_abi_version.h",
         "include/bs_abi_config.h",
+        "include/bs_forge_config_contract.h",
         "include/bs_shopkeep_patron_manifest.h",
         "include/bs_shopkeep_policy.h",
         "include/bs_shopkeep_hotkeys.h",

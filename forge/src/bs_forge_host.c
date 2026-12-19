@@ -10,6 +10,7 @@
 #include "bs_core.h"
 #include "bs_forge_window_contract.h"
 #include "bs_forge_audio_contract.h"
+#include "bs_forge_config_contract.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -137,6 +138,18 @@ const struct bs_forge_temper_service_v1 *bs_forge_lookup_temper_v1(const bs_forg
         return NULL;
     }
     return ts;
+}
+
+const struct bs_forge_config_service_v1 *bs_forge_lookup_config_v1(const bs_forge_services_v1_t *svc) {
+    if (!svc || !svc->lookup_service || !svc->host_ctx) return NULL;
+    const bs_forge_config_service_v1_t *cs = (const bs_forge_config_service_v1_t *)svc->lookup_service(
+        svc->host_ctx, BS_FORGE_SERVICE_CONFIG_V1);
+    if (!cs || cs->abi_version != BS_FORGE_CONFIG_CONTRACT_ABI_V1 ||
+        cs->size < (uint32_t)sizeof(bs_forge_config_service_v1_t) ||
+        !cs->paths || !cs->vt) {
+        return NULL;
+    }
+    return cs;
 }
 
 struct bs_nibbler *bs_forge_lookup_nibbler_v1(const bs_forge_services_v1_t *svc) {

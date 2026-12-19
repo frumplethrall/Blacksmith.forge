@@ -228,7 +228,7 @@ SDK_PUB_HDRS   := \
 	forge/contract/bs_forge_polish_contract.h \
 	forge/contract/bs_forge_resource_contract.h \
 	forge/contract/bs_forge_window_contract.h forge/contract/bs_forge_audio_contract.h \
-	forge/contract/bs_forge_temper_contract.h \
+	forge/contract/bs_forge_temper_contract.h forge/contract/bs_forge_config_contract.h \
 	shopkeep/host/include/bs_shopkeep_host.h \
 	shopkeep/runner/include/bs_shopkeep_patron_manifest.h \
 	shopkeep/runner/include/bs_shopkeep_policy.h \
@@ -424,7 +424,7 @@ $(OBJ)/forge_bs_forge_cast_contracts.o: forge/src/bs_forge_cast_contracts.c forg
 $(OBJ)/forge_bs_forge_audio_contracts.o: forge/src/bs_forge_audio_contracts.c forge/contract/bs_forge_audio_contract.h forge/contract/bs_forge_services_contract.h bellows/contract/bs_bellows_audio.h bellows/contract/bs_bellows_mem_ops.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_FORGE) -c $< -o $@
 
-$(OBJ)/forge_bs_forge_host.o: forge/src/bs_forge_host.c forge/src/bs_forge_internal.h forge/src/bs_forge_caps.h forge/include/bs_forge.h forge/contract/bs_forge_services_contract.h forge/contract/bs_forge_runtime_contract.h forge/contract/bs_forge_sync_contract.h forge/contract/bs_forge_display_contract.h forge/contract/bs_forge_polish_contract.h forge/contract/bs_forge_pso_contract.h forge/contract/bs_forge_shader_contract.h forge/contract/bs_forge_resource_contract.h forge/contract/bs_forge_frame_contract.h forge/contract/bs_forge_window_contract.h forge/contract/bs_forge_audio_contract.h bellows/contract/bs_bellows_audio.h abi/bs_abi_window_types.h anvil/contract/bs_anvil.h abi/bs_abi_polish_types.h core/include/bs_core.h core/include/bs_core_abi.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_os.h | $(OBJ)
+$(OBJ)/forge_bs_forge_host.o: forge/src/bs_forge_host.c forge/src/bs_forge_internal.h forge/src/bs_forge_caps.h forge/include/bs_forge.h forge/contract/bs_forge_services_contract.h forge/contract/bs_forge_runtime_contract.h forge/contract/bs_forge_sync_contract.h forge/contract/bs_forge_display_contract.h forge/contract/bs_forge_polish_contract.h forge/contract/bs_forge_pso_contract.h forge/contract/bs_forge_shader_contract.h forge/contract/bs_forge_resource_contract.h forge/contract/bs_forge_frame_contract.h forge/contract/bs_forge_window_contract.h forge/contract/bs_forge_audio_contract.h forge/contract/bs_forge_config_contract.h abi/bs_abi_config.h bellows/contract/bs_bellows_audio.h abi/bs_abi_window_types.h anvil/contract/bs_anvil.h abi/bs_abi_polish_types.h core/include/bs_core.h core/include/bs_core_abi.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_os.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_FORGE) -Ismelter/contract -Ianvil/contract -c $< -o $@
 
 $(OBJ)/forge_%.o: forge/src/%.c forge/src/bs_forge_internal.h forge/src/bs_forge_caps.h forge/include/bs_forge.h forge/contract/bs_forge_services_contract.h forge/contract/bs_forge_sync_contract.h forge/contract/bs_forge_display_contract.h forge/contract/bs_forge_polish_contract.h forge/contract/bs_forge_pso_contract.h forge/contract/bs_forge_shader_contract.h forge/contract/bs_forge_resource_contract.h forge/contract/bs_forge_frame_contract.h anvil/contract/bs_anvil.h abi/bs_abi_polish_types.h core/include/bs_core.h core/include/bs_core_abi.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_os.h | $(OBJ)

@@ -44,6 +44,7 @@ _bs_forge_frame_resolve_v1
 _bs_forge_get_stats
 _bs_forge_list_capabilities
 _bs_forge_lookup_audio_v1
+_bs_forge_lookup_config_v1
 _bs_forge_lookup_display_v1
 _bs_forge_lookup_frame_v1
 _bs_forge_lookup_nibbler_v1

@@ -79,6 +79,7 @@ struct bs_forge_shader_service_v1;
 struct bs_forge_window_service_v1;
 struct bs_forge_audio_service_v1;
 struct bs_forge_temper_service_v1;
+struct bs_forge_config_service_v1;
 
 const struct bs_forge_sync_service_v1     *bs_forge_lookup_sync_v1(const bs_forge_services_v1_t *svc);
 const struct bs_forge_display_service_v1  *bs_forge_lookup_display_v1(const bs_forge_services_v1_t *svc);
@@ -90,6 +91,7 @@ const struct bs_forge_shader_service_v1   *bs_forge_lookup_shader_v1(const bs_fo
 const struct bs_forge_window_service_v1   *bs_forge_lookup_window_v1(const bs_forge_services_v1_t *svc);
 const struct bs_forge_audio_service_v1    *bs_forge_lookup_audio_v1(const bs_forge_services_v1_t *svc);
 const struct bs_forge_temper_service_v1   *bs_forge_lookup_temper_v1(const bs_forge_services_v1_t *svc);
+const struct bs_forge_config_service_v1   *bs_forge_lookup_config_v1(const bs_forge_services_v1_t *svc);
 struct bs_nibbler                         *bs_forge_lookup_nibbler_v1(const bs_forge_services_v1_t *svc);
 
 struct bs_anvil    *bs_forge_frame_create_anvil_v1(
