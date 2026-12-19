@@ -247,6 +247,9 @@ static void test_t3_waitforexitandrun(const char *tmp) {
               "  echo \"INGSO_LINK=$(readlink \"$STEAM_COMPAT_DATA_PATH/.blacksmith-app/dllpath/aarch64-unix/bs_forge_ingress.so\" || echo NONE)\"\n"
               "  echo \"FAKE_NV=${MTLF_FAKE_NV:-}\"\n"
               "  echo \"DATA_DIR=${BS_DATA_DIR:-}\"\n"
+              "  echo \"CFG_FORGE=${BLACKSMITH_FORGE_DIR:-}\"\n"
+              "  echo \"CFG_LOGS=${BLACKSMITH_LOGS_DIR:-}\"\n"
+              "  echo \"CFG_WINE=${BLACKSMITH_WINE_DIR:-}\"\n"
               "  echo \"USER_PASS=${BS_TEST_PASSTHROUGH:-}\"\n"
               "} > \"$T3_DUMP_OUT\"\nexit 42\n");
     CHECK(bs_os_chmod(mock_wine, 0755u) == 0, "chmod mock_wine");
@@ -313,6 +316,9 @@ static void test_t3_waitforexitandrun(const char *tmp) {
               "T3 dllpath aarch64-unix/bs_forge_ingress.so points to canonical build_dir");
         CHECK(strstr(during, "FAKE_NV=1\n") != NULL, "T3 direct MTLF_FAKE_NV=1");
         CHECK(strstr(during, "USER_PASS=DIRECT_OK\n") != NULL, "T3 user env direct passthrough");
+        CHECK(strstr(during, "CFG_FORGE=") != NULL && strstr(during, "/t3_appdata/Runtime\n") != NULL, "T3 BLACKSMITH_FORGE_DIR propagated");
+        CHECK(strstr(during, "CFG_LOGS=") != NULL && strstr(during, "/t3_appdata/Logs\n") != NULL, "T3 BLACKSMITH_LOGS_DIR propagated");
+        CHECK(strstr(during, "CFG_WINE=") != NULL && strstr(during, "/t3_appdata/Runners\n") != NULL, "T3 BLACKSMITH_WINE_DIR propagated");
         bs_mem_host_free(NULL, during);
     }
 

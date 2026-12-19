@@ -38,19 +38,19 @@ static int resolve_dev_flags_path(const char *app_data_dir, int strict_app_root,
         bs_runner_str_copy(out, cap, env_conf);
         return 0;
     }
-    char data_root[512];
-    data_root[0] = '\0';
+    bs_config_paths_t ov, cfg;
+    (void)bs_mem_zero(NULL, &ov, sizeof(ov));
     if (app_data_dir && app_data_dir[0]) {
-        bs_runner_str_copy(data_root, sizeof(data_root), app_data_dir);
-    } else {
-        (void)bs_shopkeep_app_data_dir(data_root, sizeof(data_root));
+        bs_runner_str_copy(ov.dirs[BS_CONFIG_DIR_BLACKSMITH], sizeof(ov.dirs[0]), app_data_dir);
     }
     char c1[560], c2[560];
     c1[0] = '\0';
     c2[0] = '\0';
-    if (data_root[0]) {
-        (void)bs_runner_join(c1, sizeof(c1), data_root, "Config/dev_flags.conf");
-        (void)bs_runner_join(c2, sizeof(c2), data_root, "dev_flags.conf");
+    if (bs_shopkeep_config_resolve(&ov, &cfg) == BS_CONFIG_OK) {
+        const char *cdir = bs_shopkeep_config_get_dir(&cfg, BS_CONFIG_DIR_CONFIG);
+        const char *bdir = bs_shopkeep_config_get_dir(&cfg, BS_CONFIG_DIR_BLACKSMITH);
+        if (cdir[0]) (void)bs_runner_join(c1, sizeof(c1), cdir, "dev_flags.conf");
+        if (bdir[0]) (void)bs_runner_join(c2, sizeof(c2), bdir, "dev_flags.conf");
     }
     (void)strict_app_root;
     const char *cands[2] = { c1, c2 };
@@ -486,9 +486,16 @@ static void build_blacksmith_runtime_env(const bs_runner_paths_t *p, const bs_sh
     }
 
     bs_runner_env_add_default(el, "BLACKSMITH_ISOLATE_OVERLAY", "1");
-    if (p->app_data_dir[0] && p->strict_app_root) {
-        bs_runner_env_add_default(el, "BLACKSMITH_APP_DATA_DIR", p->app_data_dir);
+    if (p->app_data_dir[0]) {
+        bs_runner_env_add_default(el, "BLACKSMITH_DIR", p->app_data_dir);
+        if (p->strict_app_root) bs_runner_env_add_default(el, "BLACKSMITH_APP_DATA_DIR", p->app_data_dir);
     }
+    const char *fdir = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_FORGE);
+    const char *ldir = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_LOGS);
+    const char *wdir = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_WINE);
+    if (fdir[0]) bs_runner_env_add(el, "BLACKSMITH_FORGE_DIR", fdir);
+    if (ldir[0]) bs_runner_env_add(el, "BLACKSMITH_LOGS_DIR", ldir);
+    if (wdir[0]) bs_runner_env_add(el, "BLACKSMITH_WINE_DIR", wdir);
     if (p->patrons_conf[0]) bs_runner_env_add(el, "BLACKSMITH_PATRONS_CONF", p->patrons_conf);
     if (p->patrons_dir[0])  bs_runner_env_add(el, "BLACKSMITH_PATRONS_DIR", p->patrons_dir);
     if (p->casts_dir[0])    bs_runner_env_add(el, "BLACKSMITH_CASTS_DIR", p->casts_dir);
