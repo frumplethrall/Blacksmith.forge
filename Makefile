@@ -201,7 +201,7 @@ BS_MACHO_CUR_VER   := $(BS_ABI_GEN).$(BS_MACHO_F).$(BS_MACHO_P)
 BS_MACHO_COMPAT    := $(BS_ABI_GEN).0.0
 BS_DYLIB_VER_LD := -Wl,-current_version,$(BS_MACHO_CUR_VER) -Wl,-compatibility_version,$(BS_MACHO_COMPAT)
 
-HOST_OBJS      := $(OBJ)/bs_shopkeep_policy.o $(OBJ)/bs_shopkeep_hotkeys.o $(OBJ)/bs_shopkeep_version.o $(OBJ)/bs_shopkeep_patron_manifest.o $(OBJ)/bs_shopkeep_host_hud.o $(OBJ)/bs_shopkeep_host_policy.o $(OBJ)/bs_shopkeep_host_plugin.o $(OBJ)/bs_shopkeep_host_postfx.o $(OBJ)/bs_shopkeep_host.o
+HOST_OBJS      := $(OBJ)/bs_shopkeep_config.o $(OBJ)/bs_shopkeep_policy.o $(OBJ)/bs_shopkeep_hotkeys.o $(OBJ)/bs_shopkeep_version.o $(OBJ)/bs_shopkeep_patron_manifest.o $(OBJ)/bs_shopkeep_host_hud.o $(OBJ)/bs_shopkeep_host_policy.o $(OBJ)/bs_shopkeep_host_plugin.o $(OBJ)/bs_shopkeep_host_postfx.o $(OBJ)/bs_shopkeep_host.o
 LIB_HOST       := $(BUILD)/libbs_host.a
 LIB_HOST_DYLIB := $(BUILD)/blacksmith.bsmith
 SDK_PAYLOAD_DIR := $(BUILD)/sdk-payload
@@ -230,6 +230,7 @@ SDK_PUB_HDRS   := \
 	forge/contract/bs_forge_window_contract.h forge/contract/bs_forge_audio_contract.h \
 	forge/contract/bs_forge_temper_contract.h forge/contract/bs_forge_config_contract.h \
 	shopkeep/host/include/bs_shopkeep_host.h \
+	shopkeep/runner/include/bs_shopkeep_config.h \
 	shopkeep/runner/include/bs_shopkeep_patron_manifest.h \
 	shopkeep/runner/include/bs_shopkeep_policy.h \
 	shopkeep/runner/include/bs_shopkeep_hotkeys.h \
@@ -248,7 +249,7 @@ INGRESS_OBJS := $(OBJ)/bs_shopkeep_gdi_window.o $(OBJ)/bs_shopkeep_ingress.o
 LIB_INGRESS  := $(BUILD)/libbs_ingress.a
 
 # ---- 5c. Shopkeep Pre-Launch Runner, Policy, PE Probe, Reg & Shelf Engine ----
-RUNNER_OBJS         := $(OBJ)/bs_shopkeep_policy.o $(OBJ)/bs_shopkeep_hotkeys.o $(OBJ)/bs_shopkeep_version.o $(OBJ)/bs_shopkeep_patron_manifest.o $(OBJ)/bs_shopkeep_pe_probe.o $(OBJ)/bs_shopkeep_cap_check.o $(OBJ)/bs_shopkeep_shelf_parse.o $(OBJ)/bs_shopkeep_shelf_ops.o $(OBJ)/bs_shopkeep_shelf_patrons.o $(OBJ)/bs_shopkeep_shelf.o $(OBJ)/bs_shopkeep_reg.o $(OBJ)/bs_shopkeep_runner_env.o $(OBJ)/bs_shopkeep_runner_profile.o $(OBJ)/bs_shopkeep_runner_stage.o $(OBJ)/bs_shopkeep_runner.o
+RUNNER_OBJS         := $(OBJ)/bs_shopkeep_config.o $(OBJ)/bs_shopkeep_policy.o $(OBJ)/bs_shopkeep_hotkeys.o $(OBJ)/bs_shopkeep_version.o $(OBJ)/bs_shopkeep_patron_manifest.o $(OBJ)/bs_shopkeep_pe_probe.o $(OBJ)/bs_shopkeep_cap_check.o $(OBJ)/bs_shopkeep_shelf_parse.o $(OBJ)/bs_shopkeep_shelf_ops.o $(OBJ)/bs_shopkeep_shelf_patrons.o $(OBJ)/bs_shopkeep_shelf.o $(OBJ)/bs_shopkeep_reg.o $(OBJ)/bs_shopkeep_runner_env.o $(OBJ)/bs_shopkeep_runner_profile.o $(OBJ)/bs_shopkeep_runner_stage.o $(OBJ)/bs_shopkeep_runner.o
 LIB_SHOPKEEP_RUNNER := $(BUILD)/libbs_shopkeep_runner.a
 RUNNER_CLI          := $(BUILD)/bs_shopkeep_runner
 
@@ -479,6 +480,9 @@ $(WINE_VK_OBJS) $(WINE_EC_VK_OBJS) $(VK_ICD_OBJS): abi/bs_abi_vk_wire.h abi/bs_a
 
 $(OBJ)/bs_shopkeep_host_hud.o: shopkeep/host/src/bs_shopkeep_host_hud.c shopkeep/host/src/bs_shopkeep_host_hud.h abi/bs_abi_version.h forge/contract/bs_forge_display_contract.h window/include/bs_window_overlay.h bellows/contract/bs_bellows_futex.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_os.h core/include/bs_core.h nibbler/contract/bs_nibbler.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) -fvisibility=hidden $(INC_FORGE_HOST) -c $< -o $@
+
+$(OBJ)/bs_shopkeep_config.o: shopkeep/runner/src/bs_shopkeep_config.c shopkeep/runner/include/bs_shopkeep_config.h abi/bs_abi_config.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
+	$(CC) $(CFLAGS_OBJ) $(INC_SHOPKEEP_RUNNER) -c $< -o $@
 
 $(OBJ)/bs_shopkeep_policy.o: shopkeep/runner/src/bs_shopkeep_policy.c shopkeep/runner/include/bs_shopkeep_policy.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_SHOPKEEP_RUNNER) -c $< -o $@
