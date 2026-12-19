@@ -17,6 +17,7 @@
 #include "bs_abi_guest_rpc.h"
 #include "bs_abi_polish_types.h"
 #include "bs_forge_audio_contract.h"
+#include "bs_forge_config_contract.h"
 #include "bs_forge_display_contract.h"
 #include "bs_forge_frame_contract.h"
 #include "bs_forge_pso_contract.h"
@@ -52,6 +53,7 @@ typedef struct recomp_ctx {
     const bs_forge_sync_service_v1_t     *sync;
     const bs_forge_audio_service_v1_t    *audio;
     const bs_forge_temper_service_v1_t   *temper;
+    const bs_forge_config_service_v1_t   *config;
     bs_audio_stream_t                    *audio_stream;
     struct bs_core_cmd_enc               *enc;
     bs_tex_id                             src_tex;
@@ -294,9 +296,19 @@ static int recomp_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
     r->sync   = bs_forge_lookup_sync_v1(svc);
     r->audio  = bs_forge_lookup_audio_v1(svc);
     r->temper = bs_forge_lookup_temper_v1(svc);
+    r->config = bs_forge_lookup_config_v1(svc);
+    char cfg_disp[64];
+    cfg_disp[0] = '\0';
+    int cfg_ok = (r->config && r->config->paths && r->config->vt &&
+                  r->config->vt->get_dir(r->config->ctx, BS_CONFIG_DIR_PATRONS)[0] != '\0' &&
+                  r->config->vt->format_display(
+                      r->config->ctx,
+                      r->config->vt->get_dir(r->config->ctx, BS_CONFIG_DIR_LOGS),
+                      cfg_disp, sizeof(cfg_disp)) == 0 &&
+                  cfg_disp[0] != '\0');
     if (!r->res || !r->shader || !r->shader->smelter || !r->pso ||
         !r->frame || !r->frame->anvil || !r->frame->cmd || !r->frame->vt ||
-        !r->disp || !r->sync || !r->audio || !r->audio->vt ||
+        !r->disp || !r->sync || !r->audio || !r->audio->vt || !cfg_ok ||
         !r->temper || !r->temper->profile || !r->temper->vt ||
         !r->temper->vt->validate_tex_dims(r->temper->temper, BS_TEMPER_TEX_DIM_2D,
                                           RECOMP_TEX_W, RECOMP_TEX_H, 1u) ||

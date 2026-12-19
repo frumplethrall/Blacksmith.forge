@@ -24,6 +24,7 @@
 #include "bs_core_sync_contract.h"
 #include "bs_forge_audio_contract.h"
 #include "bs_forge_binding_contract.h"
+#include "bs_forge_config_contract.h"
 #include "bs_forge_display_contract.h"
 #include "bs_forge_frame_contract.h"
 #include "bs_forge_polish_contract.h"
@@ -343,6 +344,9 @@ int main(void) {
     const bs_forge_temper_service_v1_t   *tsvc  =
         (const bs_forge_temper_service_v1_t *)bs_host_lookup_service(host, BS_FORGE_SERVICE_TEMPER_V1);
     const bs_temper_profile_t            *hprof = bs_host_get_temper_profile(host);
+    const bs_forge_config_service_v1_t   *csvc  =
+        (const bs_forge_config_service_v1_t *)bs_host_lookup_service(host, BS_FORGE_SERVICE_CONFIG_V1);
+    const bs_config_paths_t              *hcfg  = bs_host_get_config_paths(host);
     int sh_rc   = bs_forge_shader_resolve_v1(&fsh);
     int pso_rc  = bs_forge_pso_resolve_v1(&fpso);
     int syn_rc  = bs_forge_sync_resolve_v1(&fsync);
@@ -373,6 +377,10 @@ int main(void) {
                      rsvc && rsvc->res && rsvc->vt &&
                      asvc && asvc->vt &&
                      tsvc && tsvc->temper && tsvc->profile && tsvc->vt && hprof == tsvc->profile &&
+                     csvc && csvc->paths && csvc->vt && hcfg == csvc->paths &&
+                     csvc->abi_version == BS_FORGE_CONFIG_CONTRACT_ABI_V1 &&
+                     csvc->vt->get_paths(csvc->ctx) == hcfg &&
+                     csvc->vt->get_dir(csvc->ctx, BS_CONFIG_DIR_BLACKSMITH)[0] != '\0' &&
                      ftemper.abi_version == BS_FORGE_TEMPER_CONTRACT_ABI_V1 &&
                      tsvc->vt->get_profile == ftemper.get_profile &&
                      tsvc->vt->query_feature == ftemper.query_feature &&
@@ -543,7 +551,7 @@ int main(void) {
                 sh_rc, pso_rc, syn_rc, dsp_rc, pol_rc, res_rc, aud_rc, tmp_rc, null_rc, res_gpu_ok);
         fails++;
     } else {
-        printf("[PASS] T4_FORGE_DOORWAYS: all 10/10 Forge doorways direct A->B verified (0 wrappers, forge_temper + forge_audio + forge_resource GPU roundtrip OK)\n");
+        printf("[PASS] T4_FORGE_DOORWAYS: all 11/11 Forge doorways direct A->B verified (0 wrappers, forge_config + forge_temper + forge_audio + forge_resource GPU roundtrip OK)\n");
     }
 
     fails += run_t5_temper_runtime_fencing(host);
