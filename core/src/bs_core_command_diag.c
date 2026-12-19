@@ -243,6 +243,7 @@ bs_nibbler_t *core_cmd_diag_init_nibbler(const core_cmd_diag_nibbler_cfg_t *cfg,
                                      (!want_capture || cfg->req_mode == BS_NIBBLER_CAPTURE)) ? 1u : 0u;
         nd.capture_dir            = cfg->capture_dir;
         nd.data_dir               = cfg->data_dir;
+        nd.logs_dir               = cfg->logs_dir;
         nd.home_dir               = cfg->home_dir;
         nd.gpu_label              = gpu_label;
         nd.cb                     = cfg->cb;

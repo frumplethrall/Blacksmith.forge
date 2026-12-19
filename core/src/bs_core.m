@@ -30,6 +30,7 @@ typedef struct bs_core_cfg {
     uint32_t    pso_cache_epoch;
     const char *capture_dir;
     const char *data_dir;
+    const char *logs_dir;
     const char *home_dir;
     const char *snap_path;
     uint64_t    snap_frame;
@@ -137,6 +138,7 @@ static void bs_core_load_config(bs_core_t *c, const bs_core_create_info_t *info)
     static const bs_core_str_spec_t kStrSpecs[] = {
         { "BS_NIBBLER_DIR",    "BS_CAPTURE_DIR",      offsetof(bs_core_cfg_t, capture_dir) },
         { "BS_DATA_DIR",       "BLACKSMITH_DATA_DIR", offsetof(bs_core_cfg_t, data_dir)    },
+        { "BLACKSMITH_LOGS_DIR", NULL,                offsetof(bs_core_cfg_t, logs_dir)    },
         { "HOME",              NULL,                  offsetof(bs_core_cfg_t, home_dir)    },
         { "BS_CORE_SNAP_PATH", "MTLF_CORE_SNAP_PATH", offsetof(bs_core_cfg_t, snap_path)   },
     };
@@ -195,6 +197,7 @@ static int core_init_nibbler(bs_core_t *c, const bs_core_create_info_t *info) {
     ncfg.device_name            = (c->device && c->device.name) ? c->device.name.UTF8String : NULL;
     ncfg.capture_dir            = c->cfg.capture_dir;
     ncfg.data_dir               = c->cfg.data_dir;
+    ncfg.logs_dir               = c->cfg.logs_dir;
     ncfg.home_dir               = c->cfg.home_dir;
     ncfg.req_mode               = info ? info->nibbler_mode : 0u;
     ncfg.lag_thresh_override_ms = c->cfg.nibbler_lag_thresh_ms;

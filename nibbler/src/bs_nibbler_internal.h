@@ -250,6 +250,7 @@ struct bs_nibbler {
     void                  *cb_ctx;
     char                   capture_dir[BS_NIB_PATH_CAP];
     char                   data_dir[BS_NIB_PATH_CAP];
+    char                   logs_dir[BS_NIB_PATH_CAP];
     char                   home_dir[BS_NIB_PATH_CAP];
     char                   gpu_label[96];
 

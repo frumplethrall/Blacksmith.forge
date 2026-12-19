@@ -246,6 +246,7 @@ static void nib_apply_create_desc(bs_nibbler_t *nib, const bs_nibbler_create_des
     nib->cb_ctx         = desc->cb_ctx;
     nib_copy_cstr(nib->capture_dir, sizeof(nib->capture_dir), desc->capture_dir);
     nib_copy_cstr(nib->data_dir, sizeof(nib->data_dir), desc->data_dir);
+    nib_copy_cstr(nib->logs_dir, sizeof(nib->logs_dir), desc->logs_dir);
     nib_copy_cstr(nib->home_dir, sizeof(nib->home_dir), desc->home_dir);
     nib_copy_cstr(nib->gpu_label, sizeof(nib->gpu_label), desc->gpu_label);
 }

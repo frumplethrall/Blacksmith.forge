@@ -806,12 +806,21 @@ static void host_autoload_plugins(bs_host_t *h, const bs_host_create_info_t *cfg
         (void)bs_host_load_authority_file(h, conf_path);
     } else if (patrons_dir && patrons_dir[0]) {
         char sib_conf[512];
+        sib_conf[0] = '\0';
         size_t dn = strlen(patrons_dir);
         while (dn > 1u && patrons_dir[dn - 1u] == '/') dn--;
         if (dn + 16u < sizeof(sib_conf)) {
             (void)bs_mem_copy(NULL, sib_conf, sizeof(sib_conf), patrons_dir, dn);
             (void)bs_mem_copy(NULL, sib_conf + dn, sizeof(sib_conf) - dn, "/../patrons.conf", 17u);
             if (bs_os_path_exists(sib_conf)) (void)bs_host_load_authority_file(h, sib_conf);
+        }
+        if (!bs_os_path_exists(sib_conf)) {
+            const char *cdir = bs_shopkeep_config_get_dir(&h->config_paths, BS_CONFIG_DIR_CONFIG);
+            if (cdir && cdir[0] &&
+                snprintf(sib_conf, sizeof(sib_conf), "%s/patrons.conf", cdir) < (int)sizeof(sib_conf) &&
+                bs_os_path_exists(sib_conf)) {
+                (void)bs_host_load_authority_file(h, sib_conf);
+            }
         }
     }
     if (patrons_dir && patrons_dir[0]) {
@@ -855,6 +864,7 @@ static bs_nibbler_t *host_init_nibbler(bs_host_t *h) {
     nd.allow_auto_log         = (!cap_dir && !strict_core) ? 1u : 0u;
     nd.capture_dir            = cap_dir;
     nd.data_dir               = data_dir;
+    nd.logs_dir               = bs_shopkeep_config_get_dir(&h->config_paths, BS_CONFIG_DIR_LOGS);
     nd.home_dir               = home_dir;
     return bs_nibbler_create(&nd);
 }

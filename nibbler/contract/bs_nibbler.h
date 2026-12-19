@@ -161,6 +161,7 @@ typedef struct bs_nibbler_create_desc {
     const char            *gpu_label;              /* Optional GPU name label for session header */
     bs_nibbler_event_cb_t  cb;                     /* Optional E-core event observer callback */
     void                  *cb_ctx;
+    const char            *logs_dir;               /* Optional Universal Config Logs/ root -> <dir>/Nibbler/ */
 } bs_nibbler_create_desc_t;
 
 typedef struct bs_nibbler_frame_sample {

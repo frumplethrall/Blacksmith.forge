@@ -253,6 +253,12 @@ static int nib_resolve_log_path(const bs_nibbler_t *nib, char *out, size_t cap) 
         int n = snprintf(nib_dir, sizeof(nib_dir), "%.*s/Nibbler", (int)dlen, nib->data_dir);
         if (n > 0 && (size_t)n < sizeof(nib_dir) && nib_try_auto_log_dir(nib_dir, ts, out, cap)) return 1;
     }
+    if (nib->logs_dir[0] != '\0') {
+        size_t llen = strlen(nib->logs_dir);
+        while (llen > 1u && nib->logs_dir[llen - 1u] == '/') llen--;
+        int n = snprintf(nib_dir, sizeof(nib_dir), "%.*s/Nibbler", (int)llen, nib->logs_dir);
+        if (n > 0 && (size_t)n < sizeof(nib_dir) && nib_try_auto_log_dir(nib_dir, ts, out, cap)) return 1;
+    }
     char cwd[BS_NIB_PATH_CAP];
     if (bs_os_getcwd(cwd, sizeof(cwd)) == 0 && cwd[0] != '\0') {
         int n = snprintf(nib_dir, sizeof(nib_dir), "%s/Blacksmith/Nibbler", cwd);

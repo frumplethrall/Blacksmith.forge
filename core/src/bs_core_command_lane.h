@@ -56,6 +56,7 @@ typedef struct core_cmd_diag_nibbler_cfg {
     const char           *device_name;
     const char           *capture_dir;
     const char           *data_dir;
+    const char           *logs_dir;
     const char           *home_dir;
     uint32_t              req_mode;
     uint32_t              lag_thresh_override_ms;
