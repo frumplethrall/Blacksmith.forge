@@ -6,6 +6,7 @@
 #ifndef BS_SHOPKEEP_RUNNER_INTERNAL_H
 #define BS_SHOPKEEP_RUNNER_INTERNAL_H
 
+#include "bs_shopkeep_config.h"
 #include "bs_shopkeep_pe_probe.h"
 #include "bs_shopkeep_policy.h"
 #include "bs_shopkeep_reg.h"
@@ -27,6 +28,7 @@ typedef struct bs_runner_paths {
     char tool_dir[512];
     char build_dir[512];
     char drv_dir[512];
+    bs_config_paths_t cfg;
     char app_data_dir[512];
     int  strict_app_root;
     char shelves_dir[512];

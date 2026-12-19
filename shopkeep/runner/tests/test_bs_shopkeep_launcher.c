@@ -257,8 +257,9 @@ static void test_t3_waitforexitandrun(const char *tmp) {
     (void)bs_os_setenv("T3_DUMP_OUT", dump_out, 1);
     (void)bs_os_setenv("BS_TEST_PASSTHROUGH", "DIRECT_OK", 1);
 
-    char pdir[512];
+    char pdir[512], app_data[512];
     snprintf(pdir, sizeof(pdir), "%s/mock_patrons", tmp);
+    snprintf(app_data, sizeof(app_data), "%s/t3_appdata", tmp);
 
     const char *targv[2] = { game_exe, "--fullscreen" };
     bs_runner_req_t req;
@@ -266,6 +267,7 @@ static void test_t3_waitforexitandrun(const char *tmp) {
     req.verb             = BS_RUNNER_VERB_WAITFOREXITANDRUN;
     req.build_dir        = bdir;
     req.drv_dir          = ddir;
+    req.app_data_dir     = app_data;
     req.shelves_dir      = "shopkeep/runner/shelves";
     req.patrons_dir      = pdir;
     req.compat_data_path = compat;
@@ -314,8 +316,12 @@ static void test_t3_waitforexitandrun(const char *tmp) {
         bs_mem_host_free(NULL, during);
     }
 
-    char run_log_p[512];
+    char run_log_p[512], persist_log[512], link_tgt[512];
     snprintf(run_log_p, sizeof(run_log_p), "%s/blacksmith-run.log", compat);
+    snprintf(persist_log, sizeof(persist_log), "%s/Logs/runs/550_blacksmith-run.log", app_data);
+    CHECK(bs_os_path_exists(persist_log) == 1, "T3 persistent run log in Logs/runs/");
+    CHECK(bs_os_readlink(run_log_p, link_tgt, sizeof(link_tgt)) == 0 &&
+          strcmp(link_tgt, persist_log) == 0, "T3 compat run log symlinks to persistent Logs/runs/");
     char *run_log = read_str(run_log_p);
     CHECK(run_log && strstr(run_log, "=== Blacksmith Shopkeep Runner ===") != NULL &&
           strstr(run_log, "app_id=550") != NULL,

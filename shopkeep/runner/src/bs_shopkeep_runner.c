@@ -157,13 +157,12 @@ static void resolve_patrons_dir(const bs_runner_req_t *req, bs_runner_paths_t *p
         return;
     }
 
-    char pd_app[512] = "";
-    if (p->app_data_dir[0]) (void)bs_runner_join(pd_app, sizeof(pd_app), p->app_data_dir, "Patrons");
-    if (p->strict_app_root) {
+    const char *pd_app = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_PATRONS);
+    if (p->strict_app_root || (p->cfg.custom_mask & BS_CONFIG_CUSTOM_BIT(BS_CONFIG_DIR_PATRONS)) != 0u) {
         const char *sc[1] = { pd_app };
         pick_first_dir(p->patrons_dir, sizeof(p->patrons_dir), sc, 1u);
         bs_runner_canonicalize(p->patrons_dir, sizeof(p->patrons_dir));
-        return;
+        if (p->strict_app_root || p->patrons_dir[0]) return;
     }
 
     char pd1[512] = "", pd_sib[512] = "", pd2[512] = "", pd3[512] = "";
@@ -195,8 +194,7 @@ static void resolve_casts_dir(bs_runner_paths_t *p) {
         return;
     }
 
-    char c_app[512] = "";
-    if (p->app_data_dir[0]) (void)bs_runner_join(c_app, sizeof(c_app), p->app_data_dir, "Casts");
+    const char *c_app = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_CASTS);
     if (p->strict_app_root) {
         const char *sc[1] = { c_app };
         pick_first_dir(p->casts_dir, sizeof(p->casts_dir), sc, 1u);
@@ -226,8 +224,7 @@ static void resolve_shelves_dir(const bs_runner_req_t *req, bs_runner_paths_t *p
         bs_runner_canonicalize(p->shelves_dir, sizeof(p->shelves_dir));
         return;
     }
-    char s_app[512] = "";
-    if (p->app_data_dir[0]) (void)bs_runner_join(s_app, sizeof(s_app), p->app_data_dir, "Shelves");
+    const char *s_app = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_SHELVES);
     if (p->strict_app_root) {
         const char *sc[1] = { s_app };
         pick_first_dir(p->shelves_dir, sizeof(p->shelves_dir), sc, 1u);
@@ -271,11 +268,20 @@ static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t 
     }
     bs_runner_canonicalize(p->drv_dir, sizeof(p->drv_dir));
 
+    bs_config_paths_t ov;
+    (void)bs_mem_zero(NULL, &ov, sizeof(ov));
     if (req->app_data_dir && req->app_data_dir[0]) {
-        bs_runner_str_copy(p->app_data_dir, sizeof(p->app_data_dir), req->app_data_dir);
-    } else {
-        (void)bs_shopkeep_app_data_dir(p->app_data_dir, sizeof(p->app_data_dir));
+        bs_runner_str_copy(ov.dirs[BS_CONFIG_DIR_BLACKSMITH], sizeof(ov.dirs[0]), req->app_data_dir);
     }
+    if (req->patrons_dir && req->patrons_dir[0]) {
+        bs_runner_str_copy(ov.dirs[BS_CONFIG_DIR_PATRONS], sizeof(ov.dirs[0]), req->patrons_dir);
+    }
+    if (req->shelves_dir && req->shelves_dir[0]) {
+        bs_runner_str_copy(ov.dirs[BS_CONFIG_DIR_SHELVES], sizeof(ov.dirs[0]), req->shelves_dir);
+    }
+    (void)bs_shopkeep_config_resolve(&ov, &p->cfg);
+    bs_runner_str_copy(p->app_data_dir, sizeof(p->app_data_dir),
+                       bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_BLACKSMITH));
     bs_runner_strip_slashes(p->app_data_dir);
     p->strict_app_root = req->strict_app_root ? 1 : 0;
 
@@ -382,10 +388,9 @@ static int resolve_runner_binaries(bs_runner_paths_t *p, const bs_shelf_plan_t *
     }
 
     char w_app1[512] = "", w_app2[512] = "";
-    if (p->app_data_dir[0]) {
-        (void)bs_runner_join(w_app1, sizeof(w_app1), p->app_data_dir, "Runners/BlacksmithWINE.app");
-        (void)bs_runner_join(w_app2, sizeof(w_app2), p->app_data_dir, "BlacksmithWINE.app");
-    }
+    const char *wine_dir = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_WINE);
+    if (wine_dir && wine_dir[0]) (void)bs_runner_join(w_app1, sizeof(w_app1), wine_dir, "BlacksmithWINE.app");
+    if (p->app_data_dir[0]) (void)bs_runner_join(w_app2, sizeof(w_app2), p->app_data_dir, "BlacksmithWINE.app");
     if (p->strict_app_root) {
         const char *wc[3] = { bs_os_getenv("BLACKSMITH_WINE_APP"), w_app1, w_app2 };
         for (uint32_t i = 0u; i < 3u; i++) {
@@ -449,10 +454,19 @@ static void prepare_run_log(const bs_runner_req_t *req, bs_runner_paths_t *p,
     const char *force_log = bs_os_getenv("BLACKSMITH_RUN_LOG");
     int has_app = (p->app_id[0] && strcmp(p->app_id, "0") != 0) ? 1 : 0;
     if (!has_app && (!force_log || strcmp(force_log, "1") != 0)) return;
-    if (bs_runner_join(p->run_log_path, sizeof(p->run_log_path), p->compat_data, "blacksmith-run.log") != 0) {
-        p->run_log_path[0] = '\0';
-        return;
+    const char *logs_dir = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_LOGS);
+    char compat_link[512] = "";
+    (void)bs_runner_join(compat_link, sizeof(compat_link), p->compat_data, "blacksmith-run.log");
+    if (logs_dir && logs_dir[0]) {
+        char runs_dir[512], fname[128];
+        if (bs_runner_join(runs_dir, sizeof(runs_dir), logs_dir, "runs") == 0 &&
+            snprintf(fname, sizeof(fname), "%s_blacksmith-run.log", p->app_id) < (int)sizeof(fname) &&
+            bs_runner_join(p->run_log_path, sizeof(p->run_log_path), runs_dir, fname) == 0) {
+            (void)bs_os_mkdir_p(runs_dir);
+        }
     }
+    if (!p->run_log_path[0]) bs_runner_str_copy(p->run_log_path, sizeof(p->run_log_path), compat_link);
+    if (!p->run_log_path[0]) return;
 
     const char *tgt = (req->target_argc > 0u && req->target_argv && req->target_argv[0])
                           ? req->target_argv[0]
@@ -490,6 +504,9 @@ static void prepare_run_log(const bs_runner_req_t *req, bs_runner_paths_t *p,
             (void)bs_os_file_write(f, hdr, wlen);
             (void)bs_os_file_close(f);
         }
+    }
+    if (compat_link[0] && strcmp(compat_link, p->run_log_path) != 0) {
+        (void)bs_os_symlink(p->run_log_path, compat_link, 1);
     }
 }
 
@@ -599,15 +616,8 @@ static int prompt_missing_caps_gui(const bs_runner_req_t *req, const bs_runner_p
     char apis[160], missing[320], disabled[320];
     bs_shopkeep_cap_format_csv(cap_res, apis, sizeof(apis),
                                missing, sizeof(missing), disabled, sizeof(disabled));
-    char pdir_fallback[512];
-    pdir_fallback[0] = '\0';
-    if (!p->patrons_dir[0]) {
-        char ad[448];
-        if (bs_shopkeep_app_data_dir(ad, sizeof(ad)) == BS_POLICY_OK) {
-            snprintf(pdir_fallback, sizeof(pdir_fallback), "%s/Patrons", ad);
-        }
-    }
-    const char *pdir = p->patrons_dir[0] ? p->patrons_dir : pdir_fallback;
+    const char *pdir = p->patrons_dir[0] ? p->patrons_dir
+                                         : bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_PATRONS);
     const char *argv[14] = {
         app_bin, "--warn-missing-cap",
         "--game", runner_target_basename(req),
