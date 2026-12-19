@@ -15,6 +15,7 @@
 #ifndef BS_SHOPKEEP_HOST_H
 #define BS_SHOPKEEP_HOST_H
 
+#include "bs_abi_config.h"
 #include "bs_abi_temper.h"
 #include "bs_abi_version.h"
 #include "bs_core.h"
@@ -141,6 +142,7 @@ bs_nibbler_t                 *bs_host_get_nibbler(bs_host_t *host);
 struct bs_anvil              *bs_host_get_anvil(bs_host_t *host);
 const bs_display_metrics_t   *bs_host_get_display_metrics(const bs_host_t *host);
 const bs_temper_profile_t    *bs_host_get_temper_profile(const bs_host_t *host);
+const bs_config_paths_t      *bs_host_get_config_paths(const bs_host_t *host);
 void                         *bs_host_get_uma_pool(const bs_host_t *host, uint32_t *out_bytes);
 int                           bs_host_ensure_uma_pool(bs_host_t *host, uint32_t byte_len);
 int                           bs_host_set_external_uma_pool(bs_host_t *host, void *base, uint32_t byte_len);

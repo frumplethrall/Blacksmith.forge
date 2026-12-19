@@ -96,6 +96,7 @@ _bs_host_ensure_app_loop
 _bs_host_ensure_uma_pool
 _bs_host_fence_callbacks
 _bs_host_get_anvil
+_bs_host_get_config_paths
 _bs_host_get_core
 _bs_host_get_display_metrics
 _bs_host_get_forge

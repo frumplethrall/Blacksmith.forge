@@ -11,6 +11,7 @@
 #include "bs_shopkeep_host_plugin.h"
 #include "bs_shopkeep_host_policy.h"
 #include "bs_shopkeep_host_postfx.h"
+#include "bs_shopkeep_config.h"
 #include "bs_shopkeep_hotkeys.h"
 #include "bs_shopkeep_version.h"
 
@@ -26,6 +27,7 @@
 #include "bs_core_resource_contract.h"
 #include "bs_core_sync_contract.h"
 #include "bs_forge_audio_contract.h"
+#include "bs_forge_config_contract.h"
 #include "bs_forge_frame_contract.h"
 #include "bs_forge_shader_contract.h"
 #include "bs_forge_temper_contract.h"
@@ -89,6 +91,9 @@ struct bs_host {
     bs_host_window_service_v1_t win_svc;
     bs_forge_audio_contract_v1_t audio_vt;
     bs_forge_audio_service_v1_t  audio_svc;
+    bs_config_paths_t            config_paths;
+    bs_forge_config_contract_v1_t config_vt;
+    bs_forge_config_service_v1_t  config_svc;
 
     /* Dynamic Nibbler / HUD hotkeys with live mtime hot-reload */
     bs_lock_t                hotkeys_lock;
@@ -892,6 +897,41 @@ void bs_host_set_active_patron(bs_host_t *h, const char *patron_name,
     host_sync_title_and_hud(h);
 }
 
+static const bs_config_paths_t *host_cfg_get_paths(const void *ctx) {
+    return ctx ? &((const bs_host_t *)ctx)->config_paths : NULL;
+}
+
+static const char *host_cfg_get_dir(const void *ctx, bs_config_dir_kind_t kind) {
+    return ctx ? bs_shopkeep_config_get_dir(&((const bs_host_t *)ctx)->config_paths, kind) : "";
+}
+
+static int host_cfg_format_display(const void *ctx, const char *abs_path, char *out, size_t cap) {
+    const bs_config_paths_t *p = ctx ? &((const bs_host_t *)ctx)->config_paths : NULL;
+    return bs_shopkeep_config_format_display(p, abs_path, out, cap);
+}
+
+static void host_init_config_doorway(bs_host_t *h, const bs_host_create_info_t *cfg) {
+    bs_config_paths_t ov;
+    (void)bs_mem_zero(h->host_mem, &ov, sizeof(ov));
+    if (cfg && cfg->patrons_dir && cfg->patrons_dir[0]) {
+        host_copy_cstr(ov.dirs[BS_CONFIG_DIR_PATRONS], sizeof(ov.dirs[0]), cfg->patrons_dir);
+    }
+    if (cfg && cfg->casts_dir && cfg->casts_dir[0]) {
+        host_copy_cstr(ov.dirs[BS_CONFIG_DIR_CASTS], sizeof(ov.dirs[0]), cfg->casts_dir);
+    }
+    (void)bs_shopkeep_config_resolve(&ov, &h->config_paths);
+    h->config_vt.size           = (uint32_t)sizeof(h->config_vt);
+    h->config_vt.abi_version    = BS_FORGE_CONFIG_CONTRACT_ABI_V1;
+    h->config_vt.get_paths      = host_cfg_get_paths;
+    h->config_vt.get_dir        = host_cfg_get_dir;
+    h->config_vt.format_display = host_cfg_format_display;
+    h->config_svc.size          = (uint32_t)sizeof(h->config_svc);
+    h->config_svc.abi_version   = BS_FORGE_CONFIG_CONTRACT_ABI_V1;
+    h->config_svc.ctx           = h;
+    h->config_svc.paths         = &h->config_paths;
+    h->config_svc.vt            = &h->config_vt;
+}
+
 bs_host_t *bs_host_create(const bs_host_create_info_t *info) {
     bs_host_create_info_t cfg;
     (void)bs_mem_zero(NULL, &cfg, sizeof(cfg));
@@ -930,6 +970,7 @@ bs_host_t *bs_host_create(const bs_host_create_info_t *info) {
     h->disp_metrics.vsync_disabled = cfg.disable_vsync ? 1u : 0u;
     h->disp_metrics.headless       = (cfg.window_mode == BS_HOST_WINDOW_HEADLESS) ? 1u : 0u;
 
+    host_init_config_doorway(h, &cfg);
     h->nibbler = host_init_nibbler(h);
     if (!h->nibbler) goto fail;
 
@@ -953,7 +994,8 @@ bs_host_t *bs_host_create(const bs_host_create_info_t *info) {
     if (bs_forge_register_host_service(h->forge, BS_HOST_SERVICE_WINDOW_V1, &h->win_svc) != BS_FORGE_OK ||
         bs_forge_register_host_service(h->forge, BS_HOST_SERVICE_FRAME_V1, &h->frame_svc) != BS_FORGE_OK ||
         bs_forge_register_host_service(h->forge, BS_FORGE_SERVICE_SHADER_V1, &h->shader_svc) != BS_FORGE_OK ||
-        bs_forge_register_host_service(h->forge, BS_FORGE_SERVICE_AUDIO_V1, &h->audio_svc) != BS_FORGE_OK) {
+        bs_forge_register_host_service(h->forge, BS_FORGE_SERVICE_AUDIO_V1, &h->audio_svc) != BS_FORGE_OK ||
+        bs_forge_register_host_service(h->forge, BS_FORGE_SERVICE_CONFIG_V1, &h->config_svc) != BS_FORGE_OK) {
         goto fail;
     }
     bs_host_postfx_apply_env(
@@ -1366,6 +1408,10 @@ const bs_temper_profile_t *bs_host_get_temper_profile(const bs_host_t *h) {
         (const bs_forge_temper_service_v1_t *)bs_forge_lookup_service(
             h->forge, BS_FORGE_SERVICE_TEMPER_V1);
     return (ts && ts->abi_version == BS_FORGE_TEMPER_CONTRACT_ABI_V1) ? ts->profile : NULL;
+}
+
+const bs_config_paths_t *bs_host_get_config_paths(const bs_host_t *h) {
+    return h ? &h->config_paths : NULL;
 }
 
 int bs_host_set_hotkeys(bs_host_t *h, const bs_window_hotkey_table_t *table) {
