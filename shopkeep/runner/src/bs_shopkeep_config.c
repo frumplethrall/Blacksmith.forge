@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#define BS_CONFIG_FILE_MAX 32768u
+
 typedef struct cfg_dir_spec {
     const char *key;
     const char *label;
@@ -27,6 +29,10 @@ static const cfg_dir_spec_t kCfgDirSpecs[BS_CONFIG_DIR_COUNT] = {
     [BS_CONFIG_DIR_CASTS]      = { "casts_dir",      "Blacksmith Casts Folder"    },
     [BS_CONFIG_DIR_SDK]        = { "sdk_dir",        "Blacksmith SDK Folder"      },
     [BS_CONFIG_DIR_CACHE]      = { "cache_dir",      "Blacksmith Cache Folder"    },
+};
+
+static const char *const kCfgDefaultSubs[BS_CONFIG_DIR_COUNT] = {
+    "", "Patrons", "Runtime", "Logs", "Runners", "Config", "Shelves", "Casts", "SDK", "Cache",
 };
 
 static int cfg_copy_norm(char *dst, size_t cap, const char *src) {
@@ -81,6 +87,88 @@ int bs_shopkeep_config_default_file(char *out_path, size_t cap) {
     char anchor[BS_CONFIG_PATH_MAX];
     int rc = bs_shopkeep_config_anchor_dir(anchor, sizeof(anchor));
     return (rc == BS_CONFIG_OK) ? cfg_join(out_path, cap, anchor, "Config/blacksmith.conf") : rc;
+}
+
+static int cfg_ieq_n(const char *a, size_t n, const char *b) {
+    if (strlen(b) != n) return 0;
+    for (size_t i = 0u; i < n; i++) {
+        char ca = (a[i] >= 'A' && a[i] <= 'Z') ? (char)(a[i] + 32) : a[i];
+        char cb = (b[i] >= 'A' && b[i] <= 'Z') ? (char)(b[i] + 32) : b[i];
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+static void cfg_parse_line(const char *line, size_t llen, bs_config_paths_t *out, uint32_t *mask) {
+    for (size_t i = 0u; i < llen; i++) { if (line[i] == '#') { llen = i; break; } }
+    while (llen > 0u && (line[0] == ' ' || line[0] == '\t' || line[0] == '\r')) { line++; llen--; }
+    while (llen > 0u && (line[llen - 1u] == ' ' || line[llen - 1u] == '\t' || line[llen - 1u] == '\r')) llen--;
+    static const char kEq = '=';
+    const char *eq = (llen > 0u) ? (const char *)bs_mem_find(line, (uint64_t)llen, &kEq, 1u) : NULL;
+    if (!eq) return;
+    size_t klen = (size_t)(eq - line);
+    while (klen > 0u && (line[klen - 1u] == ' ' || line[klen - 1u] == '\t')) klen--;
+    const char *vs = eq + 1;
+    size_t vlen = (size_t)((line + llen) - vs);
+    while (vlen > 0u && (*vs == ' ' || *vs == '\t')) { vs++; vlen--; }
+    if (klen == 0u || vlen == 0u || vlen >= BS_CONFIG_PATH_MAX) return;
+    char vbuf[BS_CONFIG_PATH_MAX];
+    (void)bs_mem_copy(NULL, vbuf, sizeof(vbuf), vs, vlen);
+    vbuf[vlen] = '\0';
+    for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
+        if (cfg_ieq_n(line, klen, kCfgDirSpecs[i].key)) {
+            if (cfg_copy_norm(out->dirs[i], BS_CONFIG_PATH_MAX, vbuf) == BS_CONFIG_OK && out->dirs[i][0]) {
+                *mask |= BS_CONFIG_CUSTOM_BIT(i);
+            }
+            return;
+        }
+    }
+}
+
+static void cfg_finalize_defaults(bs_config_paths_t *out, uint32_t set_mask) {
+    char def_root[BS_CONFIG_PATH_MAX] = "";
+    const char *home = bs_os_getenv("HOME");
+    if (home && home[0]) (void)cfg_join(def_root, sizeof(def_root), home, "Library/Application Support/Blacksmith");
+    const char *root = out->dirs[BS_CONFIG_DIR_BLACKSMITH];
+    uint32_t custom = (def_root[0] && root[0] && strcmp(root, def_root) != 0)
+                          ? BS_CONFIG_CUSTOM_BIT(BS_CONFIG_DIR_BLACKSMITH) : 0u;
+    for (uint32_t i = 1u; i < BS_CONFIG_DIR_COUNT; i++) {
+        char derived[BS_CONFIG_PATH_MAX] = "";
+        if (root[0]) (void)cfg_join(derived, sizeof(derived), root, kCfgDefaultSubs[i]);
+        if ((set_mask & BS_CONFIG_CUSTOM_BIT(i)) == 0u || !out->dirs[i][0]) {
+            (void)cfg_copy_norm(out->dirs[i], BS_CONFIG_PATH_MAX, derived);
+        }
+        if (derived[0] && out->dirs[i][0] && strcmp(out->dirs[i], derived) != 0) custom |= BS_CONFIG_CUSTOM_BIT(i);
+    }
+    out->size = (uint32_t)sizeof(*out);
+    out->abi_version = BS_CONFIG_ABI_V1;
+    out->custom_mask = custom;
+}
+
+static int cfg_load_into(const char *conf_path, bs_config_paths_t *out, uint32_t *set_mask) {
+    if (!conf_path || !conf_path[0]) return BS_CONFIG_ERR_NOENT;
+    size_t len = 0u;
+    char *buf = (char *)bs_os_read_file_alloc(NULL, conf_path, BS_CONFIG_FILE_MAX, &len);
+    if (!buf) return BS_CONFIG_ERR_NOENT;
+    for (size_t pos = 0u; pos < len; ) {
+        size_t s = pos;
+        while (pos < len && buf[pos] != '\n') pos++;
+        cfg_parse_line(buf + s, pos - s, out, set_mask);
+        if (pos < len && buf[pos] == '\n') pos++;
+    }
+    bs_mem_host_free(NULL, buf);
+    return BS_CONFIG_OK;
+}
+
+int bs_shopkeep_config_load_file(const char *conf_path, bs_config_paths_t *out) {
+    if (!out || !conf_path || !conf_path[0]) return BS_CONFIG_ERR_INVALID;
+    (void)bs_mem_zero(NULL, out, sizeof(*out));
+    (void)bs_shopkeep_config_anchor_dir(out->dirs[BS_CONFIG_DIR_BLACKSMITH], BS_CONFIG_PATH_MAX);
+    (void)cfg_copy_norm(out->config_file, sizeof(out->config_file), conf_path);
+    uint32_t set_mask = 0u;
+    int rc = cfg_load_into(conf_path, out, &set_mask);
+    cfg_finalize_defaults(out, set_mask);
+    return rc;
 }
 
 int bs_shopkeep_config_ensure_dirs(const bs_config_paths_t *paths) {
