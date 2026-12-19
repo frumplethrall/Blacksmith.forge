@@ -27,6 +27,14 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
 
+      - name: Fetch upstream Wine 11.23 headers (for wineblacksmith.so)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/wine-11.23.tar.xz \
+            https://dl.winehq.org/wine/source/11.x/wine-11.23.tar.xz
+          mkdir -p /tmp/wine-11.23
+          tar -xJf /tmp/wine-11.23.tar.xz --strip-components=1 -C /tmp/wine-11.23 wine-11.23/include
+
       - name: Install llvm-mingw (for Wine PE ARM64EC/x64/i386 shims)
         run: |
           set -euo pipefail
@@ -37,8 +45,17 @@ jobs:
 
       - name: Build Runtime, SDK Payload, Audit (28 Gates) & Stage Release
         run: |
-          make -j"$(sysctl -n hw.ncpu)" LLVM_MINGW_BIN=/tmp/llvm-mingw/bin all
-          make LLVM_MINGW_BIN=/tmp/llvm-mingw/bin runtime sdk-payload audit release
+          make -j"$(sysctl -n hw.ncpu)" \
+            LLVM_MINGW_BIN=/tmp/llvm-mingw/bin \
+            WINE_SRC_INC=/tmp/wine-11.23/include \
+            WINE_BLD_INC=/tmp/wine-11.23/include \
+            all
+          make \
+            LLVM_MINGW_BIN=/tmp/llvm-mingw/bin \
+            WINE_SRC_INC=/tmp/wine-11.23/include \
+            WINE_BLD_INC=/tmp/wine-11.23/include \
+            RELEASE_DIR="$RUNNER_TEMP/out" \
+            runtime sdk-payload audit release
 
       - name: Publish GitHub Release
         env:

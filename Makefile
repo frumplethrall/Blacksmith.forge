@@ -260,7 +260,7 @@ LIB_MSYNC        := $(BUILD)/libbs_darwin_msync.a
 WINE_SRC_INC     ?= $(firstword $(wildcard $(BS_WORKSPACE_ROOT)/deps/wine-11.23-patched/include $(BS_WORKSPACE_ROOT)/deps/wine-11.23/wine-11.23/include))
 WINE_BLD_INC     ?= $(BS_WORKSPACE_ROOT)/deps/wine-11.23-patched-build/include
 CFLAGS_WINEDRV   := -arch arm64 -O2 -std=c23 -fno-builtin -fPIC -fvisibility=hidden -DWINE_UNIX_LIB -D__WINESRC__ -Wall -Wextra -Werror -MMD -MP \
-                    -I$(WINE_BLD_INC) -I$(WINE_SRC_INC) $(INC_WINEDRV)
+                    $(if $(WINE_BLD_INC),-I$(WINE_BLD_INC)) $(if $(WINE_SRC_INC),-I$(WINE_SRC_INC)) $(INC_WINEDRV)
 WINE_DLL         := $(BUILD)/bs_forge_ingress.dll
 WINE_VK_DLL      := $(BUILD)/vulkan-1.dll
 WINE_EC_DIR      := $(BUILD)/arm64ec
