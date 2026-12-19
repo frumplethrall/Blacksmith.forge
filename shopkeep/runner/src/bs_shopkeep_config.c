@@ -187,19 +187,32 @@ int bs_shopkeep_config_resolve(const bs_config_paths_t *overrides_or_null,
                                bs_config_paths_t *out) {
     if (!out) return BS_CONFIG_ERR_INVALID;
     (void)bs_mem_zero(NULL, out, sizeof(*out));
-    int anchor_rc = bs_shopkeep_config_anchor_dir(out->dirs[BS_CONFIG_DIR_BLACKSMITH], BS_CONFIG_PATH_MAX);
-    (void)bs_shopkeep_config_default_file(out->config_file, sizeof(out->config_file));
+    int isolated = (overrides_or_null && overrides_or_null->config_file[0] != '\0');
+    int anchor_rc = isolated
+        ? BS_CONFIG_OK
+        : bs_shopkeep_config_anchor_dir(out->dirs[BS_CONFIG_DIR_BLACKSMITH], BS_CONFIG_PATH_MAX);
+    if (isolated) {
+        (void)cfg_copy_norm(out->config_file, sizeof(out->config_file), overrides_or_null->config_file);
+        if (overrides_or_null->dirs[BS_CONFIG_DIR_BLACKSMITH][0]) {
+            (void)cfg_copy_norm(out->dirs[BS_CONFIG_DIR_BLACKSMITH], BS_CONFIG_PATH_MAX,
+                                overrides_or_null->dirs[BS_CONFIG_DIR_BLACKSMITH]);
+        }
+    } else {
+        (void)bs_shopkeep_config_default_file(out->config_file, sizeof(out->config_file));
+    }
     uint32_t set_mask = 0u;
     if (out->config_file[0]) (void)cfg_load_into(out->config_file, out, &set_mask);
-    for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
-        const char *ev = bs_os_getenv(kCfgEnvVars[i][0]);
-        if ((!ev || !ev[0]) && kCfgEnvVars[i][1]) ev = bs_os_getenv(kCfgEnvVars[i][1]);
-        if (ev && ev[0] && cfg_copy_norm(out->dirs[i], BS_CONFIG_PATH_MAX, ev) == BS_CONFIG_OK) {
-            set_mask |= BS_CONFIG_CUSTOM_BIT(i);
+    if (!isolated) {
+        for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
+            const char *ev = bs_os_getenv(kCfgEnvVars[i][0]);
+            if ((!ev || !ev[0]) && kCfgEnvVars[i][1]) ev = bs_os_getenv(kCfgEnvVars[i][1]);
+            if (ev && ev[0] && cfg_copy_norm(out->dirs[i], BS_CONFIG_PATH_MAX, ev) == BS_CONFIG_OK) {
+                set_mask |= BS_CONFIG_CUSTOM_BIT(i);
+            }
         }
     }
     if (overrides_or_null) {
-        for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
+        for (uint32_t i = isolated ? 1u : 0u; i < BS_CONFIG_DIR_COUNT; i++) {
             if (overrides_or_null->dirs[i][0] &&
                 cfg_copy_norm(out->dirs[i], BS_CONFIG_PATH_MAX, overrides_or_null->dirs[i]) == BS_CONFIG_OK) {
                 set_mask |= BS_CONFIG_CUSTOM_BIT(i);

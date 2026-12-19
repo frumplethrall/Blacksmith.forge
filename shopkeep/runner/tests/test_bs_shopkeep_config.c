@@ -51,6 +51,15 @@ static void test_defaults_and_save_reload(const char *tmp, const char *home) {
     (void)bs_mem_zero(NULL, &ov, sizeof(ov));
     snprintf(ov.dirs[BS_CONFIG_DIR_LOGS], sizeof(ov.dirs[0]), "%s", ov_l);
     CHECK(bs_shopkeep_config_resolve(&ov, &r) == BS_CONFIG_OK && strcmp(r.dirs[BS_CONFIG_DIR_LOGS], ov_l) == 0, "caller overrides env");
+    char sbox[BS_CONFIG_PATH_MAX], exp_sp[BS_CONFIG_PATH_MAX];
+    snprintf(sbox, sizeof(sbox), "%s/IsolatedBox", tmp);
+    snprintf(exp_sp, sizeof(exp_sp), "%s/Patrons", sbox);
+    (void)bs_mem_zero(NULL, &ov, sizeof(ov));
+    snprintf(ov.config_file, sizeof(ov.config_file), "%s/Config/blacksmith.conf", sbox);
+    snprintf(ov.dirs[BS_CONFIG_DIR_BLACKSMITH], sizeof(ov.dirs[0]), "%s", sbox);
+    CHECK(bs_shopkeep_config_resolve(&ov, &r) == BS_CONFIG_OK &&
+          strcmp(r.dirs[BS_CONFIG_DIR_PATRONS], exp_sp) == 0 &&
+          strcmp(r.dirs[BS_CONFIG_DIR_LOGS], env_l) != 0, "isolated config_file ignores host conf & env");
     clear_cfg_env();
 }
 
