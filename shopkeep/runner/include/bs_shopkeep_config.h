@@ -20,6 +20,9 @@ extern "C" {
 #define BS_CONFIG_ERR_NOENT   (-2)
 #define BS_CONFIG_ERR_IO      (-3)
 
+int         bs_shopkeep_config_anchor_dir(char *out_dir, size_t cap);
+int         bs_shopkeep_config_default_file(char *out_path, size_t cap);
+int         bs_shopkeep_config_ensure_dirs(const bs_config_paths_t *paths);
 const char *bs_shopkeep_config_get_dir(const bs_config_paths_t *paths, bs_config_dir_kind_t kind);
 const char *bs_shopkeep_config_dir_key(bs_config_dir_kind_t kind);
 const char *bs_shopkeep_config_dir_label(bs_config_dir_kind_t kind);
