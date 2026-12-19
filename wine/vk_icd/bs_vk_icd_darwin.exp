@@ -1,0 +1,3 @@
+_vk_icdNegotiateLoaderICDInterfaceVersion
+_vk_icdGetInstanceProcAddr
+_vk_icdGetPhysicalDeviceProcAddr

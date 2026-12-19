@@ -1,0 +1,69 @@
+#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform Ubo {
+    uvec4 u[8];
+} ubo;
+
+layout(set = 0, binding = 1) buffer SrcSsbo {
+    uint s[];
+} src_ssbo;
+
+layout(set = 0, binding = 2) uniform sampler2D u_tex;
+layout(set = 0, binding = 3, rgba8) uniform image2D u_img;
+layout(set = 0, binding = 4) uniform samplerBuffer u_utb;
+layout(set = 0, binding = 5, rgba32ui) uniform uimageBuffer u_stb;
+
+layout(set = 0, binding = 6) buffer OutBuf {
+    uint o[32];
+} out_buf;
+
+void main() {
+    /* UBO in-bounds [0] and OOB [4] */
+    out_buf.o[0] = ubo.u[0].x;
+    out_buf.o[1] = ubo.u[4].x;
+
+    /* SSBO length, in-bounds [0], OOB [16], OOB write & atomic */
+    out_buf.o[2] = uint(src_ssbo.s.length());
+    out_buf.o[3] = src_ssbo.s[0];
+    out_buf.o[4] = src_ssbo.s[16];
+    src_ssbo.s[16] = 0xDEADBEEFu;
+    out_buf.o[5] = atomicAdd(src_ssbo.s[17], 7u);
+    /* Write + atomic to index 0 when null (tests guard_buf isolation when null) */
+    if (src_ssbo.s.length() == 0) {
+        src_ssbo.s[0] = 0xBAD0BEEFu;
+        out_buf.o[6] = atomicAdd(src_ssbo.s[0], 5u);
+    } else {
+        out_buf.o[6] = 0u;
+    }
+
+    /* Sampled image: sample, fetch, querySize */
+    vec4 s_col = texture(u_tex, vec2(0.5, 0.5));
+    vec4 f_col = texelFetch(u_tex, ivec2(0, 0), 0);
+    ivec2 t_sz = textureSize(u_tex, 0);
+    out_buf.o[7]  = floatBitsToUint(s_col.x) | floatBitsToUint(s_col.y) | floatBitsToUint(s_col.z) | floatBitsToUint(s_col.w);
+    out_buf.o[8]  = floatBitsToUint(f_col.x) | floatBitsToUint(f_col.y) | floatBitsToUint(f_col.z) | floatBitsToUint(f_col.w);
+    out_buf.o[9]  = uint(t_sz.x);
+    out_buf.o[10] = uint(t_sz.y);
+
+    /* Storage image: read, querySize, write */
+    vec4 i_col = imageLoad(u_img, ivec2(0, 0));
+    ivec2 i_sz = imageSize(u_img);
+    imageStore(u_img, ivec2(0, 0), vec4(1.0, 0.5, 0.25, 1.0));
+    out_buf.o[11] = floatBitsToUint(i_col.x) | floatBitsToUint(i_col.y) | floatBitsToUint(i_col.z) | floatBitsToUint(i_col.w);
+    out_buf.o[12] = uint(i_sz.x);
+    out_buf.o[13] = uint(i_sz.y);
+
+    /* Uniform texel buffer: fetch, querySize */
+    vec4 ut_col = texelFetch(u_utb, 0);
+    int ut_sz   = textureSize(u_utb);
+    out_buf.o[14] = floatBitsToUint(ut_col.x) | floatBitsToUint(ut_col.y) | floatBitsToUint(ut_col.z) | floatBitsToUint(ut_col.w);
+    out_buf.o[15] = uint(ut_sz);
+
+    /* Storage texel buffer: read, querySize, write */
+    uvec4 st_col = imageLoad(u_stb, 0);
+    int st_sz    = imageSize(u_stb);
+    imageStore(u_stb, 0, uvec4(99u, 88u, 77u, 66u));
+    out_buf.o[16] = st_col.x | st_col.y | st_col.z | st_col.w;
+    out_buf.o[17] = uint(st_sz);
+}

@@ -1,0 +1,58 @@
+name: Build & Publish Blacksmith Forge Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README.md"
+    tags:
+      - 'v*.*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-26
+    steps:
+      - name: Checkout Blacksmith.forge
+        uses: actions/checkout@v4
+
+      - name: Install llvm-mingw (for Wine PE ARM64EC/i386 shims)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/llvm-mingw.tar.xz \
+            https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-macos-universal.tar.xz
+          mkdir -p /tmp/llvm-mingw
+          tar -xJf /tmp/llvm-mingw.tar.xz --strip-components=1 -C /tmp/llvm-mingw
+          echo "/tmp/llvm-mingw/bin" >> "$GITHUB_PATH"
+
+      - name: Build Runtime, SDK Payload, Audit (28 Gates) & Stage Release
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" all
+          make runtime sdk-payload audit release
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER="$(awk '$2=="BS_VER_STRING"{print $3}' abi/bs_abi_version.h | tr -d '"')"
+          TAG="v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "build/release/Blacksmith-Runtime-${VER}.zip" \
+              "build/release/Blacksmith-Forge-SDK-Payload-${VER}.tar.gz" \
+              "build/release/vol.bsmith" \
+              "build/release/blacksmith-source.json" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "build/release/Blacksmith-Runtime-${VER}.zip" \
+              "build/release/Blacksmith-Forge-SDK-Payload-${VER}.tar.gz" \
+              "build/release/vol.bsmith" \
+              "build/release/blacksmith-source.json" \
+              --title "Blacksmith Forge ${TAG}" \
+              --notes "Automated macOS arm64 release for Blacksmith Forge ${VER} (verified across all 28 audit gates)."
+          fi

@@ -1,0 +1,40 @@
+# Build outputs
+/build/
+wine/drv/aarch64-unix/wineblacksmith.so
+a.out
+
+# Compiled artifacts (outside tracked prebuilt PE/SPIR-V fixtures)
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.dSYM/
+*.app/
+*.patron/
+*.dmg
+*.sha256
+
+# Logs & runtime artifacts
+*.log
+*.nibble
+ipcAddonLog.txt
+shadercache.bin
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local agent rules (never publish to git)
+AGENTS.md
+GEMINI.md
+
+# macOS & editor files
+.DS_Store
+._*
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+compile_commands.json

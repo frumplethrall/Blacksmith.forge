@@ -1,0 +1,30 @@
+#!/bin/sh
+# Blacksmith/steam-tool/run
+# Thin Steam compatibility-tool exec shim delegating directly to Shopkeep's
+# Pure-C23 launcher (`bs_shopkeep_runner`). Zero NotProton runner, zero Python.
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+RUNNER_BIN="${BS_SHOPKEEP_RUNNER:-}"
+
+if [ -z "$RUNNER_BIN" ] && [ -r "$SCRIPT_DIR/app-root" ]; then
+    IFS= read -r BS_APP_ROOT < "$SCRIPT_DIR/app-root" || BS_APP_ROOT=""
+    if [ -n "$BS_APP_ROOT" ] && [ -x "$BS_APP_ROOT/bin/bs_shopkeep_runner" ]; then
+        RUNNER_BIN="$BS_APP_ROOT/bin/bs_shopkeep_runner"
+    fi
+fi
+
+if [ -z "$RUNNER_BIN" ] && [ -x "$SCRIPT_DIR/bin/bs_shopkeep_runner" ]; then
+    RUNNER_BIN="$SCRIPT_DIR/bin/bs_shopkeep_runner"
+fi
+
+if [ -z "$RUNNER_BIN" ] && [ -x "$SCRIPT_DIR/../build/bs_shopkeep_runner" ]; then
+    RUNNER_BIN="$SCRIPT_DIR/../build/bs_shopkeep_runner"
+fi
+
+if [ -z "$RUNNER_BIN" ] || [ ! -x "$RUNNER_BIN" ]; then
+    echo "Blacksmith: missing bs_shopkeep_runner (build with 'make all' or reinstall Blacksmith.app)" >&2
+    exit 1
+fi
+
+exec "$RUNNER_BIN" --tool-dir "$SCRIPT_DIR" "$@"

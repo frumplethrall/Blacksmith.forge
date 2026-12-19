@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "notproton-blacksmith-c4"
+    {
+      "install_path" "."
+      "display_name" "Blacksmith C4"
+      "from_oslist" "windows"
+      "to_oslist" "macos"
+    }
+  }
+}

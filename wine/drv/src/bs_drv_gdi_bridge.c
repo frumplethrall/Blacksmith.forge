@@ -1,0 +1,585 @@
+/*
+ * Blacksmith/wine/drv/src/bs_drv_gdi_bridge.c
+ * Sealed Wine 11.23 GDI Window Surface -> Blacksmith Forge ("gdi.v1") bridge.
+ *
+ * Resolves bs_wine_unixlib_ensure_and_dispatch() from bs_forge_ingress.so via
+ * dlopen/dlsym (zero Metal, AppKit, ObjC, or Forge internal headers).
+ * Maintains one stable Forge surface (and native macOS NSWindow) per HWND
+ * across window resizes so Win32 windows resize smoothly without recreation.
+ */
+#include "bs_drv_gdi_bridge.h"
+
+#include "bs_shopkeep_ingress.h"
+#include "bs_wine_abi.h"
+#include "bs_bellows_mem_ops.h"
+
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define BS_DRV_MAX_HWNDS 64u
+
+typedef struct bs_drv_hwnd_slot {
+    uint32_t in_use;
+    HWND     hwnd;
+    uint32_t surface_id;
+    uint32_t surface_refs;
+    uint32_t width;
+    uint32_t height;
+    int32_t  x;
+    int32_t  y;
+    uint32_t visible;
+    uint32_t is_overlay;
+    char     title[256];
+} bs_drv_hwnd_slot_t;
+
+struct bs_window_surface {
+    struct window_surface header;
+    uint32_t              surface_id;
+    uint32_t              is_overlay;
+};
+
+typedef struct bs_drv_bridge_state {
+    pthread_mutex_t                   lock;
+    int                               ingress_checked;
+    bs_wine_unix_dispatch_fn_t        dispatch_fn;
+    bs_wine_set_hw_input_sink_fn_t    set_sink_fn;
+    bs_wine_has_dedicated_waiter_fn_t has_waiter_fn;
+    bs_wine_hw_input_sink_fn_t        pending_sink;
+    int                               trace_state; /* 0=unchecked, 1=disabled, 2=enabled */
+    FILE                             *trace_fp;
+    int                               win_mode_cached;
+    uint32_t                          win_mode;
+    bs_drv_hwnd_slot_t                slots[BS_DRV_MAX_HWNDS];
+} bs_drv_bridge_state_t;
+
+/* Single Wine driver module state (mirrors Wine's process-global user driver) */
+static bs_drv_bridge_state_t g_bridge = {
+    PTHREAD_MUTEX_INITIALIZER, 0, NULL, NULL, NULL, NULL, 0, NULL, 0, 0u, {{0}}
+};
+
+__attribute__((destructor))
+static void drv_bridge_on_unload(void) {
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_wine_set_hw_input_sink_fn_t set_sink = g_bridge.set_sink_fn;
+    g_bridge.pending_sink = NULL;
+    if (g_bridge.trace_fp) {
+        fclose(g_bridge.trace_fp);
+        g_bridge.trace_fp = NULL;
+    }
+    __atomic_store_n(&g_bridge.trace_state, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_bridge.lock);
+    if (set_sink) set_sink(NULL);
+}
+
+static void drv_trace_line(const char *fmt, ...) {
+    int st = __atomic_load_n(&g_bridge.trace_state, __ATOMIC_ACQUIRE);
+    if (st == 1) return;
+    pthread_mutex_lock(&g_bridge.lock);
+    if (g_bridge.trace_state == 0) {
+        const char *path = getenv("P_GDI_TRACE");
+        if (path && path[0]) {
+            g_bridge.trace_fp = fopen(path, "a");
+            if (g_bridge.trace_fp) setvbuf(g_bridge.trace_fp, NULL, _IONBF, 0);
+        }
+        __atomic_store_n(&g_bridge.trace_state, g_bridge.trace_fp ? 2 : 1, __ATOMIC_RELEASE);
+    }
+    if (g_bridge.trace_fp) {
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(g_bridge.trace_fp, fmt, ap);
+        va_end(ap);
+        fputc('\n', g_bridge.trace_fp);
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+}
+
+static uint32_t drv_default_window_mode(void) {
+    if (__atomic_load_n(&g_bridge.win_mode_cached, __ATOMIC_ACQUIRE)) {
+        return __atomic_load_n(&g_bridge.win_mode, __ATOMIC_RELAXED);
+    }
+    const char *hl = getenv("P_GDI_HEADLESS");
+    const char *vk_hl = getenv("MTLF_VK_HEADLESS");
+    uint32_t mode = BS_INGRESS_WINDOW_GDI_ONLY;
+    if ((hl && hl[0] && hl[0] != '0') || (vk_hl && vk_hl[0] && vk_hl[0] != '0')) {
+        mode = BS_INGRESS_WINDOW_HEADLESS;
+    }
+    __atomic_store_n(&g_bridge.win_mode, mode, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bridge.win_mode_cached, 1, __ATOMIC_RELEASE);
+    return mode;
+}
+
+static bs_wine_unix_dispatch_fn_t resolve_ingress_dispatch(void) {
+    pthread_mutex_lock(&g_bridge.lock);
+    if (!g_bridge.ingress_checked) {
+        g_bridge.ingress_checked = 1;
+        void *h = NULL;
+        const char *env_so = getenv("BS_UNIXLIB_PATH");
+        if (env_so && env_so[0]) {
+            h = dlopen(env_so, RTLD_NOLOAD | RTLD_LAZY);
+            if (!h) h = dlopen(env_so, RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!h) h = dlopen("bs_forge_ingress.so", RTLD_NOLOAD | RTLD_LAZY);
+        if (!h) {
+            Dl_info di;
+            if (dladdr((const void *)resolve_ingress_dispatch, &di) && di.dli_fname) {
+                char candidate[1024];
+                const char *slash = strrchr(di.dli_fname, '/');
+                if (slash) {
+                    size_t dir_len = (size_t)(slash - di.dli_fname);
+                    if (dir_len + 32u < sizeof(candidate)) {
+                        (void)bs_mem_copy(NULL, candidate, sizeof(candidate), di.dli_fname, dir_len);
+                        snprintf(candidate + dir_len, sizeof(candidate) - dir_len, "/bs_forge_ingress.so");
+                        h = dlopen(candidate, RTLD_NOW | RTLD_LOCAL);
+                    }
+                }
+            }
+        }
+        if (!h) {
+            const char *dllpath = getenv("WINEDLLPATH");
+            if (dllpath && dllpath[0]) {
+                char copy[2048];
+                snprintf(copy, sizeof(copy), "%s", dllpath);
+                char *saveptr = NULL;
+                for (char *tok = strtok_r(copy, ":", &saveptr); tok && !h; tok = strtok_r(NULL, ":", &saveptr)) {
+                    char cand1[1024], cand2[1024];
+                    snprintf(cand1, sizeof(cand1), "%s/bs_forge_ingress.so", tok);
+                    h = dlopen(cand1, RTLD_NOW | RTLD_LOCAL);
+                    if (!h) {
+                        snprintf(cand2, sizeof(cand2), "%s/aarch64-unix/bs_forge_ingress.so", tok);
+                        h = dlopen(cand2, RTLD_NOW | RTLD_LOCAL);
+                    }
+                }
+            }
+        }
+        if (h) {
+            g_bridge.dispatch_fn   = (bs_wine_unix_dispatch_fn_t)dlsym(h, "bs_wine_unixlib_ensure_and_dispatch");
+            g_bridge.set_sink_fn   = (bs_wine_set_hw_input_sink_fn_t)dlsym(h, "bs_wine_unixlib_set_hw_input_sink");
+            g_bridge.has_waiter_fn = (bs_wine_has_dedicated_waiter_fn_t)dlsym(h, "bs_wine_unixlib_has_dedicated_waiter");
+            if (g_bridge.set_sink_fn && g_bridge.pending_sink) {
+                g_bridge.set_sink_fn(g_bridge.pending_sink);
+            }
+        }
+    }
+    bs_wine_unix_dispatch_fn_t fn = g_bridge.dispatch_fn;
+    pthread_mutex_unlock(&g_bridge.lock);
+    return fn;
+}
+
+static int ingress_call(uint32_t op, void *args) {
+    bs_wine_unix_dispatch_fn_t fn = resolve_ingress_dispatch();
+    if (!fn) return BS_INGRESS_ERR_FAILED;
+    return fn(op, args, drv_default_window_mode());
+}
+
+static bs_drv_hwnd_slot_t *find_hwnd_locked(HWND hwnd) {
+    if (!hwnd) return NULL;
+    for (uint32_t i = 0u; i < BS_DRV_MAX_HWNDS; i++) {
+        if (g_bridge.slots[i].in_use && g_bridge.slots[i].hwnd == hwnd) {
+            return &g_bridge.slots[i];
+        }
+    }
+    return NULL;
+}
+
+static bs_drv_hwnd_slot_t *find_or_alloc_hwnd_locked(HWND hwnd) {
+    bs_drv_hwnd_slot_t *s = find_hwnd_locked(hwnd);
+    if (s) return s;
+    for (uint32_t i = 0u; i < BS_DRV_MAX_HWNDS; i++) {
+        if (!g_bridge.slots[i].in_use) {
+            (void)bs_mem_zero(NULL, &g_bridge.slots[i], sizeof(g_bridge.slots[i]));
+            g_bridge.slots[i].in_use = 1u;
+            g_bridge.slots[i].hwnd   = hwnd;
+            return &g_bridge.slots[i];
+        }
+    }
+    return NULL;
+}
+
+static void utf16_to_utf8(LPCWSTR src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0u) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t out = 0u;
+    for (size_t i = 0u; src[i] != 0; i++) {
+        uint32_t cp = (uint32_t)src[i];
+        if (cp < 0x80u) {
+            if (out + 1u >= dst_cap) break;
+            dst[out++] = (char)cp;
+        } else if (cp < 0x800u) {
+            if (out + 2u >= dst_cap) break;
+            dst[out++] = (char)(0xC0u | (cp >> 6));
+            dst[out++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            if (out + 3u >= dst_cap) break;
+            dst[out++] = (char)(0xE0u | (cp >> 12));
+            dst[out++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            dst[out++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    dst[out] = '\0';
+}
+
+static void bs_surface_set_clip(struct window_surface *surface, const RECT *rects, UINT count) {
+    (void)surface; (void)rects; (void)count;
+}
+
+static BOOL bs_surface_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+                             const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                             const BITMAPINFO *shape_info, const void *shape_bits) {
+    (void)rect; (void)shape_changed; (void)shape_info; (void)shape_bits;
+    if (!window_surface || !color_info || !color_bits) return FALSE;
+    struct bs_window_surface *ws = (struct bs_window_surface *)window_surface;
+    if (ws->surface_id == 0u) return FALSE;
+
+    int32_t raw_w = (int32_t)color_info->bmiHeader.biWidth;
+    int32_t raw_h = (int32_t)color_info->bmiHeader.biHeight;
+    uint32_t w = (raw_w > 0) ? (uint32_t)raw_w : 0u;
+    uint32_t h = (raw_h < 0) ? (uint32_t)(-raw_h) : (uint32_t)raw_h;
+    if (w == 0u || h == 0u) return FALSE;
+
+    uint32_t pitch = w * 4u;
+    if (color_info->bmiHeader.biSizeImage >= pitch * h && h > 0u) {
+        pitch = color_info->bmiHeader.biSizeImage / h;
+    }
+
+    if (ws->is_overlay) {
+        bs_ingress_overlay_upload_bgra_t up;
+        (void)bs_mem_zero(NULL, &up, sizeof(up));
+        up.overlay_id = ws->surface_id;
+        up.width      = w;
+        up.height     = h;
+        up.src_pitch  = pitch;
+        up.bottom_up  = (raw_h > 0) ? 1u : 0u;
+        up.pixels_ptr = (uint64_t)(uintptr_t)color_bits;
+        int rc = ingress_call(BS_INGRESS_OP_OVERLAY_UPLOAD_BGRA, &up);
+        drv_trace_line("OVL_FLUSH id=%u hwnd=%p %ux%u rc=%d",
+                       ws->surface_id, (void *)window_surface->hwnd, w, h, rc);
+        return (rc == BS_INGRESS_OK) ? TRUE : FALSE;
+    }
+
+    bs_ingress_gdi_flush_t fl;
+    (void)bs_mem_zero(NULL, &fl, sizeof(fl));
+    fl.surface_id = ws->surface_id;
+    if (dirty && dirty->right > dirty->left && dirty->bottom > dirty->top) {
+        fl.dirty_left   = (int32_t)dirty->left;
+        fl.dirty_top    = (int32_t)dirty->top;
+        fl.dirty_right  = (int32_t)dirty->right;
+        fl.dirty_bottom = (int32_t)dirty->bottom;
+    }
+    fl.src_width  = w;
+    fl.src_height = h;
+    fl.src_pitch  = pitch;
+    fl.flags      = P_GDI_FLUSH_PRESENT;
+    if (raw_h > 0) fl.flags |= P_GDI_FLUSH_BOTTOM_UP;
+    if (!window_surface->alpha_mask) fl.flags |= P_GDI_FLUSH_OPAQUE_ALPHA;
+    fl.byte_len   = pitch * h;
+    fl.pixels_ptr = (uint64_t)(uintptr_t)color_bits;
+
+    int rc = ingress_call(BS_INGRESS_OP_GDI_FLUSH, &fl);
+    drv_trace_line("FLUSH id=%u hwnd=%p %ux%u dirty=(%d,%d,%d,%d) rc=%d",
+                   ws->surface_id, (void *)window_surface->hwnd, w, h,
+                   fl.dirty_left, fl.dirty_top, fl.dirty_right, fl.dirty_bottom, rc);
+    return (rc == BS_INGRESS_OK) ? TRUE : FALSE;
+}
+
+static void bs_surface_destroy(struct window_surface *window_surface) {
+    if (!window_surface) return;
+    struct bs_window_surface *ws = (struct bs_window_surface *)window_surface;
+    uint32_t destroy_sid = 0u;
+    uint32_t destroy_ovl = 0u;
+
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_drv_hwnd_slot_t *s = find_hwnd_locked(window_surface->hwnd);
+    if (s && s->surface_id == ws->surface_id) {
+        if (s->surface_refs > 0u) s->surface_refs--;
+        if (s->surface_refs == 0u) {
+            destroy_sid = s->surface_id;
+            destroy_ovl = s->is_overlay;
+            s->surface_id = 0u;
+            s->is_overlay = 0u;
+        }
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+
+    if (destroy_sid != 0u) {
+        if (destroy_ovl) {
+            bs_ingress_handle_arg_t ha = { destroy_sid };
+            int rc = ingress_call(BS_INGRESS_OP_OVERLAY_DESTROY, &ha);
+            drv_trace_line("OVL_DESTROY id=%u hwnd=%p rc=%d", destroy_sid, (void *)window_surface->hwnd, rc);
+        } else {
+            bs_ingress_gdi_destroy_t ds = { destroy_sid, 0u };
+            int rc = ingress_call(BS_INGRESS_OP_GDI_DESTROY, &ds);
+            drv_trace_line("DESTROY id=%u hwnd=%p rc=%d", destroy_sid, (void *)window_surface->hwnd, rc);
+        }
+    }
+}
+
+static const struct window_surface_funcs g_bs_surface_funcs = {
+    .size     = sizeof(struct bs_window_surface),
+    .set_clip = bs_surface_set_clip,
+    .flush    = bs_surface_flush,
+    .destroy  = bs_surface_destroy,
+};
+
+BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_rect,
+                                  struct window_surface **surface) {
+    if (!hwnd || !surface_rect || !surface) return FALSE;
+    /* Never spawn a fullscreen native macOS window for Wine's background desktop HWND. */
+    if (hwnd == NtUserGetDesktopWindow()) return FALSE;
+
+    /* Reuse existing driver surface when geometry already matches */
+    if (*surface && (*surface)->funcs == &g_bs_surface_funcs) {
+        return TRUE;
+    }
+
+    int32_t raw_w = (int32_t)(surface_rect->right - surface_rect->left);
+    int32_t raw_h = (int32_t)(surface_rect->bottom - surface_rect->top);
+    uint32_t width  = (raw_w > 0) ? (uint32_t)raw_w : 1u;
+    uint32_t height = (raw_h > 0) ? (uint32_t)raw_h : 1u;
+
+    char bmi_buf[sizeof(BITMAPINFOHEADER) + 256u * sizeof(RGBQUAD)];
+    BITMAPINFO *info = (BITMAPINFO *)bmi_buf;
+    (void)bs_mem_zero(NULL, info, sizeof(bmi_buf));
+    info->bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    info->bmiHeader.biWidth       = (LONG)width;
+    info->bmiHeader.biHeight      = -(LONG)height; /* Top-down BGRA */
+    info->bmiHeader.biPlanes      = 1;
+    info->bmiHeader.biBitCount    = 32;
+    info->bmiHeader.biCompression = BI_RGB;
+    info->bmiHeader.biSizeImage   = width * height * 4u;
+
+    void *bits = NULL;
+    HBITMAP bitmap = NtGdiCreateDIBSection(0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, &bits);
+    if (!bitmap) return FALSE;
+
+    struct window_surface *ws_base = window_surface_create(&g_bs_surface_funcs, hwnd, surface_rect, info, bitmap);
+    if (!ws_base) {
+        NtGdiDeleteObjectApp(bitmap);
+        return FALSE;
+    }
+
+    uint32_t existing_sid = 0u;
+    uint32_t existing_ovl = 0u;
+    char cached_title[256];
+    int32_t cached_x = (int32_t)surface_rect->left;
+    int32_t cached_y = (int32_t)surface_rect->top;
+    uint32_t cached_vis = 1u;
+    cached_title[0] = '\0';
+
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_drv_hwnd_slot_t *s = find_or_alloc_hwnd_locked(hwnd);
+    if (s) {
+        existing_sid = s->surface_id;
+        existing_ovl = s->is_overlay;
+        if (s->title[0]) snprintf(cached_title, sizeof(cached_title), "%s", s->title);
+        if (s->x != 0 || s->y != 0) { cached_x = s->x; cached_y = s->y; }
+        cached_vis = s->visible ? 1u : (drv_default_window_mode() != BS_INGRESS_WINDOW_HEADLESS ? 1u : 0u);
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+
+    uint32_t sid = existing_sid;
+    uint32_t is_ovl = existing_ovl;
+    if (sid != 0u) {
+        if (is_ovl) {
+            bs_ingress_overlay_rect_t rr = { sid, 0u, (float)cached_x, (float)cached_y, (float)width, (float)height };
+            (void)ingress_call(BS_INGRESS_OP_OVERLAY_SET_RECT, &rr);
+        } else {
+            bs_ingress_gdi_resize_t rs = { sid, width, height, 0u };
+            int rc = ingress_call(BS_INGRESS_OP_GDI_RESIZE, &rs);
+            drv_trace_line("RESIZE id=%u hwnd=%p %ux%u rc=%d", sid, (void *)hwnd, width, height, rc);
+        }
+    } else {
+        LONG exstyle = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
+        if (layered && (exstyle & WS_EX_TOPMOST) != 0) {
+            bs_ingress_overlay_create_t ocr;
+            (void)bs_mem_zero(NULL, &ocr, sizeof(ocr));
+            ocr.kind        = BS_INGRESS_OVERLAY_KIND_CPU_BGRA;
+            ocr.anchor      = 8u; /* BS_OVERLAY_ANCHOR_CUSTOM_RECT */
+            ocr.z_order     = 120;
+            ocr.width       = width;
+            ocr.height      = height;
+            ocr.interactive = ((exstyle & WS_EX_TRANSPARENT) == 0) ? 1u : 0u;
+            ocr.name_ptr    = (uint64_t)(uintptr_t)(cached_title[0] ? cached_title : "win32_layered");
+            if (ingress_call(BS_INGRESS_OP_OVERLAY_CREATE, &ocr) == BS_INGRESS_OK && ocr.out_overlay_id != 0u) {
+                sid    = ocr.out_overlay_id;
+                is_ovl = 1u;
+                bs_ingress_overlay_rect_t rr = { sid, 0u, (float)cached_x, (float)cached_y, (float)width, (float)height };
+                (void)ingress_call(BS_INGRESS_OP_OVERLAY_SET_RECT, &rr);
+                drv_trace_line("OVL_CREATE id=%u hwnd=%p %ux%u", sid, (void *)hwnd, width, height);
+            }
+        }
+        if (sid == 0u) {
+            bs_ingress_gdi_create_t cr;
+            (void)bs_mem_zero(NULL, &cr, sizeof(cr));
+            cr.hwnd          = (uint32_t)(uintptr_t)hwnd;
+            cr.width         = width;
+            cr.height        = height;
+            cr.x             = cached_x;
+            cr.y             = cached_y;
+            cr.visible       = cached_vis;
+            cr.native_window = (drv_default_window_mode() != BS_INGRESS_WINDOW_HEADLESS) ? 1u : 0u;
+            if (cached_title[0]) snprintf(cr.title, sizeof(cr.title), "%s", cached_title);
+
+            int rc = ingress_call(BS_INGRESS_OP_GDI_CREATE, &cr);
+            drv_trace_line("CREATE id=%u hwnd=%p %ux%u title='%s' rc=%d",
+                           cr.out_surface_id, (void *)hwnd, width, height, cr.title, rc);
+            if (rc != BS_INGRESS_OK || cr.out_surface_id == 0u) {
+                window_surface_release(ws_base);
+                return FALSE;
+            }
+            sid = cr.out_surface_id;
+        }
+    }
+
+    pthread_mutex_lock(&g_bridge.lock);
+    s = find_or_alloc_hwnd_locked(hwnd);
+    if (s) {
+        s->surface_id = sid;
+        s->is_overlay = is_ovl;
+        s->surface_refs++;
+        s->width  = width;
+        s->height = height;
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+
+    struct bs_window_surface *ws = (struct bs_window_surface *)ws_base;
+    ws->surface_id = sid;
+    ws->is_overlay = is_ovl;
+
+    if (*surface) window_surface_release(*surface);
+    *surface = ws_base;
+    return TRUE;
+}
+
+void bs_drv_set_window_text(HWND hwnd, LPCWSTR text) {
+    if (!hwnd) return;
+    char utf8[256];
+    utf16_to_utf8(text, utf8, sizeof(utf8));
+
+    uint32_t sid = 0u;
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_drv_hwnd_slot_t *s = find_or_alloc_hwnd_locked(hwnd);
+    if (s) {
+        snprintf(s->title, sizeof(s->title), "%s", utf8);
+        sid = s->surface_id;
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+
+    if (sid != 0u) {
+        bs_ingress_gdi_title_t tl;
+        (void)bs_mem_zero(NULL, &tl, sizeof(tl));
+        tl.surface_id = sid;
+        snprintf(tl.title, sizeof(tl.title), "%s", utf8);
+        int rc = ingress_call(BS_INGRESS_OP_GDI_SET_TITLE, &tl);
+        drv_trace_line("TITLE id=%u hwnd=%p title='%s' rc=%d", sid, (void *)hwnd, utf8, rc);
+    }
+}
+
+void bs_drv_window_pos_changed(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                               const struct window_rects *rects, struct window_surface *surface) {
+    (void)insert_after; (void)owner_hint; (void)surface;
+    if (!hwnd || !rects) return;
+
+    int32_t x = (int32_t)rects->visible.left;
+    int32_t y = (int32_t)rects->visible.top;
+    int32_t rw = (int32_t)(rects->visible.right - rects->visible.left);
+    int32_t rh = (int32_t)(rects->visible.bottom - rects->visible.top);
+    uint32_t w = (rw > 0) ? (uint32_t)rw : 1u;
+    uint32_t h = (rh > 0) ? (uint32_t)rh : 1u;
+    uint32_t visible = ((NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0) ? 1u : 0u;
+    if (swp_flags & SWP_HIDEWINDOW) visible = 0u;
+    else if (swp_flags & SWP_SHOWWINDOW) visible = 1u;
+
+    uint32_t sid = 0u, is_ovl = 0u;
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_drv_hwnd_slot_t *s = find_or_alloc_hwnd_locked(hwnd);
+    if (s) {
+        s->x       = x;
+        s->y       = y;
+        s->width   = w;
+        s->height  = h;
+        s->visible = visible;
+        sid        = s->surface_id;
+        is_ovl     = s->is_overlay;
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+
+    if (sid != 0u) {
+        if (is_ovl) {
+            bs_ingress_overlay_rect_t rr = { sid, 0u, (float)x, (float)y, (float)w, (float)h };
+            bs_ingress_overlay_flag_t vf = { sid, visible };
+            (void)ingress_call(BS_INGRESS_OP_OVERLAY_SET_RECT, &rr);
+            (void)ingress_call(BS_INGRESS_OP_OVERLAY_SET_VISIBLE, &vf);
+        } else {
+            bs_ingress_gdi_frame_t fr = { sid, x, y, w, h, visible };
+            int rc = ingress_call(BS_INGRESS_OP_GDI_SET_FRAME, &fr);
+            drv_trace_line("FRAME id=%u hwnd=%p (%d,%d,%ux%u) vis=%u rc=%d",
+                           sid, (void *)hwnd, x, y, w, h, visible, rc);
+        }
+    }
+}
+
+void bs_drv_destroy_window(HWND hwnd) {
+    if (!hwnd) return;
+    uint32_t destroy_sid = 0u, destroy_ovl = 0u;
+
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_drv_hwnd_slot_t *s = find_hwnd_locked(hwnd);
+    if (s) {
+        destroy_sid = s->surface_id;
+        destroy_ovl = s->is_overlay;
+        (void)bs_mem_zero(NULL, s, sizeof(*s));
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+
+    if (destroy_sid != 0u) {
+        if (destroy_ovl) {
+            bs_ingress_handle_arg_t ha = { destroy_sid };
+            int rc = ingress_call(BS_INGRESS_OP_OVERLAY_DESTROY, &ha);
+            drv_trace_line("OVL_DESTROY id=%u hwnd=%p rc=%d", destroy_sid, (void *)hwnd, rc);
+        } else {
+            bs_ingress_gdi_destroy_t ds = { destroy_sid, 0u };
+            int rc = ingress_call(BS_INGRESS_OP_GDI_DESTROY, &ds);
+            drv_trace_line("DESTROY id=%u hwnd=%p rc=%d", destroy_sid, (void *)hwnd, rc);
+        }
+    }
+}
+
+int bs_drv_gdi_has_active_surfaces(void) {
+    int count = 0;
+    pthread_mutex_lock(&g_bridge.lock);
+    for (uint32_t i = 0u; i < BS_DRV_MAX_HWNDS; i++) {
+        if (g_bridge.slots[i].in_use && g_bridge.slots[i].surface_id != 0u) {
+            count = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+    return count;
+}
+
+int bs_drv_gdi_dispatch_ingress(uint32_t op, void *args) {
+    return ingress_call(op, args);
+}
+
+void bs_drv_gdi_register_hw_input_sink(uint32_t (*sink)(const void *cmds, uint32_t count)) {
+    pthread_mutex_lock(&g_bridge.lock);
+    g_bridge.pending_sink = sink;
+    bs_wine_set_hw_input_sink_fn_t set_sink = g_bridge.set_sink_fn;
+    pthread_mutex_unlock(&g_bridge.lock);
+    if (set_sink) {
+        set_sink(sink);
+    } else {
+        (void)resolve_ingress_dispatch();
+    }
+}
+
+int bs_drv_gdi_has_dedicated_waiter(void) {
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_wine_has_dedicated_waiter_fn_t fn = g_bridge.has_waiter_fn;
+    pthread_mutex_unlock(&g_bridge.lock);
+    return fn ? fn() : 0;
+}

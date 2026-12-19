@@ -1,0 +1,26 @@
+/*
+ * Blacksmith/window/src/module.modulemap
+ * Clang module map exposing Blacksmith's sealed C/ObjC window & host-memory headers
+ * to Swift implementation files inside window/src/ (Rev 25 Language Policy).
+ */
+module BsWindowC {
+    header "../../abi/bs_abi_version.h"
+    header "../../abi/bs_abi_window_types.h"
+    header "../../abi/bs_abi_hud_snapshot.h"
+    header "../include/bs_window.h"
+    header "../include/bs_window_overlay.h"
+    header "../include/bs_window_surface.h"
+    header "../../abi/bs_abi_display_state_wire.h"
+    header "bs_window_common.h"
+    header "bs_window_overlay_internal.h"
+    header "bs_window_raw_mouse.h"
+    header "bs_window_gamepad.h"
+    header "bs_window_hud.h"
+    header "../../bellows/contract/bs_bellows_mem_ops.h"
+    header "../../bellows/contract/bs_bellows_lock.h"
+    header "../../bellows/contract/bs_bellows_futex.h"
+    header "../../bellows/contract/bs_bellows_os.h"
+    header "../../bellows/contract/bs_bellows_iosurface.h"
+    header "../../abi/bs_abi_display_metrics.h"
+    export *
+}

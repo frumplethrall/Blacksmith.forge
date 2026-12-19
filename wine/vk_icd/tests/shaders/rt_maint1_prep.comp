@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer InParams {
+    uint64_t rgen_addr;
+    uint64_t rgen_size;
+    uint64_t miss_addr;
+    uint64_t miss_size;
+    uint64_t miss_stride;
+    uint64_t hit_addr;
+    uint64_t hit_size;
+    uint64_t hit_stride;
+    uint64_t call_addr;
+    uint64_t call_size;
+    uint64_t call_stride;
+    uint     width;
+    uint     height;
+    uint     depth;
+    uint     _pad;
+} src;
+
+layout(set = 0, binding = 1, std430) buffer OutInd2 {
+    uint64_t rgen_addr;
+    uint64_t rgen_size;
+    uint64_t miss_addr;
+    uint64_t miss_size;
+    uint64_t miss_stride;
+    uint64_t hit_addr;
+    uint64_t hit_size;
+    uint64_t hit_stride;
+    uint64_t call_addr;
+    uint64_t call_size;
+    uint64_t call_stride;
+    uint     width;
+    uint     height;
+    uint     depth;
+    uint     _pad;
+} dst;
+
+void main() {
+    dst.rgen_addr   = src.rgen_addr;
+    dst.rgen_size   = src.rgen_size;
+    dst.miss_addr   = src.miss_addr;
+    dst.miss_size   = src.miss_size;
+    dst.miss_stride = src.miss_stride;
+    dst.hit_addr    = src.hit_addr;
+    dst.hit_size    = src.hit_size;
+    dst.hit_stride  = src.hit_stride;
+    dst.call_addr   = src.call_addr;
+    dst.call_size   = src.call_size;
+    dst.call_stride = src.call_stride;
+    dst.width       = src.width;
+    dst.height      = src.height;
+    dst.depth       = src.depth;
+}

@@ -1,0 +1,74 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer MutSsbo {
+    uint data[];
+} mut_ssbos[];
+
+layout(set = 0, binding = 0) uniform texture2D      mut_tex2d[];
+layout(set = 0, binding = 0) uniform utextureBuffer mut_utb[];
+layout(set = 0, binding = 0, r32ui) uniform uimageBuffer mut_stb[];
+layout(set = 1, binding = 0) uniform sampler        heap_smps[];
+
+layout(push_constant) uniform PC {
+    uint ssbo_idx;
+    uint tex_idx;
+    uint smp_idx;
+    uint out_idx;
+    uint mode;
+} pc;
+
+void main() {
+    uint out_i = nonuniformEXT(pc.out_idx);
+    if (pc.mode == 0u) {
+        uint s_val = mut_ssbos[nonuniformEXT(pc.ssbo_idx)].data[0];
+        uint s_len = uint(mut_ssbos[nonuniformEXT(pc.ssbo_idx)].data.length());
+        vec4 col   = textureLod(sampler2D(mut_tex2d[nonuniformEXT(pc.tex_idx)],
+                                          heap_smps[nonuniformEXT(pc.smp_idx)]),
+                                vec2(0.5, 0.5), 0.0);
+        uint r8 = uint(col.r * 255.0 + 0.5);
+        uint g8 = uint(col.g * 255.0 + 0.5);
+        uint b8 = uint(col.b * 255.0 + 0.5);
+        mut_ssbos[out_i].data[0] = s_val;
+        mut_ssbos[out_i].data[1] = s_len;
+        mut_ssbos[out_i].data[2] = (r8 << 16) | (g8 << 8) | b8;
+        mut_ssbos[out_i].data[3] = mut_ssbos[nonuniformEXT(pc.ssbo_idx)].data[100u];
+    } else if (pc.mode == 1u) {
+        uint m_val = mut_ssbos[nonuniformEXT(pc.tex_idx)].data[0];
+        uint m_len = uint(mut_ssbos[nonuniformEXT(pc.tex_idx)].data.length());
+        uint n_val = mut_ssbos[nonuniformEXT(pc.ssbo_idx)].data[0];
+        uint n_len = uint(mut_ssbos[nonuniformEXT(pc.ssbo_idx)].data.length());
+        mut_ssbos[out_i].data[0] = m_val;
+        mut_ssbos[out_i].data[1] = m_len;
+        mut_ssbos[out_i].data[2] = n_val;
+        mut_ssbos[out_i].data[3] = n_len;
+    } else {
+        uint utb_i = nonuniformEXT(pc.ssbo_idx);
+        uint stb_i = nonuniformEXT(pc.tex_idx);
+        uint img_i = nonuniformEXT(pc.smp_idx);
+        uvec4 t0   = texelFetch(mut_utb[utb_i], 0);
+        uvec4 t4   = texelFetch(mut_utb[utb_i], 4);
+        uvec4 thi  = texelFetch(mut_utb[utb_i], 5);
+        uvec4 tneg = texelFetch(mut_utb[utb_i], -1);
+        uint  usz  = uint(textureSize(mut_utb[utb_i]));
+        uint  ssz  = uint(imageSize(mut_stb[stb_i]));
+        imageStore(mut_stb[stb_i],  0, uvec4(0x55550001u, 0u, 0u, 0u));
+        imageStore(mut_stb[stb_i], -1, uvec4(0xBAD00001u, 0u, 0u, 0u));
+        imageStore(mut_stb[stb_i],  4, uvec4(0xBAD00002u, 0u, 0u, 0u));
+        uint prev_a = imageAtomicAdd(mut_stb[stb_i],  1, 7u);
+        uint oob_a  = imageAtomicAdd(mut_stb[stb_i], -1, 99u);
+        vec4 oob_x  = texelFetch(mut_tex2d[img_i], ivec2(99, 0), 0);
+        vec4 oob_l  = texelFetch(mut_tex2d[img_i], ivec2(0, 0), 99);
+        mut_ssbos[out_i].data[0] = usz;
+        mut_ssbos[out_i].data[1] = (t0.x << 24) | (t4.x << 16) | (thi.x << 8) | thi.w;
+        mut_ssbos[out_i].data[2] = (tneg.x << 8) | tneg.w;
+        mut_ssbos[out_i].data[3] = ssz;
+        mut_ssbos[out_i].data[4] = prev_a;
+        mut_ssbos[out_i].data[5] = oob_a;
+        mut_ssbos[out_i].data[6] = (oob_x.r != 0.0 || oob_x.g != 0.0 || oob_x.b != 0.0 || oob_x.a != 0.0) ? 1u : 0u;
+        mut_ssbos[out_i].data[7] = (oob_l.r != 0.0 || oob_l.g != 0.0 || oob_l.b != 0.0 || oob_l.a != 0.0) ? 1u : 0u;
+    }
+}

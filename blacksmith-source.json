@@ -1,0 +1,42 @@
+{
+  "schema": "blacksmith.source.v1",
+  "kind": "core",
+  "id": "blacksmith-forge",
+  "name": "Blacksmith Forge (Metal 4 Runtime & Core Payload)",
+  "description": "Core Apple Silicon Metal 4 graphics runtime, shader compiler, render graph, Wine ingress, Casts, and Core SDK binary/header payload.",
+  "owner": "frumplethrall",
+  "repo": "frumplethrall/Blacksmith.forge",
+  "homepage": "https://github.com/frumplethrall/Blacksmith.forge",
+  "version": "0.4.0.0",
+  "abi_gen": 4,
+  "min_sdk_version": "0.4.0.0",
+  "provides": [
+    "core.metal4",
+    "cast.vol"
+  ],
+  "requires": [],
+  "assets": [
+    {
+      "role": "runtime",
+      "filename": "Blacksmith-Runtime-0.4.0.0.zip",
+      "url": "https://github.com/frumplethrall/Blacksmith.forge/releases/latest/download/Blacksmith-Runtime-0.4.0.0.zip",
+      "sha256": "",
+      "bytes": 0
+    },
+    {
+      "role": "sdk_payload",
+      "filename": "Blacksmith-Forge-SDK-Payload-0.4.0.0.tar.gz",
+      "url": "https://github.com/frumplethrall/Blacksmith.forge/releases/latest/download/Blacksmith-Forge-SDK-Payload-0.4.0.0.tar.gz",
+      "sha256": "",
+      "bytes": 0
+    },
+    {
+      "role": "cast",
+      "id": "vol",
+      "filename": "vol.bsmith",
+      "url": "https://github.com/frumplethrall/Blacksmith.forge/releases/latest/download/vol.bsmith",
+      "sha256": "",
+      "bytes": 0
+    }
+  ]
+}

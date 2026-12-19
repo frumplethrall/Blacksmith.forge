@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_EXT_shader_atomic_float2 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer AtomicOut {
+    float dev_f32_add;
+    float dev_f32_min;
+    float dev_f32_max;
+    float dev_f32_min_negz;
+    float dev_f32_max_posz;
+    float dev_f32_min_nan;
+    float sh_f32_add_out;
+    float sh_f32_min_out;
+    float sh_f32_max_out;
+    uint  pad0;
+    float16_t dev_f16_add[2];
+    float16_t dev_f16_min[2];
+    float16_t dev_f16_max[2];
+    float16_t sh_f16_out[4];
+} ssbo;
+
+shared float     s_f32_add;
+shared float     s_f32_min;
+shared float     s_f32_max;
+shared float16_t s_f16_add[2];
+shared float16_t s_f16_min[2];
+shared float16_t s_f16_max[2];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid == 0u) {
+        s_f32_add = 0.0;
+        s_f32_min = 100.0;
+        s_f32_max = -100.0;
+        s_f16_add[0] = float16_t(0.0);
+        s_f16_add[1] = float16_t(0.0);
+        s_f16_min[0] = float16_t(50.0);
+        s_f16_min[1] = float16_t(50.0);
+        s_f16_max[0] = float16_t(-50.0);
+        s_f16_max[1] = float16_t(-50.0);
+    }
+    barrier();
+
+    float v = float(lid + 1u);
+    atomicAdd(ssbo.dev_f32_add, v);
+    atomicMin(ssbo.dev_f32_min, v - 10.0);
+    atomicMax(ssbo.dev_f32_max, v);
+
+    /* Signed-zero ordering (-0.0 < +0.0) and quiet-NaN ignoring */
+    if (lid == 0u) {
+        atomicMin(ssbo.dev_f32_min_negz, -0.0);
+        atomicMax(ssbo.dev_f32_max_posz, +0.0);
+        atomicMin(ssbo.dev_f32_min_nan, uintBitsToFloat(0x7FC00000u));
+    } else if (lid == 1u) {
+        atomicMin(ssbo.dev_f32_min_negz, +0.0);
+        atomicMax(ssbo.dev_f32_max_posz, -0.0);
+        atomicMin(ssbo.dev_f32_min_nan, 3.5);
+    }
+
+    /* Workgroup (shared) f32 atomics */
+    atomicAdd(s_f32_add, 0.5);
+    atomicMin(s_f32_min, v - 16.0);
+    atomicMax(s_f32_max, v * 2.0);
+
+    /* Concurrent even/odd half-word lane f16 atomics in device and shared memory */
+    uint lane = lid & 1u;
+    float16_t hv = float16_t(lane == 0u ? 1.0 : 2.0);
+    atomicAdd(ssbo.dev_f16_add[lane], hv);
+    atomicMin(ssbo.dev_f16_min[lane], float16_t(float(lid) - 5.0));
+    atomicMax(ssbo.dev_f16_max[lane], float16_t(float(lid)));
+    atomicAdd(s_f16_add[lane], hv);
+    atomicMin(s_f16_min[lane], float16_t(float(lid) - 3.0));
+    atomicMax(s_f16_max[lane], float16_t(float(lid) + 1.0));
+
+    barrier();
+    if (lid == 0u) {
+        ssbo.sh_f32_add_out = s_f32_add;
+        ssbo.sh_f32_min_out = s_f32_min;
+        ssbo.sh_f32_max_out = s_f32_max;
+        ssbo.sh_f16_out[0]  = s_f16_add[0];
+        ssbo.sh_f16_out[1]  = s_f16_add[1];
+        ssbo.sh_f16_out[2]  = s_f16_min[0];
+        ssbo.sh_f16_out[3]  = s_f16_max[1];
+    }
+}
