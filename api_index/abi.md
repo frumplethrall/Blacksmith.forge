@@ -222,3 +222,14 @@ Single numeric source of truth for Blacksmith's 4-part `M.A.F.P` version (`Matur
 | :--- | :--- | :--- | :--- |
 | `BS_VER_MATURITY` / `BS_VER_ABI` / `BS_VER_FEATURE` / `BS_VER_FIX` / `BS_VER_STRING` / `BS_ABI_GEN` / `BS_ABI_SUPPORT_WINDOW` / `BS_VER_PACK4` / `bs_version_t` / `bs_version_info_t` | `abi/bs_abi_version.h` | Pure-C23 single-source 4-part `M.A.F.P` constants, Mach-O `BS_ABI_GEN`, 2-gen support window, 8/8/8/8 packer, and runtime version PODs. | Hardcoding `"1.0.0"` / `"Blacksmith C4"` version strings across Makefiles, headers, HUD, or apps. |
 | `bs_version_compat_t` / `BS_VER_COMPAT_OK` / `BS_VER_COMPAT_ERR_INVALID` / `BS_VER_COMPAT_ERR_ABI_SPLIT` / `BS_VER_COMPAT_ERR_FEATURE_MIN` / `bs_version_support_t` / `BS_VER_SUPPORT_ACTIVE` / `BS_VER_SUPPORT_FEATURE_FROZE` / `BS_VER_SUPPORT_EOL_LEGACY` / `BS_VER_SUPPORT_FUTURE` | `abi/bs_abi_version.h` | Pure-C23 ABI compatibility gate status codes (`OK`/`ABI_SPLIT`/`FEATURE_MIN`) and 2-generation maintenance lifecycle states (`ACTIVE`/`FEATURE_FROZE`/`EOL_LEGACY`). | Ad-hoc integer version comparisons or custom lifecycle enums in Shopkeep, Patrons, or apps. |
+
+---
+
+## 12. Universal Configuration Manager Paths (`abi/bs_abi_config.h`)
+
+Header-only canonical folder kinds (`Blacksmith`, `Patrons`, `Forge`, `Logs`, `WINE` + derived subfolders) and resolved `bs_config_paths_t` snapshot shared by Shopkeep, Forge, Patrons, and apps.
+
+| Symbols | Header | Contract | Use instead of |
+| :--- | :--- | :--- | :--- |
+| `BS_CONFIG_ABI_V1` / `BS_CONFIG_PATH_MAX` / `BS_CONFIG_PRIMARY_DIR_COUNT` / `BS_CONFIG_CUSTOM_BIT` / `bs_config_dir_kind_t` / `BS_CONFIG_DIR_BLACKSMITH` / `BS_CONFIG_DIR_PATRONS` / `BS_CONFIG_DIR_FORGE` / `BS_CONFIG_DIR_LOGS` / `BS_CONFIG_DIR_WINE` / `bs_config_paths_t` | `abi/bs_abi_config.h` | Pure-C23 Universal Config ABI version, path length cap, 5 primary folder kinds, custom-override mask macro, and fixed-width resolved path snapshot POD. | Duplicating `HOME + "Library/Application Support/Blacksmith"` joins or ad-hoc folder structs across boxes and Patrons. |
+| `BS_CONFIG_DIR_CONFIG` / `BS_CONFIG_DIR_SHELVES` / `BS_CONFIG_DIR_CASTS` / `BS_CONFIG_DIR_SDK` / `BS_CONFIG_DIR_CACHE` / `BS_CONFIG_DIR_COUNT` | `abi/bs_abi_config.h` | Pure-C23 derived managed folder slot kinds (`Config`, `Shelves`, `Casts`, `SDK`, `Cache`) and total slot count on `bs_config_paths_t`. | Hardcoding `/Config`, `/Shelves`, `/Casts`, `/SDK`, or `/Cache` suffixes outside Universal Configuration Manager. |

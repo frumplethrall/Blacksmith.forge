@@ -213,7 +213,7 @@ SDK_PUB_HDRS   := \
 	abi/bs_abi_handles.h abi/bs_abi_pass_sig.h abi/bs_abi_binding.h abi/bs_abi_formats.h \
 	abi/bs_abi_display_metrics.h abi/bs_abi_display_cmd_wire.h abi/bs_abi_display_state_wire.h \
 	abi/bs_abi_hud_snapshot.h abi/bs_abi_polish_types.h abi/bs_abi_window_types.h abi/bs_abi_gpu_wire.h \
-	abi/bs_abi_ingress_wire.h abi/bs_abi_vk_wire.h abi/bs_abi_patron_services.h abi/bs_abi_temper.h abi/bs_abi_guest_rpc.h abi/bs_abi_version.h \
+	abi/bs_abi_ingress_wire.h abi/bs_abi_vk_wire.h abi/bs_abi_patron_services.h abi/bs_abi_temper.h abi/bs_abi_guest_rpc.h abi/bs_abi_version.h abi/bs_abi_config.h \
 	core/include/bs_core.h core/include/bs_core_abi.h \
 	bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_futex.h bellows/contract/bs_bellows_lock.h \
 	bellows/contract/bs_bellows_hash.h bellows/contract/bs_bellows_iosurface.h bellows/contract/bs_bellows_mem_scratch.h \
