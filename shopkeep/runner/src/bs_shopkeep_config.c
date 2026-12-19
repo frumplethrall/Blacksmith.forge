@@ -314,6 +314,59 @@ int bs_shopkeep_config_format_display(const bs_config_paths_t *paths, const char
     return BS_CONFIG_OK;
 }
 
+static int cfg_is_redact_delim(char c) {
+    return c == '\0' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == ':' || c == '"' || c == '\'' || c == ')' || c == ']' || c == ',' || c == ';';
+}
+
+int bs_shopkeep_config_redact_text(const bs_config_paths_t *paths, const char *text,
+                                   char *out, size_t cap) {
+    if (!out || cap == 0u) return BS_CONFIG_ERR_INVALID;
+    out[0] = '\0';
+    if (!text || !text[0]) return BS_CONFIG_OK;
+    struct { const char *src; size_t slen; const char *dst; } rules[BS_CONFIG_DIR_COUNT + 2u];
+    uint32_t nr = 0u;
+    if (paths) {
+        for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
+            size_t sl = strlen(paths->dirs[i]);
+            if (sl > 0u) rules[nr++] = (typeof(rules[0])){ paths->dirs[i], sl, kCfgShortTags[i] };
+        }
+    }
+    char hnorm[BS_CONFIG_PATH_MAX] = "", hpriv[BS_CONFIG_PATH_MAX] = "";
+    const char *home = bs_os_getenv("HOME");
+    if (home && home[0] && cfg_copy_norm(hnorm, sizeof(hnorm), home) == BS_CONFIG_OK && hnorm[0]) {
+        int pn = snprintf(hpriv, sizeof(hpriv), "/private%s", hnorm);
+        if (pn > 0 && (size_t)pn < sizeof(hpriv)) rules[nr++] = (typeof(rules[0])){ hpriv, (size_t)pn, "~" };
+        rules[nr++] = (typeof(rules[0])){ hnorm, strlen(hnorm), "~" };
+    }
+    for (uint32_t i = 1u; i < nr; i++) {
+        auto cur = rules[i];
+        uint32_t j = i;
+        while (j > 0u && rules[j - 1u].slen < cur.slen) { rules[j] = rules[j - 1u]; j--; }
+        rules[j] = cur;
+    }
+    size_t wp = 0u;
+    for (const char *p = text; *p && wp + 1u < cap; ) {
+        uint32_t m = nr;
+        for (uint32_t i = 0u; i < nr; i++) {
+            if (strncmp(p, rules[i].src, rules[i].slen) == 0 && cfg_is_redact_delim(p[rules[i].slen])) {
+                m = i; break;
+            }
+        }
+        if (m < nr) {
+            size_t dl = strlen(rules[m].dst);
+            if (wp + dl >= cap) dl = cap - 1u - wp;
+            (void)bs_mem_copy(NULL, out + wp, cap - wp, rules[m].dst, dl);
+            wp += dl;
+            p += rules[m].slen;
+        } else {
+            out[wp++] = *p++;
+        }
+    }
+    out[wp] = '\0';
+    return BS_CONFIG_OK;
+}
+
 const char *bs_shopkeep_config_get_dir(const bs_config_paths_t *paths, bs_config_dir_kind_t kind) {
     return (paths && (uint32_t)kind < BS_CONFIG_DIR_COUNT) ? paths->dirs[kind] : "";
 }

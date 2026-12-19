@@ -30,6 +30,8 @@ int         bs_shopkeep_config_save_file(const char *conf_path_or_null,
 int         bs_shopkeep_config_ensure_dirs(const bs_config_paths_t *paths);
 int         bs_shopkeep_config_format_display(const bs_config_paths_t *paths, const char *abs_path,
                                               char *out, size_t cap);
+int         bs_shopkeep_config_redact_text(const bs_config_paths_t *paths, const char *text,
+                                           char *out, size_t cap);
 const char *bs_shopkeep_config_get_dir(const bs_config_paths_t *paths, bs_config_dir_kind_t kind);
 const char *bs_shopkeep_config_dir_key(bs_config_dir_kind_t kind);
 const char *bs_shopkeep_config_dir_label(bs_config_dir_kind_t kind);
