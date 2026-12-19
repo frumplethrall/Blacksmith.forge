@@ -1177,6 +1177,8 @@ test: audit $(TBIN)/core_test_harness.o $(TEST_AIR_OBJS) | $(TBIN)
 	$(TBIN)/test_bs_shopkeep_launcher $(RUNNER_CLI)
 	$(CC) $(CFLAGS_STRICT) $(INC_FORGE_HOST) shopkeep/runner/tests/test_bs_shopkeep_hotkeys.c $(LIB_HOST_DYLIB) -Wl,-rpath,$(CURDIR)/$(BUILD) -o $(TBIN)/test_bs_shopkeep_hotkeys
 	MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_shopkeep_hotkeys
+	$(CC) $(CFLAGS_STRICT) $(INC_FORGE_HOST) shopkeep/runner/tests/test_bs_shopkeep_config.c $(LIB_HOST_DYLIB) -Wl,-rpath,$(CURDIR)/$(BUILD) -o $(TBIN)/test_bs_shopkeep_config
+	MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_shopkeep_config
 	$(CC) $(CFLAGS_STRICT) $(INC_FORGE_HOST) shopkeep/runner/tests/test_bs_shopkeep_version.c $(LIB_HOST_DYLIB) -Wl,-rpath,$(CURDIR)/$(BUILD) -o $(TBIN)/test_bs_shopkeep_version
 	MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_shopkeep_version $(TBIN)/patrons/recomp_demo.patron
 
