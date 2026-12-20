@@ -869,7 +869,15 @@ static void test_t8_cap_check(const char *tmp_dir) {
                                 pdir_full, NULL, &r) == BS_CAP_CHECK_OK, "T8d all satisfied");
     CHECK(r.required_count == 3u && r.missing_count == 0u && r.disabled_count == 0u &&
           r.overlay_installed == 1, "T8d req=%u ovl=%d", r.required_count, r.overlay_installed);
-    printf("[PASS] T8: bs_shopkeep_cap_check missing, transitive requires, disabled policy & full pass\n");
+
+    /* 5. DXGI PE import requires agnostic driver.dxgi (satisfied by display.patron) */
+    CHECK(bs_shopkeep_cap_check(BS_PE_API_DXGI, pdir_full, NULL, &r) == BS_CAP_CHECK_MISSING &&
+          r.missing_count == 1u && strcmp(r.gaps[0].capability, "driver.dxgi") == 0,
+          "T8e missing driver.dxgi");
+    make_mock_patron_bundle(pdir_full, "display", "driver.display, driver.dxgi", "");
+    CHECK(bs_shopkeep_cap_check(BS_PE_API_DXGI | BS_PE_API_D3D12, pdir_full, NULL, &r) == BS_CAP_CHECK_OK &&
+          r.required_count == 2u, "T8e dxgi satisfied by display.patron");
+    printf("[PASS] T8: bs_shopkeep_cap_check missing, transitive requires, disabled policy, DXGI & full pass\n");
 }
 
 static void test_t9_patron_wine_spec(const char *tmp_dir) {

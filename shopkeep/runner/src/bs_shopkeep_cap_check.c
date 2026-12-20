@@ -24,11 +24,12 @@ typedef struct cap_api_entry {
     const char *cap_name;
 } cap_api_entry_t;
 
-static const cap_api_entry_t kCapApiMap[5] = {
+static const cap_api_entry_t kCapApiMap[6] = {
     { BS_PE_API_D3D9,   "DirectX 9",  "driver.d3d9"  },
     { BS_PE_API_D3D10,  "DirectX 10", "driver.d3d10" },
     { BS_PE_API_D3D11,  "DirectX 11", "driver.d3d11" },
     { BS_PE_API_D3D12,  "DirectX 12", "driver.d3d12" },
+    { BS_PE_API_DXGI,   "DXGI",       "driver.dxgi"  },
     { BS_PE_API_VULKAN, "Vulkan",     "driver.vk"    },
 };
 
