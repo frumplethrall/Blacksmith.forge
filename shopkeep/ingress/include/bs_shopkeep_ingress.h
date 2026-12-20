@@ -1,6 +1,6 @@
 /*
  * Blacksmith/shopkeep/ingress/include/bs_shopkeep_ingress.h
- * Sealed Pure-C11 API for the Blacksmith C2 Forge Runtime & Composition Root (Ingress).
+ * Sealed Pure-C23 API for the Blacksmith C4 Shopkeep Ingress Composition Root.
  *
  * Architectural role: Forge Composition Root / Runtime Host sitting ABOVE bs_forge and
  * Tier-1 Subsystems (NOT a Tier-1 Subsystem itself). Boots bs_core + bs_window + bs_forge,
@@ -20,18 +20,8 @@
 extern "C" {
 #endif
 
-#define BS_INGRESS_ABI_VERSION          1u
-#define BS_INGRESS_MAX_PATRON_CHANNELS  64u
-#define BS_INGRESS_PATRON_CAP_MAX       48u
-
-enum bs_ingress_status {
-    BS_INGRESS_OK              =  0,
-    BS_INGRESS_ERR_INVALID     = -40,
-    BS_INGRESS_ERR_NOMEM       = -41,
-    BS_INGRESS_ERR_FULL        = -42,
-    BS_INGRESS_ERR_FAILED      = -43,
-    BS_INGRESS_ERR_MISSING_CAP = -44,
-};
+/* BS_INGRESS_ABI_VERSION, channel/cap limits, enum bs_ingress_status, and
+ * enum bs_ingress_window_mode live in abi/bs_abi_ingress_wire.h. */
 
 enum bs_ingress_op {
     BS_INGRESS_OP_DISP_SURFACE          = 20u,
@@ -80,12 +70,6 @@ enum bs_ingress_op {
 };
 
 typedef struct bs_ingress_rt bs_ingress_rt_t;
-
-enum bs_ingress_window_mode {
-    BS_INGRESS_WINDOW_HEADLESS = 0u, /* Headless: no game NSWindow, no native GDI NSWindows */
-    BS_INGRESS_WINDOW_FULL     = 1u, /* Vulkan game NSWindow + offscreen GDI backing (no duplicate GDI NSWindows) */
-    BS_INGRESS_WINDOW_GDI_ONLY = 2u, /* Native per-HWND GDI NSWindows only (no empty game window) */
-};
 
 typedef struct bs_ingress_create_info {
     uint32_t    abi_version;        /* BS_INGRESS_ABI_VERSION */
