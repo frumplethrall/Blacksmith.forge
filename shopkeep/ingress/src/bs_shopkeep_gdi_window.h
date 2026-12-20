@@ -40,11 +40,11 @@ int bs_gdi_window_host_get_info(bs_gdi_window_host_t *host, bs_ingress_gdi_info_
  * GDI window for that HWND and suppresses future native GDI window creation on it. */
 void bs_gdi_window_host_claim_vk_hwnd(bs_gdi_window_host_t *host, uint32_t hwnd);
 
-/* Toggle native per-HWND GDI NSWindow creation at runtime (e.g. when upgrading a
- * GDI_ONLY runtime to FULL Vulkan mode). Disabling closes active native GDI windows
- * and cancels pending GDI app-loop startup without destroying GDI GPU surfaces or
- * stopping an already-running NSApp loop. */
-void bs_gdi_window_host_set_windowed(bs_gdi_window_host_t *host, uint32_t windowed);
+/* Toggle native per-HWND GDI NSWindow creation at runtime (e.g. promoting HEADLESS
+ * to GDI_ONLY, or disabling GDI NSWindows when upgrading to FULL mode). Enabling
+ * lazily allocates the AppKit app-loop owner; disabling closes active native GDI
+ * windows and cancels pending startup without destroying GPU surfaces. */
+int bs_gdi_window_host_set_windowed(bs_gdi_window_host_t *host, uint32_t windowed);
 
 #ifdef __cplusplus
 }

@@ -379,6 +379,7 @@ int bs_gdi_window_host_create_surface(bs_gdi_window_host_t *host, bs_ingress_gdi
         }
         int destroy_late = 0;
         int ensure_loop  = 0;
+        bs_surface_app_loop_t *loop = NULL;
         bs_lock_lock(&host->lock);
         if (!e->in_use || e->closing || e->surface_id != sid ||
             !host->windowed || is_vk_hwnd_locked(host, arg->hwnd)) {
@@ -389,13 +390,14 @@ int bs_gdi_window_host_create_surface(bs_gdi_window_host_t *host, bs_ingress_gdi
                 e->visible = 1u;
                 host->visible_win_count++;
                 ensure_loop = 1;
+                loop = host->app_loop;
             }
         }
         bs_lock_unlock(&host->lock);
         if (destroy_late) {
             bs_surface_window_destroy(win);
-        } else if (ensure_loop && host->app_loop) {
-            bs_surface_app_loop_ensure(host->app_loop);
+        } else if (ensure_loop && loop) {
+            bs_surface_app_loop_ensure(loop);
         }
     }
 
@@ -492,13 +494,15 @@ int bs_gdi_window_host_set_title(bs_gdi_window_host_t *host, const bs_ingress_gd
 int bs_gdi_window_host_set_frame(bs_gdi_window_host_t *host, const bs_ingress_gdi_frame_t *arg) {
     if (!host || !arg || arg->surface_id == 0u) return BS_INGRESS_ERR_INVALID;
 
-    bs_gdi_win_entry_t  *held = NULL;
-    bs_surface_window_t *win  = NULL;
+    bs_gdi_win_entry_t    *held = NULL;
+    bs_surface_window_t   *win  = NULL;
+    bs_surface_app_loop_t *loop = NULL;
     int found        = 0;
     int ensure_loop  = 0;
     int cancel_loop  = 0;
     uint32_t want_vis = arg->visible ? 1u : 0u;
     bs_lock_lock(&host->lock);
+    loop = host->app_loop;
     bs_gdi_win_entry_t *e = find_entry_locked(host, arg->surface_id);
     if (e) {
         found = 1;
@@ -524,14 +528,14 @@ int bs_gdi_window_host_set_frame(bs_gdi_window_host_t *host, const bs_ingress_gd
     bs_lock_unlock(&host->lock);
     if (!found) return BS_INGRESS_ERR_INVALID;
     if (!win) return BS_INGRESS_OK;
-    if (cancel_loop && host->app_loop) {
-        bs_surface_app_loop_cancel_pending(host->app_loop);
+    if (cancel_loop && loop) {
+        bs_surface_app_loop_cancel_pending(loop);
     }
     int rc = (bs_surface_window_set_frame(win, arg->x, arg->y, arg->width, arg->height,
                                           arg->visible) == BS_SURFACE_WIN_OK)
         ? BS_INGRESS_OK : BS_INGRESS_ERR_FAILED;
-    if (rc == BS_INGRESS_OK && ensure_loop && host->app_loop) {
-        bs_surface_app_loop_ensure(host->app_loop);
+    if (rc == BS_INGRESS_OK && ensure_loop && loop) {
+        bs_surface_app_loop_ensure(loop);
     }
     gdi_host_release_win(host, held);
     return rc;
@@ -540,10 +544,12 @@ int bs_gdi_window_host_set_frame(bs_gdi_window_host_t *host, const bs_ingress_gd
 int bs_gdi_window_host_destroy_surface(bs_gdi_window_host_t *host, const bs_ingress_gdi_destroy_t *arg) {
     if (!host || !arg || arg->surface_id == 0u) return BS_INGRESS_ERR_INVALID;
 
-    bs_gdi_win_entry_t  *closing_entry = NULL;
-    bs_surface_window_t *win           = NULL;
+    bs_gdi_win_entry_t    *closing_entry = NULL;
+    bs_surface_window_t   *win           = NULL;
+    bs_surface_app_loop_t *loop          = NULL;
     int cancel_loop = 0;
     bs_lock_lock(&host->lock);
+    loop = host->app_loop;
     bs_gdi_win_entry_t *e = find_entry_locked(host, arg->surface_id);
     if (e) {
         e->closing = 1u; /* Keep in_use=1 until bs_surface_window_destroy finishes draining */
@@ -562,8 +568,8 @@ int bs_gdi_window_host_destroy_surface(bs_gdi_window_host_t *host, const bs_ingr
     }
     bs_lock_unlock(&host->lock);
 
-    if (cancel_loop && host->app_loop) {
-        bs_surface_app_loop_cancel_pending(host->app_loop);
+    if (cancel_loop && loop) {
+        bs_surface_app_loop_cancel_pending(loop);
     }
     if (win) bs_surface_window_destroy(win);
 
@@ -593,11 +599,13 @@ int bs_gdi_window_host_get_info(bs_gdi_window_host_t *host, bs_ingress_gdi_info_
 void bs_gdi_window_host_claim_vk_hwnd(bs_gdi_window_host_t *host, uint32_t hwnd) {
     if (!host || hwnd == 0u) return;
 
-    bs_surface_window_t *to_destroy[P_GDI_MAX_SURFACES];
+    bs_surface_window_t   *to_destroy[P_GDI_MAX_SURFACES];
+    bs_surface_app_loop_t *loop = NULL;
     uint32_t n = 0u;
     int cancel_loop = 0;
 
     bs_lock_lock(&host->lock);
+    loop = host->app_loop;
     if (!is_vk_hwnd_locked(host, hwnd) && host->vk_hwnd_count < P_GDI_MAX_SURFACES) {
         host->vk_hwnds[host->vk_hwnd_count++] = hwnd;
     }
@@ -621,22 +629,47 @@ void bs_gdi_window_host_claim_vk_hwnd(bs_gdi_window_host_t *host, uint32_t hwnd)
     }
     bs_lock_unlock(&host->lock);
 
-    if (cancel_loop && host->app_loop) {
-        bs_surface_app_loop_cancel_pending(host->app_loop);
+    if (cancel_loop && loop) {
+        bs_surface_app_loop_cancel_pending(loop);
     }
     for (uint32_t i = 0u; i < n; i++) {
         bs_surface_window_destroy(to_destroy[i]);
     }
 }
 
-void bs_gdi_window_host_set_windowed(bs_gdi_window_host_t *host, uint32_t windowed) {
-    if (!host) return;
+int bs_gdi_window_host_set_windowed(bs_gdi_window_host_t *host, uint32_t windowed) {
+    if (!host) return BS_INGRESS_ERR_INVALID;
     uint32_t want = windowed ? 1u : 0u;
-    bs_surface_window_t *to_destroy[P_GDI_MAX_SURFACES];
+    if (want) {
+        bs_lock_lock(&host->lock);
+        if (host->app_loop) {
+            host->windowed = 1u;
+            bs_lock_unlock(&host->lock);
+            return BS_INGRESS_OK;
+        }
+        bs_lock_unlock(&host->lock);
+
+        bs_surface_app_loop_t *created = bs_surface_app_loop_create();
+        if (!created) return BS_INGRESS_ERR_NOMEM;
+
+        bs_lock_lock(&host->lock);
+        if (!host->app_loop) {
+            host->app_loop = created;
+            created        = NULL;
+        }
+        host->windowed = 1u;
+        bs_lock_unlock(&host->lock);
+        if (created) bs_surface_app_loop_destroy(created);
+        return BS_INGRESS_OK;
+    }
+
+    bs_surface_window_t   *to_destroy[P_GDI_MAX_SURFACES];
+    bs_surface_app_loop_t *loop = NULL;
     uint32_t n = 0u;
 
     bs_lock_lock(&host->lock);
     host->windowed = want;
+    loop           = host->app_loop;
     if (!want) {
         for (uint32_t i = 0u; i < P_GDI_MAX_SURFACES; i++) {
             bs_gdi_win_entry_t *e = &host->entries[i];
@@ -653,9 +686,10 @@ void bs_gdi_window_host_set_windowed(bs_gdi_window_host_t *host, uint32_t window
     bs_lock_unlock(&host->lock);
 
     if (!want) {
-        if (host->app_loop) bs_surface_app_loop_cancel_pending(host->app_loop);
+        if (loop) bs_surface_app_loop_cancel_pending(loop);
         for (uint32_t i = 0u; i < n; i++) {
             bs_surface_window_destroy(to_destroy[i]);
         }
     }
+    return BS_INGRESS_OK;
 }

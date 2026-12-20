@@ -285,7 +285,7 @@ int bs_ingress_rt_upgrade(bs_ingress_rt_t *rt, const bs_ingress_create_info_t *i
 
     if (info->windowed == BS_INGRESS_WINDOW_FULL) {
         if (rt->gdi_host) {
-            bs_gdi_window_host_set_windowed(rt->gdi_host, 0u);
+            (void)bs_gdi_window_host_set_windowed(rt->gdi_host, 0u);
         }
         bs_host_create_info_t hci;
         (void)bs_mem_zero(rt->host_mem, &hci, sizeof(hci));
@@ -304,6 +304,13 @@ int bs_ingress_rt_upgrade(bs_ingress_rt_t *rt, const bs_ingress_create_info_t *i
         hci.display_state_path             = info->display_state_path;
         if (bs_host_enable_window(rt->host, &hci) != BS_FORGE_OK) {
             return BS_INGRESS_ERR_FAILED;
+        }
+    } else if (info->windowed == BS_INGRESS_WINDOW_GDI_ONLY) {
+        int has_full_win = (rt->win_svc && rt->win_svc->has_window &&
+                            rt->win_svc->has_window(rt->win_svc->ctx)) ? 1 : 0;
+        if (!has_full_win && rt->gdi_host) {
+            int grc = bs_gdi_window_host_set_windowed(rt->gdi_host, 1u);
+            if (grc != BS_INGRESS_OK) return grc;
         }
     }
 
