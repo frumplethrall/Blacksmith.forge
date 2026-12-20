@@ -1,7 +1,7 @@
 /*
  * Blacksmith/wine/vk_pe/bs_vulkan_pe.c
  * Self-contained ARM64EC / x86_64 PE Khronos Vulkan Frontend DLL (vulkan-1.dll)
- * for Parallel In-Process Blacksmith C2.
+ * for Parallel In-Process Blacksmith C4.
  *
  * ZERO Ring A/B, ZERO mtlf_port, ZERO mtlf_store, ZERO bs_m*.bin, ZERO wayback/ includes.
  * All Vulkan packets, queries, UMA mappings, and Win32 display relays flow directly

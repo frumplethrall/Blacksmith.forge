@@ -1134,7 +1134,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice d, VkPipelineCach
     uint32_t empty_only = (pc && !pc->had_initial_data &&
                            __atomic_load_n(&pc->pipelines_built, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
 
-    /* Query real compiled shader/IR pipeline cache directly from ARM64 Forge (zero fake headers!). */
+    /* Query real compiled shader/AIR pipeline cache directly from ARM64 Forge (zero fake headers!). */
     if (!data) {
         vk_ans_cache_pkt_t ans;
         if (bs_vk_fe_ask_query(d, VK_ASK_PIPE_CACHE_SIZE, 0u, empty_only, 0ull,

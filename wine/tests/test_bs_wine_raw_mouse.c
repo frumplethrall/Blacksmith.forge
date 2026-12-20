@@ -1,7 +1,7 @@
 /*
  * Blacksmith/wine/tests/test_bs_wine_raw_mouse.c
  * Real x86_64 Win32 E2E test for Hardware-Rate Raw Mouse Input through the live
- * Blacksmith C2 pipeline:
+ * Blacksmith C4 pipeline:
  *   BS_INGRESS_OP_DISP_INJECT_INPUT (BS_INPUT_EVENT_RAW_MOUSEDELTA)
  *     -> bs_forge_ingress.so -> subsys_display -> wineblacksmith.so
  *     -> NtUserSendHardwareInput(SEND_HWMSG_RAWINPUT, &in, (LPARAM)&raw)
@@ -21,8 +21,6 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
-
-typedef int (*pfn_bs_c2_dispatch_t)(uint32_t op, void *args);
 
 typedef struct raw_accum {
     int64_t  sum_x;
@@ -77,18 +75,18 @@ static void pump_all(void) {
     }
 }
 
-static int inject_raw_delta(pfn_bs_c2_dispatch_t disp, int32_t dx, int32_t dy) {
+static int inject_raw_delta(bs_ingress_pe_dispatch_fn_t disp, int32_t dx, int32_t dy) {
     bs_ingress_disp_input_t ev = { 8u /* BS_INPUT_EVENT_RAW_MOUSEDELTA */, 0x80000000u, dx, dy };
     return disp(BS_INGRESS_OP_DISP_INJECT_INPUT, &ev);
 }
 
-static int inject_abs_move(pfn_bs_c2_dispatch_t disp, int32_t cx, int32_t cy) {
+static int inject_abs_move(bs_ingress_pe_dispatch_fn_t disp, int32_t cx, int32_t cy) {
     bs_ingress_disp_input_t ev = { 3u /* BS_INPUT_EVENT_MOUSEMOVE */, 0u, cx, cy };
     return disp(BS_INGRESS_OP_DISP_INJECT_INPUT, &ev);
 }
 
 typedef struct waiter_ctx {
-    pfn_bs_c2_dispatch_t disp;
+    bs_ingress_pe_dispatch_fn_t disp;
     volatile LONG        stop;
     volatile LONG        fallback_cmds;
 } waiter_ctx_t;
@@ -151,10 +149,10 @@ int main(void) {
     SetCursorPos(320, 240);
     pump_all();
 
-    HMODULE h_ing = LoadLibraryA("bs_forge_ingress.dll");
-    pfn_bs_c2_dispatch_t disp = h_ing ? (pfn_bs_c2_dispatch_t)(void *)GetProcAddress(h_ing, "bs_c2_dispatch") : NULL;
+    HMODULE h_ing = LoadLibraryA(BS_INGRESS_PE_DLL_NAME);
+    bs_ingress_pe_dispatch_fn_t disp = h_ing ? (bs_ingress_pe_dispatch_fn_t)(void *)GetProcAddress(h_ing, BS_INGRESS_PE_SYM_DISPATCH) : NULL;
     if (!disp) {
-        fprintf(stderr, "[FAIL] Could not load bs_forge_ingress.dll::bs_c2_dispatch\n");
+        fprintf(stderr, "[FAIL] Could not load %s::%s\n", BS_INGRESS_PE_DLL_NAME, BS_INGRESS_PE_SYM_DISPATCH);
         DestroyWindow(hwnd);
         return 1;
     }

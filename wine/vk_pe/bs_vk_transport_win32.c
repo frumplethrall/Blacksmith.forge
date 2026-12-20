@@ -15,22 +15,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef int  (*pfn_bs_c2_start_t)(const bs_wine_start_args_t *args);
-typedef int  (*pfn_bs_c2_dispatch_t)(uint32_t op, void *args);
-typedef void (*pfn_bs_c2_stop_t)(void);
-
 typedef struct bs_vk_win32_transport {
-    HMODULE              h_bridge;
-    pfn_bs_c2_start_t    p_start;
-    pfn_bs_c2_dispatch_t p_dispatch;
-    pfn_bs_c2_stop_t     p_stop;
-    void                *ext_uma;
-    uint64_t             ext_uma_bytes;
+    HMODULE                     h_bridge;
+    bs_ingress_pe_start_fn_t    p_start;
+    bs_ingress_pe_dispatch_fn_t p_dispatch;
+    bs_ingress_pe_stop_fn_t     p_stop;
+    void                       *ext_uma;
+    uint64_t                    ext_uma_bytes;
 } bs_vk_win32_transport_t;
 
 /* Attach guest-VA UMA pool if wineblacksmith.so lazily pre-started the runtime with uma=0.
  * Returns 1 on success (clearing *io_uma if an existing pool was already active), 0 on error. */
-static int win32_attach_guest_uma(pfn_bs_c2_dispatch_t p_dispatch,
+static int win32_attach_guest_uma(bs_ingress_pe_dispatch_fn_t p_dispatch,
                                   void **io_uma, uint64_t *io_uma_bytes) {
     if (!io_uma || !*io_uma || !io_uma_bytes || *io_uma_bytes == 0ull) return 1;
     bs_ingress_uma_info_t ui;
@@ -50,11 +46,11 @@ static int win32_attach_guest_uma(pfn_bs_c2_dispatch_t p_dispatch,
 
 static void *win32_transport_open(const bs_vk_client_cfg_t *cfg, uint32_t uma_bytes) {
     if (!cfg) return NULL;
-    HMODULE hm = LoadLibraryA("bs_forge_ingress.dll");
+    HMODULE hm = LoadLibraryA(BS_INGRESS_PE_DLL_NAME);
     if (!hm) return NULL;
-    pfn_bs_c2_start_t    p_start    = (pfn_bs_c2_start_t)(void *)GetProcAddress(hm, "bs_c2_start");
-    pfn_bs_c2_dispatch_t p_dispatch = (pfn_bs_c2_dispatch_t)(void *)GetProcAddress(hm, "bs_c2_dispatch");
-    pfn_bs_c2_stop_t     p_stop     = (pfn_bs_c2_stop_t)(void *)GetProcAddress(hm, "bs_c2_stop");
+    bs_ingress_pe_start_fn_t    p_start    = (bs_ingress_pe_start_fn_t)(void *)GetProcAddress(hm, BS_INGRESS_PE_SYM_START);
+    bs_ingress_pe_dispatch_fn_t p_dispatch = (bs_ingress_pe_dispatch_fn_t)(void *)GetProcAddress(hm, BS_INGRESS_PE_SYM_DISPATCH);
+    bs_ingress_pe_stop_fn_t     p_stop     = (bs_ingress_pe_stop_fn_t)(void *)GetProcAddress(hm, BS_INGRESS_PE_SYM_STOP);
     if (!p_start || !p_dispatch || !p_stop) {
         FreeLibrary(hm);
         return NULL;
@@ -73,7 +69,7 @@ static void *win32_transport_open(const bs_vk_client_cfg_t *cfg, uint32_t uma_by
     bs_wine_start_args_t sa;
     (void)bs_mem_zero(NULL, &sa, sizeof(sa));
     sa.abi_version      = BS_INGRESS_ABI_VERSION;
-    sa.windowed         = cfg->windowed ? 1u : 0u;
+    sa.windowed         = cfg->windowed ? BS_INGRESS_WINDOW_FULL : BS_INGRESS_WINDOW_HEADLESS;
     sa.width            = cfg->width;
     sa.height           = cfg->height;
     sa.disable_vsync    = cfg->disable_vsync ? 1u : 0u;

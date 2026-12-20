@@ -541,7 +541,7 @@ def run_self_test() -> int:
         return 1
 
     ec_sample = (
-        "RELOCATION RECORDS FOR [.text$#bs_c2_start]:\n"
+        "RELOCATION RECORDS FOR [.text$#bs_ingress_pe_start]:\n"
         "0000000000000038 IMAGE_REL_ARM64_BRANCH26 #memcpy\n"
         "0000000000000040 IMAGE_REL_ARM64_BRANCH26 #bs_mem_copy\n"
         "RELOCATION RECORDS FOR [.wowthk$aa]:\n"
@@ -549,7 +549,7 @@ def run_self_test() -> int:
         "0000000000000060 IMAGE_REL_ARM64_BRANCH26 #memset\n"
     )
     ec_got = parse_ec_objdump_r_forbidden(ec_sample)
-    ec_exp = sorted(["#memcpy@.text$#bs_c2_start", "#memset@.wowthk$aa"])
+    ec_exp = sorted(["#memcpy@.text$#bs_ingress_pe_start", "#memset@.wowthk$aa"])
     if ec_got != ec_exp:
         sys.stderr.write(f"[FAIL] self-test ARM64EC objdump -r parser mismatch: got {ec_got}, expected {ec_exp}\n")
         return 1

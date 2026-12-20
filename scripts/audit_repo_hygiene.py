@@ -981,7 +981,7 @@ def check_repo_hygiene_ratchets():
 
 RETIRED_NAME_ROOTS = (
     "abi", "bellows", "nibbler", "smelter", "tongs", "anvil", "casts",
-    "core", "window", "forge", "shopkeep", "tools",
+    "core", "window", "forge", "shopkeep", "tools", "wine",
 )
 RETIRED_NAME_EXTS = (".c", ".h", ".m", ".mm", ".cpp", ".hpp", ".swift", ".md")
 RETIRED_NAME_PATTERNS = (
@@ -989,6 +989,7 @@ RETIRED_NAME_PATTERNS = (
     ("retired-IR", re.compile(r"\bIR\b")),
     ("retired-Leaves", re.compile(r"\bLeaves\b")),
     ("retired-bs_log", re.compile(r"\b(?:BS_LOG_[A-Z0-9_]*|bs_log_[a-z0-9_]*|bs_nibbler_log)\b")),
+    ("retired-bs_c2", re.compile(r"\bbs_c2_[a-z0-9_]*\b", re.IGNORECASE)),
 )
 
 
@@ -1235,13 +1236,14 @@ def run_self_test() -> int:
     bad_retired = (
         f"// legacy {'Direct' + 'AIR'} and {'direct' + '_air'} and {'Direct' + ' AIR'}\n"
         f"// old SSA {'I' + 'R'} pass and Core {'Lea' + 'ves'}\n"
-        f"// legacy {'BS_' + 'LOG_ERROR'} {'bs_' + 'log_emit'} {'bs_nibbler' + '_log'}.h\n"
+        f"// legacy {'BS_' + 'LOG_ERROR'} {'bs_' + 'log_emit'} {'bs_nibbler' + '_log'}.h {'bs_' + 'c2_start'}\n"
     )
     r_errs = scan_retired_names_text("smelter/src/fake.cpp", bad_retired)
     expect(any("retired-DirectAIR" in e for e in r_errs), "7a: retired DirectAIR missed")
     expect(any("retired-IR" in e for e in r_errs), "7b: retired whole-word IR missed")
     expect(any("retired-Leaves" in e for e in r_errs), "7c: retired whole-word Leaves missed")
     expect(any("retired-bs_log" in e for e in r_errs), "7c2: retired bs_log / BS_LOG_* / bs_nibbler_log missed")
+    expect(any("retired-bs_c2" in e for e in r_errs), "7c3: retired bs_c2_* missed")
     legal_names = (
         "// Smelter AIR 2.9, MIR, VK_IR_RING, .dairreq, lowercase leaves, air-validate, BS_NIB_LEVEL_ERROR, bs_nibbler_fault\n"
     )

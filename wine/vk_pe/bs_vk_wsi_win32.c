@@ -687,7 +687,7 @@ static void *wsi_obtain_shared_inst(bs_vk_wsi_create_inst_fn create_fn,
 
     if (!create_fn) return NULL;
     /* Serialize first-time instance creation so concurrent probes never build
-     * a throwaway loser client whose destroy_fn() calls bs_c2_stop() on the winner. */
+     * a throwaway loser client whose destroy_fn() calls bs_ingress_pe_stop() on the winner. */
     AcquireSRWLockExclusive(&g_vk_create_lock);
     AcquireSRWLockExclusive(&g_vk_singleton_lock);
     ex = __atomic_load_n(&g_shared_inst, __ATOMIC_RELAXED);

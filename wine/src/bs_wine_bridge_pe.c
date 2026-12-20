@@ -3,7 +3,7 @@
  * Thin ARM64EC / x86_64 Wine PE bridge DLL (bs_forge_ingress.dll).
  *
  * Binds to native macOS ARM64 aarch64-unix/bs_forge_ingress.so via Wine's
- * unix call dispatcher and exports bs_c2_start / bs_c2_dispatch / bs_c2_stop.
+ * unix call dispatcher and exports bs_ingress_pe_start / bs_ingress_pe_dispatch / bs_ingress_pe_stop.
  *
  * On ARM64EC, uses __wine_unix_call_dispatcher_arm64ec (direct native ARM64
  * branch bypassing arm64x_check_icall) + MemoryWineLoadUnixLibByName (1002).
@@ -146,15 +146,15 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     return TRUE;
 }
 
-__declspec(dllexport) int bs_c2_start(const bs_wine_start_args_t *args) {
+__declspec(dllexport) int bs_ingress_pe_start(const bs_ingress_pe_start_args_t *args) {
     if (!bs_bridge_is_ready()) return -1;
-    bs_wine_start_args_t copy;
+    bs_ingress_pe_start_args_t copy;
     if (args) (void)bs_mem_copy(NULL, &copy, sizeof(copy), args, sizeof(*args));
     else (void)bs_mem_zero(NULL, &copy, sizeof(copy));
     return (bs_unix_call_invoke(g_unix_handle, BS_WINE_UNIX_START, &copy) == 0) ? 0 : -1;
 }
 
-__declspec(dllexport) int bs_c2_dispatch(uint32_t op, void *args) {
+__declspec(dllexport) int bs_ingress_pe_dispatch(uint32_t op, void *args) {
     if (!bs_bridge_is_ready()) return -1;
     bs_wine_dispatch_args_t da;
     da.op         = op;
@@ -164,6 +164,6 @@ __declspec(dllexport) int bs_c2_dispatch(uint32_t op, void *args) {
     return (int)da.out_status;
 }
 
-__declspec(dllexport) void bs_c2_stop(void) {
+__declspec(dllexport) void bs_ingress_pe_stop(void) {
     bs_bridge_stop_unixlib();
 }

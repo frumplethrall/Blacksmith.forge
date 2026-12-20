@@ -2,7 +2,7 @@
  * Blacksmith/wine/drv/src/bs_drv_input.c
  * Sealed Wine 11.23 input consumer for wineblacksmith.so.
  *
- * Single authoritative Win32 hardware input injector for Blacksmith C2:
+ * Single authoritative Win32 hardware input injector for Blacksmith C4:
  *   - For Vulkan games, invoked directly on the dedicated THREAD_PRIORITY_HIGHEST
  *     Win32 input thread via bs_wine_unixlib_set_hw_input_sink() (FPS-decoupled).
  *   - For GDI-only Win32 apps without a dedicated waiter, drains Forge "display.v1"
