@@ -99,12 +99,6 @@ typedef struct bs_ingress_wait_idle {
     uint32_t timeout_ms;
 } bs_ingress_wait_idle_t;
 
-typedef struct bs_ingress_uma_info {
-    uint64_t out_base_ptr;
-    uint32_t out_byte_size;
-    uint32_t reserved;
-} bs_ingress_uma_info_t;
-
 #define BS_INGRESS_WAIT_FLAG_GPU_SUBMITTED (1u << 0) /* GPU queue has submitted target_frame_n */
 #define BS_INGRESS_WAIT_FLAG_PROGRESS      (1u << 1) /* done_frame advanced during wait */
 
@@ -284,42 +278,6 @@ typedef struct bs_ingress_overlay_rect {
     float    w;
     float    h;
 } bs_ingress_overlay_rect_t;
-
-/* Generic out-of-tree Patron Guest RPC transport (bind once -> lock-free O(1) call/batch) */
-typedef struct bs_ingress_patron_bind {
-    char     cap_name[BS_INGRESS_PATRON_CAP_MAX]; /* e.g. "guest.rpc.demo" or "demo" */
-    uint32_t out_channel_id;                      /* 1..BS_INGRESS_MAX_PATRON_CHANNELS-1 */
-    uint32_t out_abi_version;                     /* BS_GUEST_RPC_ABI_V1 */
-    uint32_t out_has_batch;                       /* 1 if Patron provides exec_batch */
-    uint32_t reserved;
-} bs_ingress_patron_bind_t;
-
-/* WoW64 embedded-pointer translation bitmasks on bs_ingress_patron_call_t::ptr_mask:
- *   bits  0..15 (IN):  qword q (offset q*8) inside in_ptr is guest32 -> host64 ptr.
- *   bits 16..31 (OUT): qword q (offset q*8) inside out_ptr is host64 -> guest32 ptr
- *                      (fail-closed: returns BS_INGRESS_ERR_FAILED and zeroes out_ptr
- *                      if the host pointer lies outside the 32-bit guest aperture). */
-#define BS_INGRESS_PTR_MASK_IN(q)  (1u << (uint32_t)(q))
-#define BS_INGRESS_PTR_MASK_OUT(q) (1u << (16u + (uint32_t)(q)))
-
-typedef struct bs_ingress_patron_call {
-    uint32_t channel_id;
-    uint32_t sub_op;
-    uint32_t in_len;
-    uint32_t out_cap;
-    uint64_t in_ptr;
-    uint64_t out_ptr;
-    uint32_t out_len;
-    uint32_t ptr_mask; /* BS_INGRESS_PTR_MASK_IN(q) | BS_INGRESS_PTR_MASK_OUT(q) */
-} bs_ingress_patron_call_t;
-
-typedef struct bs_ingress_patron_batch {
-    uint32_t channel_id;
-    uint32_t stream_bytes;
-    uint64_t stream_ptr;
-    uint32_t flags;
-    uint32_t reserved;
-} bs_ingress_patron_batch_t;
 
 bs_ingress_rt_t *bs_ingress_rt_create(const bs_ingress_create_info_t *info);
 int              bs_ingress_rt_upgrade(bs_ingress_rt_t *rt, const bs_ingress_create_info_t *info);

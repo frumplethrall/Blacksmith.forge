@@ -149,6 +149,47 @@ _Static_assert(sizeof(bs_ingress_disp_present_t) == 8u, "bs_ingress_disp_present
 _Static_assert(sizeof(bs_ingress_disp_wait_t) == 24u, "bs_ingress_disp_wait_t ABI size");
 _Static_assert(sizeof(bs_ingress_disp_input_t) == 16u, "bs_ingress_disp_input_t ABI size");
 
+typedef struct bs_ingress_uma_info {
+    uint64_t out_base_ptr;
+    uint32_t out_byte_size;
+    uint32_t reserved;
+} bs_ingress_uma_info_t;
+
+#define BS_INGRESS_PTR_MASK_IN(q)  (1u << (uint32_t)(q))
+#define BS_INGRESS_PTR_MASK_OUT(q) (1u << (16u + (uint32_t)(q)))
+
+typedef struct bs_ingress_patron_bind {
+    char     cap_name[BS_INGRESS_PATRON_CAP_MAX]; /* e.g. "guest.rpc.demo" or "demo" */
+    uint32_t out_channel_id;                      /* 1..BS_INGRESS_MAX_PATRON_CHANNELS-1 */
+    uint32_t out_abi_version;                     /* BS_GUEST_RPC_ABI_V1 */
+    uint32_t out_has_batch;                       /* 1 if Patron provides exec_batch */
+    uint32_t reserved;
+} bs_ingress_patron_bind_t;
+
+typedef struct bs_ingress_patron_call {
+    uint32_t channel_id;
+    uint32_t sub_op;
+    uint32_t in_len;
+    uint32_t out_cap;
+    uint64_t in_ptr;
+    uint64_t out_ptr;
+    uint32_t out_len;
+    uint32_t ptr_mask; /* BS_INGRESS_PTR_MASK_IN(q) | BS_INGRESS_PTR_MASK_OUT(q) */
+} bs_ingress_patron_call_t;
+
+typedef struct bs_ingress_patron_batch {
+    uint32_t channel_id;
+    uint32_t stream_bytes;
+    uint64_t stream_ptr;
+    uint32_t flags;
+    uint32_t reserved;
+} bs_ingress_patron_batch_t;
+
+_Static_assert(sizeof(bs_ingress_uma_info_t) == 16u, "bs_ingress_uma_info_t ABI size");
+_Static_assert(sizeof(bs_ingress_patron_bind_t) == 64u, "bs_ingress_patron_bind_t ABI size");
+_Static_assert(sizeof(bs_ingress_patron_call_t) == 40u, "bs_ingress_patron_call_t ABI size");
+_Static_assert(sizeof(bs_ingress_patron_batch_t) == 24u, "bs_ingress_patron_batch_t ABI size");
+
 /* ============================================================================
  * GDI Flush & Blit Wire Flags / PODs
  * ============================================================================ */
