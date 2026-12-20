@@ -111,6 +111,21 @@ static int cfg_ieq_n(const char *a, size_t n, const char *b) {
     return 1;
 }
 
+static void cfg_copy_temper_id(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0u) return;
+    dst[0] = '\0';
+    if (!src || !src[0]) return;
+    while (*src == ' ' || *src == '\t') src++;
+    size_t n = strlen(src);
+    while (n > 0u && (src[n - 1u] == ' ' || src[n - 1u] == '\t' || src[n - 1u] == '\r')) n--;
+    if (n == 0u || cfg_ieq_n(src, n, "auto")) return;
+    if (n >= cap) n = cap - 1u;
+    for (size_t i = 0u; i < n; i++) {
+        dst[i] = (src[i] >= 'A' && src[i] <= 'Z') ? (char)(src[i] + 32) : src[i];
+    }
+    dst[n] = '\0';
+}
+
 static void cfg_parse_line(const char *line, size_t llen, bs_config_paths_t *out, uint32_t *mask) {
     for (size_t i = 0u; i < llen; i++) { if (line[i] == '#') { llen = i; break; } }
     while (llen > 0u && (line[0] == ' ' || line[0] == '\t' || line[0] == '\r')) { line++; llen--; }
@@ -127,6 +142,10 @@ static void cfg_parse_line(const char *line, size_t llen, bs_config_paths_t *out
     char vbuf[BS_CONFIG_PATH_MAX];
     (void)bs_mem_copy(NULL, vbuf, sizeof(vbuf), vs, vlen);
     vbuf[vlen] = '\0';
+    if (cfg_ieq_n(line, klen, "win_gpu_temper")) {
+        cfg_copy_temper_id(out->win_gpu_temper, sizeof(out->win_gpu_temper), vbuf);
+        return;
+    }
     for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
         if (cfg_ieq_n(line, klen, kCfgDirSpecs[i].key)) {
             if (cfg_copy_norm(out->dirs[i], BS_CONFIG_PATH_MAX, vbuf) == BS_CONFIG_OK && out->dirs[i][0]) {
@@ -210,6 +229,8 @@ int bs_shopkeep_config_resolve(const bs_config_paths_t *overrides_or_null,
                 set_mask |= BS_CONFIG_CUSTOM_BIT(i);
             }
         }
+        const char *env_gpu = bs_os_getenv("BLACKSMITH_WIN_GPU_TEMPER");
+        if (env_gpu && env_gpu[0]) cfg_copy_temper_id(out->win_gpu_temper, sizeof(out->win_gpu_temper), env_gpu);
     }
     if (overrides_or_null) {
         for (uint32_t i = isolated ? 1u : 0u; i < BS_CONFIG_DIR_COUNT; i++) {
@@ -217,6 +238,9 @@ int bs_shopkeep_config_resolve(const bs_config_paths_t *overrides_or_null,
                 cfg_copy_norm(out->dirs[i], BS_CONFIG_PATH_MAX, overrides_or_null->dirs[i]) == BS_CONFIG_OK) {
                 set_mask |= BS_CONFIG_CUSTOM_BIT(i);
             }
+        }
+        if (overrides_or_null->win_gpu_temper[0]) {
+            cfg_copy_temper_id(out->win_gpu_temper, sizeof(out->win_gpu_temper), overrides_or_null->win_gpu_temper);
         }
     }
     if (!out->dirs[BS_CONFIG_DIR_BLACKSMITH][0]) return (anchor_rc != BS_CONFIG_OK) ? anchor_rc : BS_CONFIG_ERR_NOENT;
@@ -232,6 +256,11 @@ static int cfg_write_atomic(const char *path, const bs_config_paths_t *paths) {
     for (uint32_t i = 0u; i < BS_CONFIG_DIR_COUNT; i++) {
         if (!paths->dirs[i][0] || (i > 0u && (paths->custom_mask & BS_CONFIG_CUSTOM_BIT(i)) == 0u)) continue;
         int wn = snprintf(buf + pos, sizeof(buf) - pos, "%s = %s\n", kCfgDirSpecs[i].key, paths->dirs[i]);
+        if (wn <= 0 || (size_t)wn >= sizeof(buf) - pos) return BS_CONFIG_ERR_IO;
+        pos += (size_t)wn;
+    }
+    if (paths->win_gpu_temper[0]) {
+        int wn = snprintf(buf + pos, sizeof(buf) - pos, "win_gpu_temper = %s\n", paths->win_gpu_temper);
         if (wn <= 0 || (size_t)wn >= sizeof(buf) - pos) return BS_CONFIG_ERR_IO;
         pos += (size_t)wn;
     }
@@ -255,6 +284,7 @@ int bs_shopkeep_config_save_file(const char *conf_path_or_null, const bs_config_
         if (cfg_copy_norm(norm.dirs[i], BS_CONFIG_PATH_MAX, paths->dirs[i]) != BS_CONFIG_OK) return BS_CONFIG_ERR_INVALID;
         mask |= BS_CONFIG_CUSTOM_BIT(i);
     }
+    cfg_copy_temper_id(norm.win_gpu_temper, sizeof(norm.win_gpu_temper), paths->win_gpu_temper);
     cfg_finalize_defaults(&norm, mask);
     char target[BS_CONFIG_PATH_MAX];
     if (conf_path_or_null && conf_path_or_null[0]) {

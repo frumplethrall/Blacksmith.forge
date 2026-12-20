@@ -18,6 +18,7 @@ extern "C" {
 
 #define BS_CONFIG_ABI_V1            1u
 #define BS_CONFIG_PATH_MAX          512u
+#define BS_CONFIG_TEMPER_MAX        32u
 #define BS_CONFIG_PRIMARY_DIR_COUNT 5u
 
 /* Canonical Blacksmith managed folder slots.
@@ -47,6 +48,7 @@ typedef struct bs_config_paths {
     uint32_t _pad;
     char     config_file[BS_CONFIG_PATH_MAX];
     char     dirs[BS_CONFIG_DIR_COUNT][BS_CONFIG_PATH_MAX];
+    char     win_gpu_temper[BS_CONFIG_TEMPER_MAX]; /* "" = auto HW equivalent, else "rtx_5060"|"rtx_5070"|"rtx_5080" */
 } bs_config_paths_t;
 
 #ifdef __cplusplus

@@ -13,7 +13,7 @@ static void clear_cfg_env(void) {
         "BLACKSMITH_DIR", "BLACKSMITH_APP_DATA_DIR", "BLACKSMITH_PATRONS_DIR", "BLACKSMITH_FORGE_DIR",
         "BLACKSMITH_RUNTIME_DIR", "BLACKSMITH_LOGS_DIR", "BLACKSMITH_WINE_DIR", "BLACKSMITH_CONFIG_DIR",
         "BLACKSMITH_SHELVES_DIR", "BLACKSMITH_CASTS_DIR", "BLACKSMITH_SDK_DIR", "BLACKSMITH_CACHE_DIR",
-        "BLACKSMITH_CONFIG_CONF"
+        "BLACKSMITH_CONFIG_CONF", "BLACKSMITH_WIN_GPU_TEMPER"
     };
     for (size_t i = 0u; i < sizeof(kV) / sizeof(kV[0]); i++) (void)bs_os_unsetenv(kV[i]);
 }
@@ -33,12 +33,19 @@ static void test_defaults_and_save_reload(const char *tmp, const char *home) {
     (void)bs_mem_zero(NULL, &ov, sizeof(ov));
     snprintf(ov.dirs[BS_CONFIG_DIR_BLACKSMITH], sizeof(ov.dirs[0]), "%s", reloc);
     snprintf(ov.dirs[BS_CONFIG_DIR_PATRONS], sizeof(ov.dirs[0]), "%s", cust_p);
+    snprintf(ov.win_gpu_temper, sizeof(ov.win_gpu_temper), "%s", "RTX_5080");
     CHECK(bs_shopkeep_config_save_file(NULL, &ov) == BS_CONFIG_OK, "save anchor + mirror");
     snprintf(mir, sizeof(mir), "%s/Config/blacksmith.conf", reloc);
     CHECK(bs_os_path_exists(mir) == 1, "relocated mirror exists");
 
     CHECK(bs_shopkeep_config_resolve(NULL, &r) == BS_CONFIG_OK, "resolve saved conf");
-    CHECK(strcmp(r.dirs[BS_CONFIG_DIR_BLACKSMITH], reloc) == 0 && strcmp(r.dirs[BS_CONFIG_DIR_PATRONS], cust_p) == 0, "reloaded paths");
+    CHECK(strcmp(r.dirs[BS_CONFIG_DIR_BLACKSMITH], reloc) == 0 && strcmp(r.dirs[BS_CONFIG_DIR_PATRONS], cust_p) == 0 &&
+          strcmp(r.win_gpu_temper, "rtx_5080") == 0, "reloaded paths + win_gpu_temper");
+    (void)bs_os_setenv("BLACKSMITH_WIN_GPU_TEMPER", "rtx_5060", 1);
+    CHECK(bs_shopkeep_config_resolve(NULL, &r) == BS_CONFIG_OK && strcmp(r.win_gpu_temper, "rtx_5060") == 0, "env win_gpu_temper");
+    (void)bs_os_setenv("BLACKSMITH_WIN_GPU_TEMPER", "auto", 1);
+    CHECK(bs_shopkeep_config_resolve(NULL, &r) == BS_CONFIG_OK && r.win_gpu_temper[0] == '\0', "auto clears win_gpu_temper");
+    (void)bs_os_unsetenv("BLACKSMITH_WIN_GPU_TEMPER");
     CHECK((r.custom_mask & BS_CONFIG_CUSTOM_BIT(BS_CONFIG_DIR_PATRONS)) != 0u &&
           (r.custom_mask & BS_CONFIG_CUSTOM_BIT(BS_CONFIG_DIR_LOGS)) == 0u, "custom mask bits");
     CHECK(bs_shopkeep_config_ensure_dirs(&r) == BS_CONFIG_OK && bs_os_path_exists(r.dirs[BS_CONFIG_DIR_LOGS]) == 1, "ensure_dirs");
