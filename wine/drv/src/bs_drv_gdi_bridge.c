@@ -30,6 +30,8 @@ typedef struct bs_drv_hwnd_slot {
     uint32_t surface_refs;
     uint32_t width;
     uint32_t height;
+    uint32_t surf_w;
+    uint32_t surf_h;
     int32_t  x;
     int32_t  y;
     uint32_t visible;
@@ -271,27 +273,51 @@ static BOOL bs_surface_flush(struct window_surface *window_surface, const RECT *
         return (rc == BS_INGRESS_OK) ? TRUE : FALSE;
     }
 
+    uint32_t vis_w = w, vis_h = h;
+    int need_resize = 0;
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_drv_hwnd_slot_t *s = find_hwnd_locked(window_surface->hwnd);
+    if (s && s->surface_id == ws->surface_id) {
+        if (s->width > 0u && s->width < vis_w)   vis_w = s->width;
+        if (s->height > 0u && s->height < vis_h) vis_h = s->height;
+        if (s->surf_w != vis_w || s->surf_h != vis_h) need_resize = 1;
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+    if (need_resize) {
+        bs_ingress_gdi_resize_t rs = { ws->surface_id, vis_w, vis_h, 0u };
+        if (ingress_call(BS_INGRESS_OP_GDI_RESIZE, &rs) == BS_INGRESS_OK) {
+            pthread_mutex_lock(&g_bridge.lock);
+            s = find_hwnd_locked(window_surface->hwnd);
+            if (s && s->surface_id == ws->surface_id) { s->surf_w = vis_w; s->surf_h = vis_h; }
+            pthread_mutex_unlock(&g_bridge.lock);
+        }
+    }
+
     bs_ingress_gdi_flush_t fl;
     (void)bs_mem_zero(NULL, &fl, sizeof(fl));
     fl.surface_id = ws->surface_id;
-    if (dirty && dirty->right > dirty->left && dirty->bottom > dirty->top) {
-        fl.dirty_left   = (int32_t)dirty->left;
-        fl.dirty_top    = (int32_t)dirty->top;
-        fl.dirty_right  = (int32_t)dirty->right;
-        fl.dirty_bottom = (int32_t)dirty->bottom;
+    if (!need_resize && dirty && dirty->right > dirty->left && dirty->bottom > dirty->top) {
+        int32_t dl = (dirty->left > 0) ? (int32_t)dirty->left : 0;
+        int32_t dt = (dirty->top  > 0) ? (int32_t)dirty->top  : 0;
+        int32_t dr = (dirty->right  < (LONG)vis_w) ? (int32_t)dirty->right  : (int32_t)vis_w;
+        int32_t db = (dirty->bottom < (LONG)vis_h) ? (int32_t)dirty->bottom : (int32_t)vis_h;
+        if (dr <= dl || db <= dt) return TRUE;
+        fl.dirty_left = dl; fl.dirty_top = dt; fl.dirty_right = dr; fl.dirty_bottom = db;
     }
-    fl.src_width  = w;
-    fl.src_height = h;
+    const uint8_t *src_ptr = (const uint8_t *)color_bits;
+    if (raw_h > 0 && vis_h < h) src_ptr += (size_t)(h - vis_h) * (size_t)pitch;
+    fl.src_width  = vis_w;
+    fl.src_height = vis_h;
     fl.src_pitch  = pitch;
     fl.flags      = P_GDI_FLUSH_PRESENT;
     if (raw_h > 0) fl.flags |= P_GDI_FLUSH_BOTTOM_UP;
     if (!window_surface->alpha_mask) fl.flags |= P_GDI_FLUSH_OPAQUE_ALPHA;
-    fl.byte_len   = pitch * h;
-    fl.pixels_ptr = (uint64_t)(uintptr_t)color_bits;
+    fl.byte_len   = pitch * vis_h;
+    fl.pixels_ptr = (uint64_t)(uintptr_t)src_ptr;
 
     int rc = ingress_call(BS_INGRESS_OP_GDI_FLUSH, &fl);
-    drv_trace_line("FLUSH id=%u hwnd=%p %ux%u dirty=(%d,%d,%d,%d) rc=%d",
-                   ws->surface_id, (void *)window_surface->hwnd, w, h,
+    drv_trace_line("FLUSH id=%u hwnd=%p %ux%u (dib %ux%u) dirty=(%d,%d,%d,%d) rc=%d",
+                   ws->surface_id, (void *)window_surface->hwnd, vis_w, vis_h, w, h,
                    fl.dirty_left, fl.dirty_top, fl.dirty_right, fl.dirty_bottom, rc);
     return (rc == BS_INGRESS_OK) ? TRUE : FALSE;
 }
@@ -311,6 +337,8 @@ static void bs_surface_destroy(struct window_surface *window_surface) {
             destroy_ovl = s->is_overlay;
             s->surface_id = 0u;
             s->is_overlay = 0u;
+            s->surf_w = 0u;
+            s->surf_h = 0u;
         }
     }
     pthread_mutex_unlock(&g_bridge.lock);
@@ -375,6 +403,7 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
 
     uint32_t existing_sid = 0u;
     uint32_t existing_ovl = 0u;
+    uint32_t init_w = width, init_h = height;
     char cached_title[256];
     int32_t cached_x = (int32_t)surface_rect->left;
     int32_t cached_y = (int32_t)surface_rect->top;
@@ -386,6 +415,8 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
     if (s) {
         existing_sid = s->surface_id;
         existing_ovl = s->is_overlay;
+        if (s->width > 0u && s->width < init_w)   init_w = s->width;
+        if (s->height > 0u && s->height < init_h) init_h = s->height;
         if (s->title[0]) snprintf(cached_title, sizeof(cached_title), "%s", s->title);
         if (s->x != 0 || s->y != 0) { cached_x = s->x; cached_y = s->y; }
         cached_vis = s->visible ? 1u : (drv_default_window_mode() != BS_INGRESS_WINDOW_HEADLESS ? 1u : 0u);
@@ -399,9 +430,9 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
             bs_ingress_overlay_rect_t rr = { sid, 0u, (float)cached_x, (float)cached_y, (float)width, (float)height };
             (void)ingress_call(BS_INGRESS_OP_OVERLAY_SET_RECT, &rr);
         } else {
-            bs_ingress_gdi_resize_t rs = { sid, width, height, 0u };
+            bs_ingress_gdi_resize_t rs = { sid, init_w, init_h, 0u };
             int rc = ingress_call(BS_INGRESS_OP_GDI_RESIZE, &rs);
-            drv_trace_line("RESIZE id=%u hwnd=%p %ux%u rc=%d", sid, (void *)hwnd, width, height, rc);
+            drv_trace_line("RESIZE id=%u hwnd=%p %ux%u rc=%d", sid, (void *)hwnd, init_w, init_h, rc);
         }
     } else {
         LONG exstyle = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
@@ -427,8 +458,8 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
             bs_ingress_gdi_create_t cr;
             (void)bs_mem_zero(NULL, &cr, sizeof(cr));
             cr.hwnd          = (uint32_t)(uintptr_t)hwnd;
-            cr.width         = width;
-            cr.height        = height;
+            cr.width         = init_w;
+            cr.height        = init_h;
             cr.x             = cached_x;
             cr.y             = cached_y;
             cr.visible       = cached_vis;
@@ -437,7 +468,7 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
 
             int rc = ingress_call(BS_INGRESS_OP_GDI_CREATE, &cr);
             drv_trace_line("CREATE id=%u hwnd=%p %ux%u title='%s' rc=%d",
-                           cr.out_surface_id, (void *)hwnd, width, height, cr.title, rc);
+                           cr.out_surface_id, (void *)hwnd, init_w, init_h, cr.title, rc);
             if (rc != BS_INGRESS_OK || cr.out_surface_id == 0u) {
                 window_surface_release(ws_base);
                 return FALSE;
@@ -452,8 +483,10 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
         s->surface_id = sid;
         s->is_overlay = is_ovl;
         s->surface_refs++;
-        s->width  = width;
-        s->height = height;
+        s->surf_w = is_ovl ? width : init_w;
+        s->surf_h = is_ovl ? height : init_h;
+        if (s->width == 0u)  s->width  = init_w;
+        if (s->height == 0u) s->height = init_h;
     }
     pthread_mutex_unlock(&g_bridge.lock);
 
@@ -604,4 +637,18 @@ int bs_drv_gdi_has_dedicated_waiter(void) {
     bs_wine_has_dedicated_waiter_fn_t fn = g_bridge.has_waiter_fn;
     pthread_mutex_unlock(&g_bridge.lock);
     return fn ? fn() : 0;
+}
+
+int bs_drv_gdi_get_window_origin(HWND hwnd, int32_t *out_x, int32_t *out_y) {
+    if (!hwnd || !out_x || !out_y) return 0;
+    int ok = 0;
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_drv_hwnd_slot_t *s = find_hwnd_locked(hwnd);
+    if (s && s->surface_id != 0u && !s->is_overlay) {
+        *out_x = s->x;
+        *out_y = s->y;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+    return ok;
 }

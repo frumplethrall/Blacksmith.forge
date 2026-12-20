@@ -31,5 +31,6 @@ int  bs_drv_gdi_dispatch_ingress(uint32_t op, void *args);
 void bs_drv_gdi_register_hw_input_sink(uint32_t (*sink)(const void *cmds, uint32_t count));
 void bs_drv_gdi_register_cmd_wake_cb(void (*cb)(void));
 int  bs_drv_gdi_has_dedicated_waiter(void);
+int  bs_drv_gdi_get_window_origin(HWND hwnd, int32_t *out_x, int32_t *out_y);
 
 #endif /* BS_DRV_GDI_BRIDGE_H */
