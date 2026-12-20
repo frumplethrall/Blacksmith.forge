@@ -6,6 +6,7 @@
 #ifndef BS_WINE_ABI_H
 #define BS_WINE_ABI_H
 
+#include "bs_abi_ingress_wire.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -18,22 +19,7 @@ enum bs_wine_unix_func_idx {
     BS_WINE_UNIX_STOP     = 2u,
 };
 
-typedef struct bs_wine_start_args {
-    uint32_t abi_version;
-    uint32_t windowed;
-    uint32_t width;
-    uint32_t height;
-    uint32_t disable_vsync;
-    uint32_t async_workers;
-    uint32_t enable_profile;
-    uint32_t uma_pool_bytes;
-    char     window_title[128];
-    char     display_state_path[256];
-    char     pso_cache_path[512];
-    uint64_t external_uma_ptr; /* Optional 16 KiB-aligned caller-owned UMA pool (0 = host-allocated) */
-} bs_wine_start_args_t;
-
-_Static_assert(sizeof(bs_wine_start_args_t) == 936u, "bs_wine_start_args_t ABI size");
+typedef bs_ingress_pe_start_args_t bs_wine_start_args_t;
 
 typedef struct bs_wine_dispatch_args {
     uint32_t op;         /* enum bs_ingress_op */
