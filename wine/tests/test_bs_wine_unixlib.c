@@ -150,7 +150,7 @@ static void *dead_waiter_thread_fn(void *p) {
     return NULL;
 }
 
-static int count_pid_ws_windows(pid_t pid) {
+static int count_pid_ws_windows_named(pid_t pid, const char *want_title) {
     void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
     void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
     if (!cg || !cf) return -1;
@@ -159,34 +159,42 @@ static int count_pid_ws_windows(pid_t pid) {
     typedef const void *(*arr_val_fn)(const void *, long);
     typedef const void *(*dict_val_fn)(const void *, const void *);
     typedef int         (*num_val_fn)(const void *, long, void *);
+    typedef int         (*str_cstr_fn)(const void *, char *, long, uint32_t);
     typedef void        (*cf_rel_fn)(const void *);
-    copy_win_fn pCopy = NULL;
-    arr_cnt_fn  pCnt  = NULL;
-    arr_val_fn  pVal  = NULL;
-    dict_val_fn pDict = NULL;
-    num_val_fn  pNum  = NULL;
-    cf_rel_fn   pRel  = NULL;
+    copy_win_fn pCopy = NULL; arr_cnt_fn pCnt = NULL; arr_val_fn pVal = NULL;
+    dict_val_fn pDict = NULL; num_val_fn pNum = NULL; str_cstr_fn pStr = NULL; cf_rel_fn pRel = NULL;
     void *s;
     s = dlsym(cg, "CGWindowListCopyWindowInfo"); bs_mem_copy(NULL, &pCopy, sizeof(pCopy), &s, sizeof(s));
     s = dlsym(cf, "CFArrayGetCount");            bs_mem_copy(NULL, &pCnt,  sizeof(pCnt),  &s, sizeof(s));
     s = dlsym(cf, "CFArrayGetValueAtIndex");     bs_mem_copy(NULL, &pVal,  sizeof(pVal),  &s, sizeof(s));
     s = dlsym(cf, "CFDictionaryGetValue");       bs_mem_copy(NULL, &pDict, sizeof(pDict), &s, sizeof(s));
     s = dlsym(cf, "CFNumberGetValue");           bs_mem_copy(NULL, &pNum,  sizeof(pNum),  &s, sizeof(s));
+    s = dlsym(cf, "CFStringGetCString");         bs_mem_copy(NULL, &pStr,  sizeof(pStr),  &s, sizeof(s));
     s = dlsym(cf, "CFRelease");                  bs_mem_copy(NULL, &pRel,  sizeof(pRel),  &s, sizeof(s));
     const void *const *pOwnerKey = (const void *const *)dlsym(cg, "kCGWindowOwnerPID");
+    const void *const *pNameKey  = (const void *const *)dlsym(cg, "kCGWindowName");
     if (!pCopy || !pCnt || !pVal || !pDict || !pNum || !pRel || !pOwnerKey || !*pOwnerKey) return -1;
+    if (want_title && (!pStr || !pNameKey || !*pNameKey)) return -1;
     const void *arr = pCopy(0u /* kCGWindowListOptionAll */, 0u);
     if (!arr) return -1;
     int cnt = 0;
-    long n = pCnt(arr);
-    for (long i = 0; i < n; i++) {
+    for (long i = 0, n = pCnt(arr); i < n; i++) {
         const void *d = pVal(arr, i);
         const void *pnum = d ? pDict(d, *pOwnerKey) : NULL;
         int owner = 0;
-        if (pnum && pNum(pnum, 3 /* kCFNumberSInt32Type */, &owner) && owner == (int)pid) cnt++;
+        if (!pnum || !pNum(pnum, 3 /* kCFNumberSInt32Type */, &owner) || owner != (int)pid) continue;
+        if (!want_title) { cnt++; continue; }
+        const void *name = pDict(d, *pNameKey);
+        char buf[128];
+        if (name && pStr(name, buf, (long)sizeof(buf), 0x08000100u /* UTF-8 */) &&
+            strcmp(buf, want_title) == 0) cnt++;
     }
     pRel(arr);
     return cnt;
+}
+
+static int count_pid_ws_windows(pid_t pid) {
+    return count_pid_ws_windows_named(pid, NULL);
 }
 
 static int run_child_dead_waiter_stop(const char *so_path) {
@@ -808,6 +816,51 @@ cleanup:
     return err;
 }
 
+static int run_t13_headless_to_gdi_ensure(const char *so_path) {
+    void *h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) return 1;
+    const unixlib_entry_t *funcs = (const unixlib_entry_t *)dlsym(h, "__wine_unix_call_funcs");
+    bs_wine_unix_dispatch_fn_t ensure_dispatch =
+        (bs_wine_unix_dispatch_fn_t)dlsym(h, "bs_wine_unixlib_ensure_and_dispatch");
+    if (!funcs || !funcs[BS_WINE_UNIX_START] || !funcs[BS_WINE_UNIX_STOP] || !ensure_dispatch) {
+        dlclose(h);
+        return 1;
+    }
+
+    int t13_fails = 0;
+    bs_wine_start_args_t sa;
+    bs_mem_zero(NULL, &sa, sizeof(sa));
+    sa.abi_version   = BS_INGRESS_ABI_VERSION;
+    sa.windowed      = BS_INGRESS_WINDOW_HEADLESS;
+    sa.width         = 640u;
+    sa.height        = 480u;
+    sa.async_workers = 1u;
+    if (funcs[BS_WINE_UNIX_START](&sa) != 0u) {
+        dlclose(h);
+        return 1;
+    }
+    int has_headless = count_pid_ws_windows_named(getpid(), "UnixHeadlessToGdiTest");
+
+    bs_ingress_gdi_create_t cr;
+    bs_mem_zero(NULL, &cr, sizeof(cr));
+    cr.hwnd = 0xC120u; cr.width = 240u; cr.height = 160u; cr.visible = 1u; cr.native_window = 1u;
+    snprintf(cr.title, sizeof(cr.title), "UnixHeadlessToGdiTest");
+    int grc = ensure_dispatch(BS_INGRESS_OP_GDI_CREATE, &cr, BS_INGRESS_WINDOW_GDI_ONLY);
+    int has_gdi = count_pid_ws_windows_named(getpid(), "UnixHeadlessToGdiTest");
+
+    if (funcs[BS_WINE_UNIX_STOP](NULL) != 0u) t13_fails++;
+    int has_stop = count_pid_ws_windows_named(getpid(), "UnixHeadlessToGdiTest");
+
+    if (has_headless != 0 || grc != BS_INGRESS_OK || cr.out_surface_id == 0u ||
+        has_gdi != 1 || has_stop != 0) {
+        fprintf(stderr, "  T13 mismatch: headless=%d grc=%d sid=%u gdi=%d stop=%d\n",
+                has_headless, grc, cr.out_surface_id, has_gdi, has_stop);
+        t13_fails++;
+    }
+    dlclose(h);
+    return t13_fails;
+}
+
 int main(int argc, char **argv) {
     if (argc > 2 && strcmp(argv[1], "--child-exit-destructor") == 0) {
         return run_child_exit_destructor(argv[2]);
@@ -1212,6 +1265,17 @@ int main(int argc, char **argv) {
             fails++;
         } else {
             printf("[PASS] T11_UNIX_INPLACE_UPGRADE: GDI_ONLY -> FULL + 4 MiB Bellows VM UMA + cursor replay on same runtime\n");
+        }
+    }
+
+    /* T13: HEADLESS unix_start (Patron probe) -> ensure_and_dispatch(GDI_ONLY) spawns real on-screen NSWindow */
+    {
+        int t13_fails = run_t13_headless_to_gdi_ensure(so_path);
+        if (t13_fails) {
+            fprintf(stderr, "[FAIL] T13_HEADLESS_TO_GDI_ENSURE: fails=%d\n", t13_fails);
+            fails++;
+        } else {
+            printf("[PASS] T13_HEADLESS_TO_GDI_ENSURE: HEADLESS -> ensure_and_dispatch(GDI_ONLY) promoted & created on-screen WindowServer window\n");
         }
     }
 
