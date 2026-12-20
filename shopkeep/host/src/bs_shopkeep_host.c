@@ -839,8 +839,11 @@ static int host_init_forge(bs_host_t *h, const bs_host_create_info_t *cfg) {
     (void)bs_mem_zero(h->host_mem, &fci, sizeof(fci));
     fci.core            = h->core;
     fci.async_workers   = cfg->async_workers;
-    fci.enable_profile  = cfg->enable_profile ? 1 : 0;
-    fci.temper_override = cfg->temper_override;
+    fci.enable_profile   = cfg->enable_profile ? 1 : 0;
+    fci.temper_override  = cfg->temper_override;
+    fci.win_gpu_override = (cfg->win_gpu_override && cfg->win_gpu_override[0])
+                               ? cfg->win_gpu_override
+                               : (h->config_paths.win_gpu_temper[0] ? h->config_paths.win_gpu_temper : NULL);
     h->forge = bs_forge_create(&fci);
     if (!h->forge) return BS_FORGE_ERR_NOMEM;
     if (host_init_spine_doorways(h) != BS_FORGE_OK) return BS_FORGE_ERR_NOMEM;

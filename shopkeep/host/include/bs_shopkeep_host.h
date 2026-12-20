@@ -92,6 +92,7 @@ typedef struct bs_host_create_info {
     const char             *patrons_conf_path; /* Optional patrons.conf authority file (else BLACKSMITH_PATRONS_CONF) */
     void                   *external_uma_pool; /* Optional 16 KiB-aligned caller-owned UMA pool (not freed by host) */
     const char             *temper_override;   /* Optional dev Temper override preset ID or .temper path (else BLACKSMITH_TEMPER) */
+    const char             *win_gpu_override;  /* Optional Windows GPU preset ("rtx_5060"|"rtx_5070"|"rtx_5080", else config/auto) */
 } bs_host_create_info_t;
 
 /* ABI-identical alias for bs_forge_window_contract.h ("host.window.v1").

@@ -837,7 +837,10 @@ int main(void) {
         const bs_temper_profile_t *pl = (ts_live && ts_live->vt) ? ts_live->vt->get_profile(ts_live->temper) : NULL;
         char summary[256] = { 0 };
         bs_temper_preset_info_t presets[32];
+        bs_temper_win_gpu_preset_t wg_presets[8];
         uint32_t preset_cnt = (ts_live && ts_live->vt) ? ts_live->vt->list_presets(presets, 32u) : 0u;
+        uint32_t wg_cnt     = (ts_live && ts_live->vt && ts_live->vt->list_win_gpu_presets)
+                                  ? ts_live->vt->list_win_gpu_presets(wg_presets, 8u) : 0u;
         uint32_t exp_d2 = (pl && pl->apple_gpu_family >= 10u) ? 32768u : 16384u;
         const bs_forge_display_service_v1_t *ds_live = ft_live
             ? (const bs_forge_display_service_v1_t *)bs_forge_lookup_service(ft_live, BS_FORGE_SERVICE_DISPLAY_V1)
@@ -861,7 +864,10 @@ int main(void) {
                        ts_live->vt->validate_tex_dims(ts_live->temper, BS_TEMPER_TEX_DIM_2D, pl->max_tex_dim_2d, 1u, 1u) == 1 &&
                        ts_live->vt->validate_tex_dims(ts_live->temper, BS_TEMPER_TEX_DIM_2D, pl->max_tex_dim_2d + 1u, 1u, 1u) == 0 &&
                        ts_live->vt->recommend_workers(ts_live->temper, 0u) >= 1u &&
-                       preset_cnt >= 17u &&
+                       preset_cnt >= 17u && wg_cnt == 3u &&
+                       wg_presets[0].device_id == 0x2D05u && wg_presets[1].device_id == 0x2F04u &&
+                       wg_presets[2].device_id == 0x2C02u && pl->win_gpu.vendor_id == 0x10DEu &&
+                       pl->win_gpu.effective_vram_bytes <= pl->recommended_working_set &&
                        ts_live->vt->format_summary(ts_live->temper, summary, sizeof(summary)) == BS_FORGE_OK &&
                        summary[0] != '\0');
         uint64_t live_max_buf = pl ? pl->max_buffer_bytes : 0ull;
@@ -914,7 +920,9 @@ int main(void) {
                      ts_m1->vt->query_feature(ts_m1->temper, BS_TEMPER_FEAT_RAYTRACING_HW) == BS_TEMPER_MODE_SW_EMULATE &&
                      ts_m1->vt->has_feature(ts_m1->temper, BS_TEMPER_FEAT_RAYTRACING_HW) == 1 &&
                      ts_m1->vt->query_feature(ts_m1->temper, BS_TEMPER_FEAT_DYNAMIC_CACHING) == BS_TEMPER_MODE_UNSUPPORTED &&
-                     ts_m1->vt->query_feature(ts_m1->temper, BS_TEMPER_FEAT_TENSOR_NEURAL) == BS_TEMPER_MODE_UNSUPPORTED);
+                     ts_m1->vt->query_feature(ts_m1->temper, BS_TEMPER_FEAT_TENSOR_NEURAL) == BS_TEMPER_MODE_UNSUPPORTED &&
+                     pm1->win_gpu.is_overridden == 0u && strcmp(pm1->win_gpu.win_gpu_id, "rtx_5060") == 0 &&
+                     pm1->win_gpu.vendor_id == 0x10DEu && pm1->win_gpu.device_id == 0x2D05u);
         bs_forge_destroy(ft_m1);
         bs_core_destroy(core_m1);
 
@@ -994,6 +1002,22 @@ int main(void) {
                       ts_env->vt->query_feature(ts_env->temper, BS_TEMPER_FEAT_DYNAMIC_CACHING) == BS_TEMPER_MODE_UNSUPPORTED);
         bs_forge_destroy(ft_env);
         bs_core_destroy(core_env);
+
+        /* Explicit Windows GPU Temper override: rtx_5080 (0x10DE:0x2C02, UMA-clamped VRAM) */
+        (void)bs_os_setenv("BLACKSMITH_WIN_GPU_TEMPER", "rtx_5080", 1);
+        tci.core             = NULL;
+        tci.temper_override  = "apple_m1";
+        tci.win_gpu_override = NULL;
+        bs_forge_t *ft_wg = bs_forge_create(&tci);
+        (void)bs_os_unsetenv("BLACKSMITH_WIN_GPU_TEMPER");
+        const bs_forge_temper_service_v1_t *ts_wg = ft_wg
+            ? (const bs_forge_temper_service_v1_t *)bs_forge_lookup_service(ft_wg, BS_FORGE_SERVICE_TEMPER_V1) : NULL;
+        int wg_ok = (ts_wg && ts_wg->profile && ts_wg->profile->win_gpu.is_overridden == 1u &&
+                     strcmp(ts_wg->profile->win_gpu.win_gpu_id, "rtx_5080") == 0 &&
+                     ts_wg->profile->win_gpu.device_id == 0x2C02u &&
+                     ts_wg->profile->win_gpu.effective_vram_bytes <= ts_wg->profile->recommended_working_set);
+        bs_forge_destroy(ft_wg);
+        env_ok = env_ok && wg_ok;
 
         if (!live_ok || !m1_ok || !file_ok || !env_ok) {
             fprintf(stderr, "[FAIL] T15_FORGE_TEMPER_LIVE_AND_OVERRIDES: live=%d m1=%d file=%d env=%d summary='%s'\n",

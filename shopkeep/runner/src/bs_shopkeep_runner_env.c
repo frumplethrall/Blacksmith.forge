@@ -496,6 +496,7 @@ static void build_blacksmith_runtime_env(const bs_runner_paths_t *p, const bs_sh
     if (fdir[0]) bs_runner_env_add(el, "BLACKSMITH_FORGE_DIR", fdir);
     if (ldir[0]) bs_runner_env_add(el, "BLACKSMITH_LOGS_DIR", ldir);
     if (wdir[0]) bs_runner_env_add(el, "BLACKSMITH_WINE_DIR", wdir);
+    if (p->cfg.win_gpu_temper[0]) bs_runner_env_add_default(el, "BLACKSMITH_WIN_GPU_TEMPER", p->cfg.win_gpu_temper);
     if (p->patrons_conf[0]) bs_runner_env_add(el, "BLACKSMITH_PATRONS_CONF", p->patrons_conf);
     if (p->patrons_dir[0])  bs_runner_env_add(el, "BLACKSMITH_PATRONS_DIR", p->patrons_dir);
     if (p->casts_dir[0])    bs_runner_env_add(el, "BLACKSMITH_CASTS_DIR", p->casts_dir);

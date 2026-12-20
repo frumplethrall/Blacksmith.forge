@@ -81,6 +81,8 @@ static int run_t5_temper_runtime_fencing(bs_host_t *live_host) {
     int expect_live_96 = (plive && plive->max_color_bpp_per_sample >= 96u) ? 1 : 0;
 
     int part_a = (pm1 && pm1->is_overridden == 1u && pm1->apple_gpu_family == 7u &&
+                  pm1->win_gpu.vendor_id == 0x10DEu && pm1->win_gpu.device_id == 0x2D05u &&
+                  pm1->win_gpu.is_overridden == 0u &&
                   dm1 && dm1->max_surface_w == 16384u && dm1->max_surface_h == 16384u &&
                   fm1.async_workers_max == 3u &&
                   cm1.gpu_family == 7u && cm1.hw_scope.max_tex_dim_2d == 16384u &&
