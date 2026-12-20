@@ -510,6 +510,58 @@ static int test_t5_core_temper_fence_gpu(core_test_ctx_t *tc) {
     return 0;
 }
 
+static int test_t6_dual_src_mrt_blend_legality_gpu(core_test_ctx_t *tc) {
+    bs_lib_id lib = tc->sv->submit_lib(tc->sh, BS_CORE_LIB_FLAG_AIR_BINARY, 0u,
+                                       test_core_m4ext_air_bytes(), test_core_m4ext_air_len());
+    CHECK(BS_LIB_ID_IS_VALID(lib), "T6 lib submit failed");
+    tc->sv->flush_compiles(tc->sh);
+
+    /* Packed MTLBlendFactor: 15=Source1Color, 16=OneMinusSource1Color, 17=Source1Alpha, 18=OneMinusSource1Alpha */
+    const uint32_t bf_dual = (1u << 20) | 15u | (16u << 5) | (17u << 10) | (18u << 15);
+    const uint32_t bf_oob  = (1u << 20) | 31u | (31u << 5) | (31u << 10) | (31u << 15);
+
+    /* (A) Legal single-RT dual-source blend */
+    bs_core_pso_desc_t p_ok = { 0 };
+    snprintf(p_ok.vs_entry, sizeof(p_ok.vs_entry), "vs_dual_src_tri");
+    snprintf(p_ok.fs_entry, sizeof(p_ok.fs_entry), "fs_dual_src_ok");
+    p_ok.color_format = BS_CORE_FMT_BGRA8_UNORM; p_ok.color_write_mask = 0x1Fu;
+    p_ok.sample_count = 1u; p_ok.blend_enable = 1u; p_ok.blend_factors = bf_dual;
+    bs_pso_id id_ok = tc->sv->submit_pso(tc->sh, &p_ok, lib, lib, NULL, 0u, NULL, 0u);
+
+    /* (B) Illegal MRT + Source1* on colorAttachments[0] (reproduces Metal validateWithDevice:5101) */
+    bs_core_pso_desc_t p_mrt0 = p_ok;
+    snprintf(p_mrt0.fs_entry, sizeof(p_mrt0.fs_entry), "fs_mrt_2");
+    p_mrt0.extra_color_count = 1u; p_mrt0.extra_color_formats[0] = BS_CORE_FMT_BGRA8_UNORM;
+    p_mrt0.extra_write_mask[0] = 0x1Fu;
+    bs_pso_id id_mrt0 = tc->sv->submit_pso(tc->sh, &p_mrt0, lib, lib, NULL, 0u, NULL, 0u);
+
+    /* (C) Illegal Source1* on colorAttachments[1] */
+    bs_core_pso_desc_t p_mrt1 = p_mrt0;
+    p_mrt1.blend_enable = 0u; p_mrt1.blend_factors = 0u;
+    p_mrt1.extra_blend_enable[0] = 1u; p_mrt1.extra_blend_factors[0] = bf_dual;
+    bs_pso_id id_mrt1 = tc->sv->submit_pso(tc->sh, &p_mrt1, lib, lib, NULL, 0u, NULL, 0u);
+
+    /* (D) Out-of-range blend factor 31 (e.g. 0xFFFFFFFFu & 31u) */
+    bs_core_pso_desc_t p_oob = p_ok;
+    snprintf(p_oob.fs_entry, sizeof(p_oob.fs_entry), "fs_mrt_2");
+    p_oob.blend_factors = bf_oob;
+    bs_pso_id id_oob = tc->sv->submit_pso(tc->sh, &p_oob, lib, lib, NULL, 0u, NULL, 0u);
+
+    tc->sv->flush_compiles(tc->sh);
+    CHECK(tc->sv->is_pso_ready(tc->sh, id_ok) && tc->sv->is_pso_ready(tc->sh, id_mrt0) &&
+          tc->sv->is_pso_ready(tc->sh, id_mrt1) && tc->sv->is_pso_ready(tc->sh, id_oob),
+          "T6 dual-src/MRT blend PSOs failed (ok=%d mrt0=%d mrt1=%d oob=%d)",
+          tc->sv->is_pso_ready(tc->sh, id_ok), tc->sv->is_pso_ready(tc->sh, id_mrt0),
+          tc->sv->is_pso_ready(tc->sh, id_mrt1), tc->sv->is_pso_ready(tc->sh, id_oob));
+
+    tc->sv->destroy_pso(tc->sh, id_ok, 0ull); tc->sv->destroy_pso(tc->sh, id_mrt0, 0ull);
+    tc->sv->destroy_pso(tc->sh, id_mrt1, 0ull); tc->sv->destroy_pso(tc->sh, id_oob, 0ull);
+    tc->sv->destroy_lib(tc->sh, lib, 0ull);
+    core_test_reap(tc, UINT64_MAX);
+    printf("  [PASS] T6_DUAL_SRC_MRT_BLEND_LEGALITY_GPU (single-RT dual-src + MRT0/MRT1/OOB legalized cleanly)\n");
+    return 0;
+}
+
 int main(void) {
     core_test_ctx_t tc;
     CHECK(core_test_init(&tc, NULL) == 1, "core_test_init failed");
@@ -518,6 +570,7 @@ int main(void) {
     if (rc == 0) rc |= test_t2_128_slot_texture_manifest_and_oob_gpu(&tc);
     if (rc == 0) rc |= test_t3_dynamic_vtx_31_and_bindless_scope_gpu(&tc);
     if (rc == 0) rc |= test_t4_dynamic_handle_pool_growth_gpu(&tc);
+    if (rc == 0) rc |= test_t6_dual_src_mrt_blend_legality_gpu(&tc);
     if (rc == 0) rc |= test_t5_core_temper_fence_gpu(&tc);
     core_test_destroy(&tc);
     if (rc == 0) printf("=== test_bs_core_hw_scope_gpu: ALL TESTS PASSED ===\n");

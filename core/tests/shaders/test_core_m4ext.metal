@@ -328,3 +328,32 @@ vertex HighVtxOut vs_high_vtx_attr20(HighVtxIn in [[stage_in]]) {
 fragment float4 fs_high_vtx_color(HighVtxOut in [[stage_in]]) {
     return in.color;
 }
+
+struct DualSrcOut {
+    float4 c0 [[color(0), index(0)]];
+    float4 c1 [[color(0), index(1)]];
+};
+
+struct Mrt2Out {
+    float4 c0 [[color(0)]];
+    float4 c1 [[color(1)]];
+};
+
+vertex float4 vs_dual_src_tri(uint vid [[vertex_id]]) {
+    float2 p = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? 3.0f : -1.0f);
+    return float4(p, 0.0f, 1.0f);
+}
+
+fragment DualSrcOut fs_dual_src_ok() {
+    DualSrcOut o;
+    o.c0 = float4(0.8f, 0.2f, 0.1f, 1.0f);
+    o.c1 = float4(0.5f, 0.5f, 0.5f, 0.5f);
+    return o;
+}
+
+fragment Mrt2Out fs_mrt_2() {
+    Mrt2Out o;
+    o.c0 = float4(0.2f, 0.8f, 0.3f, 1.0f);
+    o.c1 = float4(0.1f, 0.2f, 0.9f, 1.0f);
+    return o;
+}
