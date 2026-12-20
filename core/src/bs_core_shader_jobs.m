@@ -571,6 +571,16 @@ static uint32_t base_pso_pick_victim_locked(const core_shader_jobs_t *cc, uint64
     return victim_idx;
 }
 
+static int core_blend_uses_dual_src(uint32_t bf) {
+    if (bf == 0u) return 0;
+    for (uint32_t sh = 0u; sh < 20u; sh += 5u) {
+        uint32_t f = (bf >> sh) & 31u;
+        if (f >= (uint32_t)MTLBlendFactorSource1Color &&
+            f <= (uint32_t)MTLBlendFactorOneMinusSource1Alpha) return 1;
+    }
+    return 0;
+}
+
 static int core_base_pso_build_key(core_shader_jobs_t *cc, const bs_core_pso_desc_t *pkt,
                                    id<MTLLibrary> vlib, id<MTLLibrary> flib,
                                    int has_fs, uint32_t vs_cnt, uint32_t fs_cnt,
@@ -579,6 +589,7 @@ static int core_base_pso_build_key(core_shader_jobs_t *cc, const bs_core_pso_des
         core_lib_has_flag(cc, vlib, nil, CORE_LIB_FLAG_NO_SPEC) ||
         core_lib_has_flag(cc, flib, nil, CORE_LIB_FLAG_NO_SPEC) ||
         (pkt->pso_flags & BS_CORE_PSO_FLAG_RASTER_DISCARD) != 0u ||
+        ((pkt->blend_enable & 1u) != 0u && core_blend_uses_dual_src(pkt->blend_factors)) ||
         pkt->color_format == 0u ||
         (pkt->color_format != 0xFFFFFFFFu && pkt->color_format >= 1000u) ||
         (pkt->color_format != 0xFFFFFFFFu && pkt->color_write_mask != 0u &&

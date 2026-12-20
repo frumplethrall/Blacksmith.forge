@@ -633,7 +633,39 @@ MTL4FunctionDescriptor *NS_RETURNS_RETAINED core_shader_make_func_desc(
     return sfd;
 }
 
+static int core_blend_factor_is_dual_src(uint32_t f) {
+    return (f >= (uint32_t)MTLBlendFactorSource1Color &&
+            f <= (uint32_t)MTLBlendFactorOneMinusSource1Alpha) ? 1 : 0;
+}
+
+static MTLBlendFactor core_legalize_blend_factor(uint32_t f, int allow_dual_src,
+                                                 uint32_t *out_oob, uint32_t *out_dual) {
+    static const MTLBlendFactor kDualFallback[4] = {
+        MTLBlendFactorSourceColor, MTLBlendFactorOneMinusSourceColor,
+        MTLBlendFactorSourceAlpha, MTLBlendFactorOneMinusSourceAlpha,
+    };
+    if (f > (uint32_t)MTLBlendFactorOneMinusSource1Alpha) {
+        if (out_oob) *out_oob = 1u;
+        return MTLBlendFactorOne;
+    }
+    if (!allow_dual_src && core_blend_factor_is_dual_src(f)) {
+        if (out_dual) *out_dual = 1u;
+        return kDualFallback[f - (uint32_t)MTLBlendFactorSource1Color];
+    }
+    return (MTLBlendFactor)f;
+}
+
+static int core_has_extra_color_atts(uint32_t extra_count, const uint32_t *extra_fmts) {
+    uint32_t ec = (extra_count <= BS_CORE_MAX_COLOR_ATTS - 1u)
+                      ? extra_count : (BS_CORE_MAX_COLOR_ATTS - 1u);
+    for (uint32_t i = 0u; i < ec; i++) {
+        if (extra_fmts[i] != 0u && extra_fmts[i] != 0xFFFFFFFFu) return 1;
+    }
+    return 0;
+}
+
 static void core_configure_color_att(MTL4RenderPipelineColorAttachmentDescriptor *att,
+                                     bs_nibbler_t *nibbler, uint32_t att_idx, int allow_dual_src,
                                      uint32_t fmt, int has_fs, int unspecialized_blend,
                                      uint32_t write_mask, uint32_t blend_enable,
                                      uint32_t blend_factors) {
@@ -657,10 +689,21 @@ static void core_configure_color_att(MTL4RenderPipelineColorAttachmentDescriptor
         att.rgbBlendOperation   = bop;
         att.alphaBlendOperation = abop;
         if (blend_factors != 0u) {
-            att.sourceRGBBlendFactor        = (MTLBlendFactor)(blend_factors & 31u);
-            att.destinationRGBBlendFactor   = (MTLBlendFactor)((blend_factors >> 5) & 31u);
-            att.sourceAlphaBlendFactor      = (MTLBlendFactor)((blend_factors >> 10) & 31u);
-            att.destinationAlphaBlendFactor = (MTLBlendFactor)((blend_factors >> 15) & 31u);
+            uint32_t oob = 0u, dual = 0u;
+            att.sourceRGBBlendFactor        = core_legalize_blend_factor(blend_factors & 31u, allow_dual_src, &oob, &dual);
+            att.destinationRGBBlendFactor   = core_legalize_blend_factor((blend_factors >> 5) & 31u, allow_dual_src, &oob, &dual);
+            att.sourceAlphaBlendFactor      = core_legalize_blend_factor((blend_factors >> 10) & 31u, allow_dual_src, &oob, &dual);
+            att.destinationAlphaBlendFactor = core_legalize_blend_factor((blend_factors >> 15) & 31u, allow_dual_src, &oob, &dual);
+            if (oob) {
+                bs_nibbler_fault(nibbler, "core.shader", BS_NIB_LEVEL_WARN,
+                                 "illegal_blend_factor", __func__, att_idx, 0u,
+                                 BS_NIB_FMT_HEX, "bf", blend_factors);
+            }
+            if (dual) {
+                bs_nibbler_fault(nibbler, "core.shader", BS_NIB_LEVEL_WARN,
+                                 "dual_src_mrt_legalized", __func__, att_idx, 0u,
+                                 BS_NIB_FMT_HEX, "bf", blend_factors);
+            }
         } else {
             att.sourceRGBBlendFactor        = MTLBlendFactorSourceAlpha;
             att.destinationRGBBlendFactor   = MTLBlendFactorOneMinusSourceAlpha;
@@ -673,6 +716,7 @@ static void core_configure_color_att(MTL4RenderPipelineColorAttachmentDescriptor
 }
 
 static void core_configure_extra_color_atts(MTL4RenderPipelineColorAttachmentDescriptorArray *atts,
+                                            bs_nibbler_t *nibbler,
                                             uint32_t extra_count, const uint32_t *extra_fmts,
                                             const uint32_t *extra_wmask,
                                             const uint32_t *extra_blend_en,
@@ -684,7 +728,7 @@ static void core_configure_extra_color_atts(MTL4RenderPipelineColorAttachmentDes
     for (uint32_t i = 0u; i < ec; i++) {
         uint32_t ef = extra_fmts[i];
         if (ef == 0u || ef == 0xFFFFFFFFu) continue;
-        core_configure_color_att(atts[i + 1u], ef, has_fs, unspecialized_blend,
+        core_configure_color_att(atts[i + 1u], nibbler, i + 1u, 0, ef, has_fs, unspecialized_blend,
                                  extra_wmask[i], extra_blend_en[i], extra_blend_fac[i]);
     }
 }
@@ -776,9 +820,11 @@ MTL4RenderPipelineDescriptor *NS_RETURNS_RETAINED core_shader_build_rpd(
                 MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
         }
         uint32_t c0_fmt = (pkt->color_format != 0xFFFFFFFFu) ? pkt->color_format : 0u;
-        core_configure_color_att(rpd.colorAttachments[0], c0_fmt, has_fs, unspecialized_blend,
-                                 pkt->color_write_mask, pkt->blend_enable, pkt->blend_factors);
-        core_configure_extra_color_atts(rpd.colorAttachments, pkt->extra_color_count,
+        bs_nibbler_t *nib = sh ? sh->nibbler : NULL;
+        int has_extra = core_has_extra_color_atts(pkt->extra_color_count, pkt->extra_color_formats);
+        core_configure_color_att(rpd.colorAttachments[0], nib, 0u, !has_extra, c0_fmt, has_fs,
+                                 unspecialized_blend, pkt->color_write_mask, pkt->blend_enable, pkt->blend_factors);
+        core_configure_extra_color_atts(rpd.colorAttachments, nib, pkt->extra_color_count,
                                         pkt->extra_color_formats, pkt->extra_write_mask,
                                         pkt->extra_blend_enable, pkt->extra_blend_factors,
                                         has_fs, unspecialized_blend);
@@ -835,9 +881,11 @@ MTL4MeshRenderPipelineDescriptor *NS_RETURNS_RETAINED core_shader_build_mesh_des
                 MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
         }
         uint32_t mc0_fmt = (pkt->color_format != 0xFFFFFFFFu) ? pkt->color_format : 0u;
-        core_configure_color_att(mpd.colorAttachments[0], mc0_fmt, 1, 0,
+        bs_nibbler_t *mnib = sh ? sh->nibbler : NULL;
+        int m_extra = core_has_extra_color_atts(pkt->extra_color_count, pkt->extra_color_formats);
+        core_configure_color_att(mpd.colorAttachments[0], mnib, 0u, !m_extra, mc0_fmt, 1, 0,
                                  pkt->color_write_mask, pkt->blend_enable, pkt->blend_factors);
-        core_configure_extra_color_atts(mpd.colorAttachments, pkt->extra_color_count,
+        core_configure_extra_color_atts(mpd.colorAttachments, mnib, pkt->extra_color_count,
                                         pkt->extra_color_formats, pkt->extra_write_mask,
                                         pkt->extra_blend_enable, pkt->extra_blend_factors,
                                         1, 0);
