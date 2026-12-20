@@ -67,6 +67,52 @@ typedef int  (*bs_ingress_pe_start_fn_t)(const bs_ingress_pe_start_args_t *args)
 typedef int  (*bs_ingress_pe_dispatch_fn_t)(uint32_t op, void *args);
 typedef void (*bs_ingress_pe_stop_fn_t)(void);
 
+enum bs_ingress_op {
+    BS_INGRESS_OP_DISP_SURFACE              = 20u,
+    BS_INGRESS_OP_DISP_SWAPCHAIN            = 21u,
+    BS_INGRESS_OP_DISP_PRESENT              = 22u,
+    BS_INGRESS_OP_DISP_DRAIN_CMDS           = 23u,
+    BS_INGRESS_OP_DISP_SET_CURSOR           = 24u,
+    BS_INGRESS_OP_DISP_GET_CURSOR_DEBUG     = 25u,
+    BS_INGRESS_OP_DISP_SET_CURSOR_CLIP      = 26u,
+    BS_INGRESS_OP_DISP_WAIT_CMDS            = 27u,
+    BS_INGRESS_OP_DISP_WAKE                 = 28u,
+    BS_INGRESS_OP_DISP_INJECT_INPUT         = 29u,
+    BS_INGRESS_OP_CORE_WAIT_IDLE            = 30u,
+    BS_INGRESS_OP_CORE_GET_STATS            = 32u,
+    BS_INGRESS_OP_CORE_GET_UMA              = 33u,
+    BS_INGRESS_OP_CORE_DONE_FRAME           = 34u,
+    BS_INGRESS_OP_CORE_WAIT_FRAME           = 35u,
+    BS_INGRESS_OP_CORE_SET_UMA              = 36u,
+    BS_INGRESS_OP_GDI_CREATE                = 40u,
+    BS_INGRESS_OP_GDI_RESIZE                = 41u,
+    BS_INGRESS_OP_GDI_FLUSH                 = 42u,
+    BS_INGRESS_OP_GDI_BLIT                  = 43u,
+    BS_INGRESS_OP_GDI_SET_TITLE             = 44u,
+    BS_INGRESS_OP_GDI_SET_FRAME             = 45u,
+    BS_INGRESS_OP_GDI_DESTROY               = 46u,
+    BS_INGRESS_OP_GDI_GET_INFO              = 47u,
+    BS_INGRESS_OP_POSTFX_REG_STAGE          = 80u,
+    BS_INGRESS_OP_POSTFX_UNREG              = 81u,
+    BS_INGRESS_OP_POSTFX_SET_EN             = 82u,
+    BS_INGRESS_OP_POSTFX_UPD_PARAMS         = 83u,
+    BS_INGRESS_OP_POSTFX_UPLOAD_LUT         = 84u,
+    BS_INGRESS_OP_POSTFX_DESTROY_LUT        = 85u,
+    BS_INGRESS_OP_POSTFX_REG_CUSTOM         = 86u,
+    BS_INGRESS_OP_POSTFX_EXECUTE            = 87u,
+    BS_INGRESS_OP_POSTFX_GET_STATS          = 88u,
+    BS_INGRESS_OP_OVERLAY_CREATE            = 90u,
+    BS_INGRESS_OP_OVERLAY_PRESENT_IOSURFACE = 91u,
+    BS_INGRESS_OP_OVERLAY_SET_INTERACTIVE   = 92u,
+    BS_INGRESS_OP_OVERLAY_DESTROY           = 93u,
+    BS_INGRESS_OP_OVERLAY_SET_VISIBLE       = 94u,
+    BS_INGRESS_OP_OVERLAY_UPLOAD_BGRA       = 95u,
+    BS_INGRESS_OP_OVERLAY_SET_RECT          = 96u,
+    BS_INGRESS_OP_PATRON_BIND               = 100u,
+    BS_INGRESS_OP_PATRON_CALL               = 101u,
+    BS_INGRESS_OP_PATRON_BATCH              = 102u,
+};
+
 /* ============================================================================
  * GDI Flush & Blit Wire Flags / PODs
  * ============================================================================ */

@@ -63,7 +63,7 @@ Windows games running inside Wine/FEX call into Blacksmith through `bs_ingress_r
 | Symbols | Header | Contract | Use instead of |
 | :--- | :--- | :--- | :--- |
 | `bs_ingress_rt_t` / `bs_ingress_create_info_t` / `bs_ingress_rt_create` / `bs_ingress_rt_upgrade` / `bs_ingress_rt_destroy` / `bs_ingress_rt_shutdown_non_appkit` / `bs_ingress_dispatch` / `BS_INGRESS_WAIT_FLAG_GPU_SUBMITTED` / `BS_INGRESS_WAIT_FLAG_PROGRESS` / `bs_ingress_frame_arg_t` | `shopkeep/ingress/include/bs_shopkeep_ingress.h` | Opaque Wine/FEX ingress runtime lifecycle, in-place `GDI_ONLY`-to-`FULL`/UMA promotion, 64-bit opcode dispatcher, and frame-wait submitted/progress flags. | Direct cross-boundary calls from Wine PE shims into Patrons/Core, tearing down ingress, or blind GPU wait retries. |
-| `BS_INGRESS_OP_PATRON_BIND` / `BS_INGRESS_OP_PATRON_CALL` / `BS_INGRESS_OP_PATRON_BATCH` / `BS_INGRESS_PTR_MASK_IN` / `BS_INGRESS_PTR_MASK_OUT` / `bs_ingress_patron_bind_t` / `bs_ingress_patron_call_t` / `bs_ingress_patron_batch_t` | `shopkeep/ingress/include/bs_shopkeep_ingress.h` | Generic bind-once O(1) Patron Guest RPC opcodes (`100..102`), bidirectional WoW64 `ptr_mask` macros (`0..15` in, `16..31` out), and 8B-aligned batch payloads. | Adding per-Patron opcodes to `bs_shopkeep_ingress.h` or resolving Patron capabilities by string on every guest call. |
+| `BS_INGRESS_PTR_MASK_IN` / `BS_INGRESS_PTR_MASK_OUT` / `bs_ingress_patron_bind_t` / `bs_ingress_patron_call_t` / `bs_ingress_patron_batch_t` | `shopkeep/ingress/include/bs_shopkeep_ingress.h` | Bidirectional WoW64 `ptr_mask` macros (`0..15` in, `16..31` out) and bind/call/batch Guest RPC payloads. | Adding per-Patron opcodes to `bs_shopkeep_ingress.h` or resolving Patron capabilities by string on every guest call. |
 
 ---
 
