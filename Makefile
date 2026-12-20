@@ -201,7 +201,7 @@ BS_MACHO_CUR_VER   := $(BS_ABI_GEN).$(BS_MACHO_F).$(BS_MACHO_P)
 BS_MACHO_COMPAT    := $(BS_ABI_GEN).0.0
 BS_DYLIB_VER_LD := -Wl,-current_version,$(BS_MACHO_CUR_VER) -Wl,-compatibility_version,$(BS_MACHO_COMPAT)
 
-HOST_OBJS      := $(OBJ)/bs_shopkeep_config.o $(OBJ)/bs_shopkeep_policy.o $(OBJ)/bs_shopkeep_hotkeys.o $(OBJ)/bs_shopkeep_version.o $(OBJ)/bs_shopkeep_patron_manifest.o $(OBJ)/bs_shopkeep_host_hud.o $(OBJ)/bs_shopkeep_host_policy.o $(OBJ)/bs_shopkeep_host_plugin.o $(OBJ)/bs_shopkeep_host_postfx.o $(OBJ)/bs_shopkeep_host_selftest_ui.o $(OBJ)/bs_shopkeep_host_selftest_hud.o $(OBJ)/bs_shopkeep_host.o
+HOST_OBJS      := $(OBJ)/bs_shopkeep_config.o $(OBJ)/bs_shopkeep_policy.o $(OBJ)/bs_shopkeep_hotkeys.o $(OBJ)/bs_shopkeep_version.o $(OBJ)/bs_shopkeep_patron_manifest.o $(OBJ)/bs_shopkeep_host_hud.o $(OBJ)/bs_shopkeep_host_policy.o $(OBJ)/bs_shopkeep_host_plugin.o $(OBJ)/bs_shopkeep_host_postfx.o $(OBJ)/bs_shopkeep_host_selftest_ui.o $(OBJ)/bs_shopkeep_host_selftest_hud.o $(OBJ)/bs_shopkeep_host_selftest.o $(OBJ)/bs_shopkeep_host.o
 LIB_HOST       := $(BUILD)/libbs_host.a
 LIB_HOST_DYLIB := $(BUILD)/blacksmith.bsmith
 SDK_PAYLOAD_DIR := $(BUILD)/sdk-payload
@@ -552,6 +552,9 @@ $(OBJ)/bs_shopkeep_host_selftest_ui.o: shopkeep/host/src/bs_shopkeep_host_selfte
 
 $(OBJ)/bs_shopkeep_host_selftest_hud.o: shopkeep/host/src/bs_shopkeep_host_selftest_hud.c shopkeep/host/src/bs_shopkeep_host_selftest_hud.h shopkeep/host/src/bs_shopkeep_host_selftest_ui.h abi/bs_abi_selftest.h abi/bs_abi_patron_services.h shopkeep/host/include/bs_shopkeep_host.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) -fvisibility=hidden $(INC_FORGE_HOST) -c $< -o $@
+
+$(OBJ)/bs_shopkeep_host_selftest.o: shopkeep/host/src/bs_shopkeep_host_selftest.c shopkeep/host/src/bs_shopkeep_host_selftest_hud.h abi/bs_abi_selftest.h shopkeep/host/include/bs_shopkeep_host.h forge/contract/bs_forge_display_contract.h forge/contract/bs_forge_frame_contract.h forge/contract/bs_forge_sync_contract.h | $(OBJ)
+	$(CC) $(CFLAGS_OBJ) $(INC_FORGE_HOST) -c $< -o $@
 
 $(OBJ)/bs_shopkeep_host.o: shopkeep/host/src/bs_shopkeep_host.c shopkeep/host/include/bs_shopkeep_host.h shopkeep/host/src/bs_shopkeep_host_hud.h shopkeep/host/src/bs_shopkeep_host_policy.h shopkeep/host/src/bs_shopkeep_host_plugin.h shopkeep/host/src/bs_shopkeep_host_postfx.h shopkeep/runner/include/bs_shopkeep_config.h shopkeep/runner/include/bs_shopkeep_hotkeys.h shopkeep/runner/include/bs_shopkeep_version.h abi/bs_abi_config.h abi/bs_abi_version.h forge/include/bs_forge.h forge/contract/bs_forge_audio_contract.h forge/contract/bs_forge_config_contract.h forge/contract/bs_forge_frame_contract.h forge/contract/bs_forge_polish_contract.h forge/contract/bs_forge_shader_contract.h forge/contract/bs_forge_window_contract.h bellows/contract/bs_bellows_audio.h anvil/contract/bs_anvil.h smelter/contract/bs_smelter.h core/contract/bs_core_command_contract.h core/contract/bs_core_memory_contract.h core/contract/bs_core_polish_contract.h core/contract/bs_core_resource_contract.h core/contract/bs_core_sync_contract.h abi/bs_abi_polish_types.h window/include/bs_window.h window/include/bs_window_overlay.h bellows/contract/bs_bellows_os.h nibbler/contract/bs_nibbler.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_FORGE_HOST) -c $< -o $@

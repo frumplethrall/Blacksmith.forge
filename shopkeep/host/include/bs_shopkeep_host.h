@@ -16,6 +16,7 @@
 #define BS_SHOPKEEP_HOST_H
 
 #include "bs_abi_config.h"
+#include "bs_abi_selftest.h"
 #include "bs_abi_temper.h"
 #include "bs_abi_version.h"
 #include "bs_core.h"
@@ -156,6 +157,11 @@ void bs_host_ensure_app_loop(bs_host_t *host);
 /* ABI + size-checked lookup helpers via svc->lookup_service(). */
 const bs_host_window_service_v1_t *bs_host_lookup_window_v1(const bs_forge_services_v1_t *svc);
 const bs_host_frame_service_v1_t  *bs_host_lookup_frame_v1(const bs_forge_services_v1_t *svc);
+
+/* Live windowed or headless sequential Patron Graphics Output Self-Test ("selftest.gfx.*"). */
+int bs_host_run_gfx_showcase(const bs_selftest_showcase_cfg_t *cfg, bs_selftest_showcase_report_t *out);
+int bs_host_run_gfx_showcase_on_host(bs_host_t *host, const bs_selftest_showcase_cfg_t *cfg,
+                                     bs_selftest_showcase_report_t *out);
 
 #ifdef __cplusplus
 }

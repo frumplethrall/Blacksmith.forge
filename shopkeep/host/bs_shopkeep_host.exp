@@ -123,6 +123,8 @@ _bs_host_register_contract
 _bs_host_request_quit
 _bs_host_resolve_capability
 _bs_host_run
+_bs_host_run_gfx_showcase
+_bs_host_run_gfx_showcase_on_host
 _bs_host_set_hotkeys
 _bs_host_set_patron_authority
 _bs_host_shutdown_non_appkit

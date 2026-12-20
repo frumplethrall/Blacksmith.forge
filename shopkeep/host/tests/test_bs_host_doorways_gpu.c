@@ -295,6 +295,47 @@ static int run_t6_hud_temper_identity(void) {
     return 0;
 }
 
+static int t7_fail_render(void *ctx, const bs_selftest_gfx_frame_req_t *req, bs_tex_id *out_tex,
+                          char *label, uint32_t lcap, char *detail, uint32_t dcap) {
+    (void)ctx; (void)req; (void)out_tex;
+    if (label && lcap) snprintf(label, lcap, "Broken Driver");
+    if (detail && dcap) snprintf(detail, dcap, "Synthetic renderer init failure");
+    return -7;
+}
+
+static int run_t7_gfx_showcase(bs_host_t *host) {
+    bs_selftest_showcase_cfg_t scfg;
+    bs_selftest_showcase_report_t srep;
+    (void)bs_mem_zero(NULL, &scfg, sizeof(scfg));
+    scfg.size = (uint32_t)sizeof(scfg); scfg.width = 128u; scfg.height = 128u; scfg.frames_per_stage = 2u;
+    int src = bs_host_run_gfx_showcase_on_host(host, &scfg, &srep);
+    int pass_ok = (src == BS_FORGE_OK && srep.passed == 1u && srep.stage_count == 1u &&
+                   srep.stages[0].passed == 1u && srep.stages[0].non_black_texels > 0u &&
+                   srep.stages[0].nan_texels == 0u && srep.stages[0].inf_texels == 0u &&
+                   srep.win_gpu_name[0] != '\0');
+    bs_selftest_gfx_service_v1_t bad_sv = { (uint32_t)sizeof(bad_sv), BS_SELFTEST_GFX_ABI_V1, NULL, t7_fail_render, NULL };
+    bs_cap_desc_v1_t cap; (void)bs_mem_zero(NULL, &cap, sizeof(cap));
+    cap.size = (uint32_t)sizeof(cap); cap.domain = BS_CAP_DOMAIN_FEATURE;
+    cap.cap_name = "selftest.gfx.broken"; cap.provider_name = "broken.1.0";
+    cap.impl_version = BS_CAP_VERSION(1u, 0u, 0u); cap.priority = BS_CAP_PRIO_DROPIN;
+    cap.abi_version = BS_SELFTEST_GFX_ABI_V1; cap.service_ptr = &bad_sv;
+    (void)bs_forge_register_capability(bs_host_get_forge(host), 0x19999u, &cap);
+    bs_selftest_showcase_report_t frep;
+    int frc = bs_host_run_gfx_showcase_on_host(host, &scfg, &frep);
+    int fail_ok = (frc == BS_FORGE_OK && frep.passed == 0u && frep.stage_count == 1u &&
+                   frep.err_kind == BS_SELFTEST_ERR_RENDER && frep.stages[0].rc == -7 &&
+                   strstr(frep.stages[0].detail, "Synthetic renderer") != NULL);
+    if (!pass_ok || !fail_ok) {
+        fprintf(stderr, "[FAIL] T7_GFX_SHOWCASE: pass=%d (lit=%u/%u gpu='%s') fail=%d (err=%u rc=%d)\n",
+                pass_ok, srep.stages[0].non_black_texels, srep.stages[0].sampled_texels,
+                srep.win_gpu_name, fail_ok, frep.err_kind, frep.stages[0].rc);
+        return 1;
+    }
+    printf("[PASS] T7_GFX_SHOWCASE: 0-Patron Metal 4 RGB triangle (lit=%u/%u gpu='%s') + failure capture OK\n",
+           srep.stages[0].non_black_texels, srep.stages[0].sampled_texels, srep.win_gpu_name);
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
 
@@ -558,6 +599,7 @@ int main(void) {
 
     fails += run_t5_temper_runtime_fencing(host);
     fails += run_t6_hud_temper_identity();
+    fails += run_t7_gfx_showcase(host);
 
     bs_host_destroy(host);
     printf("BS_HOST_DOORWAYS_GPU_SUMMARY: fails=%d\n", fails);
