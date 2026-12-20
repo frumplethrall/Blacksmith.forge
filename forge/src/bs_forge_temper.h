@@ -13,7 +13,8 @@ struct bs_core;
 
 bs_forge_temper_t *bs_forge_temper_create(bs_mem_t *mem,
                                           const struct bs_core *core,
-                                          const char *override_or_null);
+                                          const char *override_or_null,
+                                          const char *win_gpu_override_or_null);
 void               bs_forge_temper_destroy(bs_forge_temper_t *temper);
 
 #endif /* BS_FORGE_TEMPER_H */

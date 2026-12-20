@@ -27,6 +27,7 @@ typedef struct bs_forge_create_info {
     uint32_t                async_queue_cap; /* 0 -> default 1024 queued jobs */
     int                     enable_profile;  /* 0 = shipping default (0 timer overhead); 1 = per-subsys timing */
     const char             *temper_override; /* Optional dev Temper override preset ID or .temper path (else BLACKSMITH_TEMPER) */
+    const char             *win_gpu_override;/* Optional Windows GPU preset ID ("rtx_5060"|"rtx_5070"|"rtx_5080", else auto/env) */
 } bs_forge_create_info_t;
 
 typedef struct bs_forge_stats {

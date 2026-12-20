@@ -347,7 +347,7 @@ bs_forge_t *bs_forge_create(const bs_forge_create_info_t *info) {
         return NULL;
     }
 
-    f->temper = bs_forge_temper_create(mem, cfg.core, cfg.temper_override);
+    f->temper = bs_forge_temper_create(mem, cfg.core, cfg.temper_override, cfg.win_gpu_override);
     if (!f->temper || bs_forge_temper_resolve_v1(&f->temper_vt) != BS_FORGE_OK) {
         bs_forge_temper_destroy(f->temper);
         bs_rwlock_destroy(f->reg_lock);

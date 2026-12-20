@@ -84,6 +84,19 @@ static const temper_preset_t kTemperCatalog[] = {
 static constexpr uint32_t kTemperCatalogCount =
     (uint32_t)(sizeof(kTemperCatalog) / sizeof(kTemperCatalog[0]));
 
+typedef struct temper_win_gpu_spec {
+    const char *id, *name, *alias;
+    uint32_t    device_id, vram_gb;
+} temper_win_gpu_spec_t;
+
+/* Desktop NVIDIA Blackwell (RTX 50-series) PCI IDs (Vendor 0x10DE). */
+static const temper_win_gpu_spec_t kWinGpuCatalog[3] = {
+    { "rtx_5060", "NVIDIA GeForce RTX 5060", "5060", 0x2D05u,  8u },
+    { "rtx_5070", "NVIDIA GeForce RTX 5070", "5070", 0x2F04u, 12u },
+    { "rtx_5080", "NVIDIA GeForce RTX 5080", "5080", 0x2C02u, 16u },
+};
+static constexpr uint32_t kWinGpuCatalogCount = 3u;
+
 typedef struct temper_feat_name {
     const char         *name;
     bs_temper_feature_t feat;
@@ -533,8 +546,53 @@ static void temper_apply_override(bs_mem_t *mem, bs_temper_profile_t *p,
     }
 }
 
+static const temper_win_gpu_spec_t *temper_find_win_gpu(const char *spec) {
+    if (!spec || !spec[0] || strcasecmp(spec, "auto") == 0) return nullptr;
+    for (uint32_t i = 0u; i < kWinGpuCatalogCount; i++) {
+        if (strcasecmp(kWinGpuCatalog[i].id, spec) == 0 ||
+            strcasecmp(kWinGpuCatalog[i].name, spec) == 0 ||
+            strcasecmp(kWinGpuCatalog[i].alias, spec) == 0) return &kWinGpuCatalog[i];
+    }
+    return nullptr;
+}
+
+static const temper_win_gpu_spec_t *temper_pick_win_gpu_auto(const bs_temper_profile_t *p) {
+    uint64_t ws = p->recommended_working_set;
+    int ultra = (strstr(p->temper_id, "_ultra") != nullptr);
+    int max_c = (strstr(p->temper_id, "_max")   != nullptr);
+    int pro_c = (strstr(p->temper_id, "_pro")   != nullptr);
+    if ((p->apple_gpu_family >= 9u && (max_c || ultra) && ws >= (24ull << 30)) ||
+        (p->apple_gpu_family >= 8u && ultra && ws >= (40ull << 30))) return &kWinGpuCatalog[2];
+    if ((p->apple_gpu_family >= 9u && (pro_c || ws >= (16ull << 30)) && ws >= (16ull << 30)) ||
+        max_c || ultra) return &kWinGpuCatalog[1];
+    return &kWinGpuCatalog[0];
+}
+
+static void temper_populate_win_gpu(bs_temper_profile_t *p, const char *override_or_null) {
+    const char *spec = (override_or_null && override_or_null[0])
+                           ? override_or_null : bs_forge_env_path("BLACKSMITH_WIN_GPU_TEMPER");
+    const temper_win_gpu_spec_t *wg = temper_find_win_gpu(spec);
+    uint32_t overridden = wg ? 1u : 0u;
+    if (!wg) wg = temper_pick_win_gpu_auto(p);
+    bs_temper_win_gpu_t *dst = &p->win_gpu;
+    (void)bs_mem_zero(nullptr, dst, sizeof(*dst));
+    temper_copy_str(dst->win_gpu_id, sizeof(dst->win_gpu_id), wg->id);
+    temper_copy_str(dst->gpu_name, sizeof(dst->gpu_name), wg->name);
+    temper_copy_str(dst->driver_name, sizeof(dst->driver_name), "NVIDIA");
+    temper_copy_str(dst->driver_info, sizeof(dst->driver_info), "615.00 (Blacksmith Metal 4)");
+    dst->vendor_id = 0x10DEu; dst->device_id = wg->device_id;
+    dst->subsys_id = (wg->device_id << 16) | 0x10DEu; dst->revision = 0xA1u;
+    dst->device_type = BS_TEMPER_GPU_TYPE_DISCRETE; dst->vk_driver_id = 4u;
+    dst->vk_driver_version = (615u << 22);
+    dst->win_driver_ver_hi = 0x00200000u; dst->win_driver_ver_lo = 0x000F1806u;
+    dst->is_overridden = overridden;
+    dst->nominal_vram_bytes = (uint64_t)wg->vram_gb << 30;
+    dst->effective_vram_bytes = temper_min_u64(dst->nominal_vram_bytes, p->recommended_working_set);
+}
+
 bs_forge_temper_t *bs_forge_temper_create(bs_mem_t *mem, const struct bs_core *core,
-                                          const char *override_or_null) {
+                                          const char *override_or_null,
+                                          const char *win_gpu_override_or_null) {
     bs_forge_temper_t *t = (bs_forge_temper_t *)bs_mem_host_calloc(mem, 1u, sizeof(*t));
     if (!t) return nullptr;
     t->mem                 = mem;
@@ -580,6 +638,7 @@ bs_forge_temper_t *bs_forge_temper_create(bs_mem_t *mem, const struct bs_core *c
         };
         temper_apply_override(mem, &t->profile, &live, ov);
     }
+    temper_populate_win_gpu(&t->profile, win_gpu_override_or_null);
     return t;
 }
 
@@ -663,6 +722,20 @@ static uint32_t temper_vt_list_presets(bs_temper_preset_info_t *out_items, uint3
     return n;
 }
 
+static uint32_t temper_vt_list_win_gpu_presets(bs_temper_win_gpu_preset_t *out_items, uint32_t max_items) {
+    if (!out_items || max_items == 0u) return kWinGpuCatalogCount;
+    uint32_t n = (max_items < kWinGpuCatalogCount) ? max_items : kWinGpuCatalogCount;
+    for (uint32_t i = 0u; i < n; i++) {
+        (void)bs_mem_zero(nullptr, &out_items[i], sizeof(out_items[i]));
+        temper_copy_str(out_items[i].win_gpu_id, sizeof(out_items[i].win_gpu_id), kWinGpuCatalog[i].id);
+        temper_copy_str(out_items[i].display_name, sizeof(out_items[i].display_name), kWinGpuCatalog[i].name);
+        out_items[i].vendor_id = 0x10DEu;
+        out_items[i].device_id = kWinGpuCatalog[i].device_id;
+        out_items[i].vram_gb   = kWinGpuCatalog[i].vram_gb;
+    }
+    return n;
+}
+
 static int temper_vt_format_summary(const bs_forge_temper_t *t, char *out_buf, size_t cap) {
     if (!t || !out_buf || cap == 0u) return BS_FORGE_ERR_INVALID;
     const bs_temper_profile_t *p = &t->profile;
@@ -688,7 +761,8 @@ int bs_forge_temper_resolve_v1(bs_forge_temper_contract_v1_t *out) {
     out->clamp_buffer_bytes = temper_vt_clamp_buffer_bytes;
     out->validate_tex_dims  = temper_vt_validate_tex_dims;
     out->recommend_workers  = temper_vt_recommend_workers;
-    out->list_presets       = temper_vt_list_presets;
-    out->format_summary     = temper_vt_format_summary;
+    out->list_presets         = temper_vt_list_presets;
+    out->format_summary       = temper_vt_format_summary;
+    out->list_win_gpu_presets = temper_vt_list_win_gpu_presets;
     return BS_FORGE_OK;
 }
