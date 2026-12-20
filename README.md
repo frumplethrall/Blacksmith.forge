@@ -4,7 +4,7 @@
 
 Out of the box, Forge is **100% independent of Wine, FEX, Vulkan, Direct3D, Win32, optional plugins, and desktop UI code**. It boots a Metal 4 device, opens a macOS window, compiles binary Apple AIR shaders, schedules Tile-Based Deferred Rendering (TBDR) passes, plays real-time CoreAudio, and shuts down cleanly with **zero plugins installed**.
 
-- **Current Version:** `0.4.1.0` (`BS_ABI_GEN = 4`)
+- **Current Version:** `0.4.1.1` (`BS_ABI_GEN = 4`)
 - **Platform:** Apple Silicon macOS (Metal 4.0 / 4.1, arm64)
 - **Languages:** Pure C23 core, plain manual-retain-count Objective-C (`.m`) sealed inside `core/`, Swift `@_cdecl` window shell (`window/`), grandfathered C++20 inside `smelter/`
 

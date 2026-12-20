@@ -13,6 +13,7 @@
 #include <mach/mach.h>
 #include <mach/thread_info.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,27 @@ static uint64_t thread_cpu_us(void) {
     uint64_t u = (uint64_t)info.user_time.seconds * 1000000ull + (uint64_t)info.user_time.microseconds;
     uint64_t s = (uint64_t)info.system_time.seconds * 1000000ull + (uint64_t)info.system_time.microseconds;
     return u + s;
+}
+
+typedef struct rb_sig_pumper_arg {
+    pthread_t target;
+    int       stop;
+} rb_sig_pumper_arg_t;
+
+static void rb_sig_preempt_handler(int sig) {
+    (void)sig;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < 250000ull) {}
+}
+
+static void *rb_sig_pumper_thread(void *p) {
+    rb_sig_pumper_arg_t *a = (rb_sig_pumper_arg_t *)p;
+    struct timespec ts = { 0, 1500000 };
+    while (!__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) {
+        pthread_kill(a->target, SIGUSR1);
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
 }
 
 extern "C" {
@@ -731,6 +753,42 @@ int main(void) {
         } else {
             printf("[PASS] T14_CORE_SYNC_EVENT_CAP_4096: %u/%u simultaneous MTLSharedEvents created, signaled & destroyed cleanly\n",
                    created, kN);
+        }
+    }
+
+    /* T15: Synchronous readback_texture under signal preemption between commit & signalEvent */
+    {
+        struct sigaction sa, old_sa;
+        bs_mem_zero(NULL, &sa, sizeof(sa));
+        sa.sa_handler = rb_sig_preempt_handler;
+        sa.sa_flags   = SA_RESTART;
+        sigaction(SIGUSR1, &sa, &old_sa);
+
+        rb_sig_pumper_arg_t pa = { pthread_self(), 0 };
+        pthread_t pumper;
+        pthread_create(&pumper, NULL, rb_sig_pumper_thread, &pa);
+
+        uint8_t px[128];
+        int t15_fails = 0;
+        const int kRbIters = 2000;
+        for (int i = 0; i < kRbIters; i++) {
+            bs_mem_zero(NULL, px, 16u);
+            int rc = tc.cv->readback_texture(tc.cmd, rb_tex, 0u, 10u, 1u, 1u, 1u, 128u, px, 128u);
+            if (rc != BS_CORE_OK || px[0] != 0u || px[1] != 255u || px[2] != 0u || px[3] != 255u) {
+                t15_fails++;
+            }
+        }
+
+        __atomic_store_n(&pa.stop, 1, __ATOMIC_RELEASE);
+        pthread_join(pumper, NULL);
+        sigaction(SIGUSR1, &old_sa, NULL);
+
+        if (t15_fails != 0) {
+            fprintf(stderr, "[FAIL] T15_READBACK_SIGNAL_PREEMPT_RACE: fails=%d/%d\n", t15_fails, kRbIters);
+            fails++;
+        } else {
+            printf("[PASS] T15_READBACK_SIGNAL_PREEMPT_RACE: %d/%d preempted readbacks clean\n",
+                   kRbIters, kRbIters);
         }
     }
 

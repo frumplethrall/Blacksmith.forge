@@ -46,7 +46,6 @@ typedef struct core_cmd_cb_gate {
 /* Refcounted readback feedback state (outlives core_cmd_enc_destroy safely). */
 typedef struct core_cmd_rb_fb {
     int32_t  refcnt;
-    uint64_t fb_done_val;
     uint64_t fb_err_val;
     uint32_t err_log_cnt;
 } core_cmd_rb_fb_t;

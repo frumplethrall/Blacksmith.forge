@@ -162,9 +162,7 @@ void core_cmd_enc_report(bs_core_cmd_enc_t *enc, uint32_t code, uint32_t slot,
 
 static int cmd_rb_val_done(const bs_core_cmd_enc_t *e, uint64_t v) {
     if (v == 0ull || !e) return 1;
-    if (e->rb_ev && e->rb_ev.signaledValue >= v) return 1;
-    if (e->rb_fb && __atomic_load_n(&e->rb_fb->fb_done_val, __ATOMIC_ACQUIRE) >= v) return 1;
-    return 0;
+    return (e->rb_ev && e->rb_ev.signaledValue >= v) ? 1 : 0;
 }
 
 static int cmd_wait_rb_ev(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e,
@@ -1481,7 +1479,7 @@ static void cmd_enc_commit_readback_cb(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e,
     }
     core_cmd_cb_gate_t *gate     = cmd->cb_gate;
     core_cmd_rb_fb_t   *rb_fb    = e->rb_fb;
-    id<MTLSharedEvent> rb_ev_cap = e->rb_ev;
+    id<MTLSharedEvent> rb_ev_cap = [e->rb_ev retain];
     core_cmd_cb_gate_retain(gate);
     cmd_rb_fb_retain(rb_fb);
 
@@ -1489,16 +1487,14 @@ static void cmd_enc_commit_readback_cb(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e,
     [rb_co addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         @autoreleasepool {
             NSError *err = fb.error;
-            if (rb_fb) {
-                if (err) cmd_atomic_max_u64(&rb_fb->fb_err_val, target_val);
-                cmd_atomic_max_u64(&rb_fb->fb_done_val, target_val);
-            }
             if (err) {
+                if (rb_fb) cmd_atomic_max_u64(&rb_fb->fb_err_val, target_val);
                 if (rb_ev_cap && rb_ev_cap.signaledValue < target_val) rb_ev_cap.signaledValue = target_val;
                 cmd_enc_log_readback_err(err, fb, rb_fb, tr, gate);
             }
         }
         bs_mem_host_free(NULL, tr);
+        [rb_ev_cap release];
         cmd_rb_fb_release(rb_fb);
         core_cmd_cb_gate_release(gate);
     }];
@@ -1530,7 +1526,7 @@ static int cmd_enc_readback_finish_sync(bs_core_cmd_enc_t *e, id<MTLBuffer> rb_b
         __atomic_store_n(&e->rb_inflight_val, 0ull, __ATOMIC_RELEASE);
         int had_err = (e->rb_fb &&
                        __atomic_load_n(&e->rb_fb->fb_err_val, __ATOMIC_ACQUIRE) >= target_val);
-        if (!had_err && e->rb_ev.signaledValue >= target_val) {
+        if (!had_err && cmd_rb_val_done(e, target_val)) {
             (void)bs_mem_copy(NULL, dst_cpu, byte_size,
                               core_resource_buf_contents(rb_buf), byte_size);
             ok = 1;
