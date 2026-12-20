@@ -62,7 +62,7 @@ Windows games running inside Wine/FEX call into Blacksmith through `bs_ingress_r
 
 | Symbols | Header | Contract | Use instead of |
 | :--- | :--- | :--- | :--- |
-| `bs_ingress_rt_t` / `bs_ingress_create_info_t` / `bs_ingress_rt_create` / `bs_ingress_rt_upgrade` / `bs_ingress_rt_destroy` / `bs_ingress_rt_shutdown_non_appkit` / `bs_ingress_dispatch` / `BS_INGRESS_WAIT_FLAG_GPU_SUBMITTED` / `BS_INGRESS_WAIT_FLAG_PROGRESS` / `bs_ingress_frame_arg_t` | `shopkeep/ingress/include/bs_shopkeep_ingress.h` | Opaque Wine/FEX ingress runtime lifecycle, in-place `GDI_ONLY`-to-`FULL`/UMA promotion, 64-bit opcode dispatcher, and frame-wait submitted/progress flags. | Direct cross-boundary calls from Wine PE shims into Patrons/Core, tearing down ingress, or blind GPU wait retries. |
+| `bs_ingress_rt_t` / `bs_ingress_create_info_t` / `bs_ingress_rt_create` / `bs_ingress_rt_upgrade` / `bs_ingress_cmd_wake_cb_t` / `bs_ingress_rt_set_cmd_wake_cb` / `bs_ingress_rt_destroy` / `bs_ingress_rt_shutdown_non_appkit` / `bs_ingress_dispatch` / `BS_INGRESS_WAIT_FLAG_GPU_SUBMITTED` / `BS_INGRESS_WAIT_FLAG_PROGRESS` / `bs_ingress_frame_arg_t` | `shopkeep/ingress/include/bs_shopkeep_ingress.h` | Opaque Wine/FEX ingress lifecycle, monotonic `HEADLESS->GDI_ONLY->FULL` upgrade, cmd-wake hook, 64-bit opcode dispatcher, and frame-wait flags. | Direct cross-boundary calls from Wine PE shims into Patrons/Core, tearing down ingress, or blind GPU wait retries. |
 
 ---
 

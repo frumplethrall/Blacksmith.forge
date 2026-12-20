@@ -78,6 +78,8 @@ struct bs_ingress_rt {
     int                                abs_move_pending;
     int                                cmd_wake_pending;
     int                                cmd_stop;
+    bs_ingress_cmd_wake_cb_t           cmd_wake_cb;
+    void                              *cmd_wake_ctx;
     bs_display_cmd_t                   cmd_ring[BS_INGRESS_CMD_RING_CAP];
     uint32_t                           cmd_head;
     uint32_t                           cmd_tail;
@@ -114,6 +116,11 @@ static int ingress_missing_cap(bs_ingress_rt_t *rt, uint32_t bit,
 static void ingress_cmd_signal_event(bs_ingress_rt_t *rt) {
     __atomic_fetch_add(&rt->cmd_event_seq, 1ull, __ATOMIC_RELEASE);
     bs_waitword_wake_all(&rt->cmd_ww);
+    bs_lock_lock(&rt->cmd_lock);
+    bs_ingress_cmd_wake_cb_t cb  = rt->cmd_wake_cb;
+    void                    *ctx = rt->cmd_wake_ctx;
+    bs_lock_unlock(&rt->cmd_lock);
+    if (cb) cb(ctx);
 }
 
 static int ingress_is_presenting_locked(const bs_ingress_rt_t *rt, uint64_t now_ns) {
@@ -341,8 +348,20 @@ int bs_ingress_rt_upgrade(bs_ingress_rt_t *rt, const bs_ingress_create_info_t *i
  *   6. win       (destroys steam overlay + NSWindow + Thread-0 & raw_mouse while rt alive).
  *   7. rt        (frees host struct & host_mem after all callback threads are joined).
  */
+void bs_ingress_rt_set_cmd_wake_cb(bs_ingress_rt_t *rt, bs_ingress_cmd_wake_cb_t cb, void *user_ctx) {
+    if (!rt) return;
+    bs_lock_lock(&rt->cmd_lock);
+    rt->cmd_wake_cb  = cb;
+    rt->cmd_wake_ctx = cb ? user_ctx : NULL;
+    bs_lock_unlock(&rt->cmd_lock);
+}
+
 static void ingress_fence_callbacks(bs_ingress_rt_t *rt, uint32_t cb_wait_ms) {
     __atomic_store_n(&rt->cmd_stop, 1, __ATOMIC_RELEASE);
+    bs_lock_lock(&rt->cmd_lock);
+    rt->cmd_wake_cb  = NULL;
+    rt->cmd_wake_ctx = NULL;
+    bs_lock_unlock(&rt->cmd_lock);
     bs_waitword_wake_all(&rt->cmd_ww);
     if (rt->disp && rt->disp->set_cmd_sink) {
         rt->disp->set_cmd_sink(rt->disp->ctx, NULL, NULL);

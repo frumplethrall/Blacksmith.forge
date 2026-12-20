@@ -279,8 +279,13 @@ typedef struct bs_ingress_overlay_rect {
     float    h;
 } bs_ingress_overlay_rect_t;
 
+typedef void (*bs_ingress_cmd_wake_cb_t)(void *user_ctx);
+
 bs_ingress_rt_t *bs_ingress_rt_create(const bs_ingress_create_info_t *info);
 int              bs_ingress_rt_upgrade(bs_ingress_rt_t *rt, const bs_ingress_create_info_t *info);
+void             bs_ingress_rt_set_cmd_wake_cb(bs_ingress_rt_t *rt,
+                                               bs_ingress_cmd_wake_cb_t cb,
+                                               void *user_ctx);
 void             bs_ingress_rt_destroy(bs_ingress_rt_t *rt);
 void             bs_ingress_rt_shutdown_non_appkit(bs_ingress_rt_t *rt);
 int              bs_ingress_dispatch(bs_ingress_rt_t *rt, uint32_t op, void *args);

@@ -266,6 +266,10 @@ static void *t9_headless_to_gdi_worker(void *arg) {
     return NULL;
 }
 
+static void t5_cmd_wake_cb(void *ctx) {
+    __atomic_fetch_add((uint32_t *)ctx, 1u, __ATOMIC_RELEASE);
+}
+
 static NSWindow *find_live_nswindow(const char *utf8_title) {
     NSString *want = [NSString stringWithUTF8String:utf8_title];
     if (!want) return nil;
@@ -487,11 +491,14 @@ int main(void) {
             cr5.native_window = 1u;
             snprintf(cr5.title, sizeof(cr5.title), "Forge Input Bus Window");
 
+            uint32_t wake_hits = 0u;
+            bs_ingress_rt_set_cmd_wake_cb(rt, t5_cmd_wake_cb, &wake_hits);
             int c5 = bs_ingress_dispatch(rt, BS_INGRESS_OP_GDI_CREATE, &cr5);
             NSWindow *w5 = find_live_nswindow("Forge Input Bus Window");
             if (w5) {
                 [w5 close]; /* Standard AppKit NSWindow close triggers delegate windowWillClose: */
             }
+            bs_ingress_rt_set_cmd_wake_cb(rt, NULL, NULL);
 
             dr.out_count = 0u;
             bs_ingress_dispatch(rt, BS_INGRESS_OP_DISP_DRAIN_CMDS, &dr);
@@ -505,12 +512,14 @@ int main(void) {
             bs_ingress_gdi_destroy_t d5 = { cr5.out_surface_id, 0u };
             bs_ingress_dispatch(rt, BS_INGRESS_OP_GDI_DESTROY, &d5);
 
-            if (c5 != BS_INGRESS_OK || !w5 || !saw_attach || !saw_sc_close || !saw_wm_close) {
-                fprintf(stderr, "[FAIL] T5_FORGE_INPUT_BUS: c5=%d w5=%p attach=%d sc=%d wm=%d cmds=%u\n",
-                        c5, (__bridge void *)w5, saw_attach, saw_sc_close, saw_wm_close, dr.out_count);
+            if (c5 != BS_INGRESS_OK || !w5 || !saw_attach || !saw_sc_close || !saw_wm_close ||
+                __atomic_load_n(&wake_hits, __ATOMIC_ACQUIRE) == 0u) {
+                fprintf(stderr, "[FAIL] T5_FORGE_INPUT_BUS: c5=%d w5=%p attach=%d sc=%d wm=%d wakes=%u cmds=%u\n",
+                        c5, (__bridge void *)w5, saw_attach, saw_sc_close, saw_wm_close, wake_hits, dr.out_count);
                 fails++;
             } else {
-                printf("[PASS] T5_FORGE_INPUT_BUS: native NSWindow close -> Forge bus -> DISP_DRAIN_CMDS (ATTACH+SC_CLOSE+WM_CLOSE)\n");
+                printf("[PASS] T5_FORGE_INPUT_BUS: native NSWindow close -> Forge bus -> DISP_DRAIN_CMDS + cmd_wake_cb=%u\n",
+                       wake_hits);
             }
         }
 

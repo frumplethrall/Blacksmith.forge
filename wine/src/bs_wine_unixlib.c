@@ -54,6 +54,7 @@ typedef struct bs_wine_unix_state {
     int                        has_pending_clip;
     uint32_t                   pending_clip_mode;
     bs_wine_hw_input_sink_fn_t hw_input_sink;
+    bs_wine_cmd_wake_fn_t      cmd_wake_cb;
     int                        dedicated_waiter_active;
     bs_wine_guest_u64_ptr_fn_t guest_u64_ptr_fn;
     uint64_t                   guest_win_base;
@@ -417,6 +418,12 @@ static uint32_t unix_upgrade_existing_locked(bs_ingress_rt_t *existing,
     return 0u;
 }
 
+static void unix_cmd_wake_trampoline(void *user_ctx) {
+    (void)user_ctx;
+    bs_wine_cmd_wake_fn_t cb = __atomic_load_n(&g_wine_unix.cmd_wake_cb, __ATOMIC_ACQUIRE);
+    if (cb) cb();
+}
+
 static uint32_t unix_start_impl(void *p_args, int is_wow64) {
     void *args_host = (is_wow64 && p_args)
                           ? wow64_guest_u64_ptr((uint64_t)(uintptr_t)p_args)
@@ -460,6 +467,9 @@ static uint32_t unix_start_impl(void *p_args, int is_wow64) {
     __atomic_store_n(&g_wine_unix.win_mode,
                      created ? ci.windowed : BS_INGRESS_WINDOW_HEADLESS, __ATOMIC_RELEASE);
     if (created) {
+        if (__atomic_load_n(&g_wine_unix.cmd_wake_cb, __ATOMIC_ACQUIRE) != NULL) {
+            bs_ingress_rt_set_cmd_wake_cb(created, unix_cmd_wake_trampoline, NULL);
+        }
         __atomic_store_n(&g_wine_unix.rt_refs, hold_replay_ref ? 1ull : 0ull, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_wine_unix.mtx);
@@ -807,6 +817,16 @@ static uint32_t wow64_unix_dispatch(void *p_args) {
 __attribute__((visibility("default")))
 void bs_wine_unixlib_set_hw_input_sink(bs_wine_hw_input_sink_fn_t sink) {
     __atomic_store_n(&g_wine_unix.hw_input_sink, sink, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default")))
+void bs_wine_unixlib_set_cmd_wake_cb(bs_wine_cmd_wake_fn_t cb) {
+    __atomic_store_n(&g_wine_unix.cmd_wake_cb, cb, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_wine_unix.mtx);
+    if (g_wine_unix.rt) {
+        bs_ingress_rt_set_cmd_wake_cb(g_wine_unix.rt, cb ? unix_cmd_wake_trampoline : NULL, NULL);
+    }
+    pthread_mutex_unlock(&g_wine_unix.mtx);
 }
 
 __attribute__((visibility("default")))

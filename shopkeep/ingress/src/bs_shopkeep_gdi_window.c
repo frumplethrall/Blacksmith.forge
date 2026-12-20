@@ -146,6 +146,10 @@ static void gdi_host_ensure_active_target(bs_gdi_window_host_t *host, uint32_t h
     if (need_dims && host->disp->on_swapchain) {
         host->disp->on_swapchain(host->disp->ctx, width, height);
     }
+    if (need_dims && host->forge) {
+        bs_window_event_t rev = { BS_WINDOW_EVENT_RESIZE, width, height, 0u };
+        (void)bs_forge_dispatch_event(host->forge, BS_FORGE_EVENT_WINDOW, &rev, (uint32_t)sizeof(rev));
+    }
 }
 
 static void gdi_host_on_window_event(void *user_ctx, const bs_surface_window_event_t *ev) {
