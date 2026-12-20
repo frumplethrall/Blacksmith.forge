@@ -105,12 +105,14 @@ void st_verify_frame(const bs_forge_display_service_v1_t *disp, bs_nibbler_t *ni
 }
 
 void st_present_and_banner(const bs_forge_display_service_v1_t *disp, const bs_forge_frame_service_v1_t *frm,
-                           st_ovl_hud_t *hud, uint32_t windowed, bs_tex_id tex, uint64_t *seq,
-                           uint32_t idx, uint32_t cnt, uint32_t pm, uint32_t fm, float prog,
-                           const char *gpu, const bs_selftest_gfx_stage_result_t *sr) {
+                           const bs_forge_sync_service_v1_t *sync, st_ovl_hud_t *hud, uint32_t windowed,
+                           bs_tex_id tex, uint64_t *seq, uint32_t idx, uint32_t cnt, uint32_t pm,
+                           uint32_t fm, float prog, const char *gpu, const bs_selftest_gfx_stage_result_t *sr) {
     if (windowed && disp && disp->vt && frm && frm->vt && frm->vt->enc_primary) {
         struct bs_core_cmd_enc *enc = frm->vt->enc_primary(frm->cmd);
-        uint64_t s = ++(*seq);
+        uint64_t sub = (sync && sync->vt && sync->vt->submitted_serial) ? sync->vt->submitted_serial(sync->sync) : 0ull;
+        uint64_t s = (sub >= *seq) ? (sub + 1ull) : (*seq + 1ull);
+        *seq = s;
         disp->vt->present_copy(disp->display, enc, tex, s);
         disp->vt->commit_encoders(disp->display, &enc, 1u, s);
     }

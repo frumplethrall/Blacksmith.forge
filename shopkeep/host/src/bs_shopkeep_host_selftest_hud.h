@@ -7,6 +7,7 @@
 #include "bs_forge_display_contract.h"
 #include "bs_forge_frame_contract.h"
 #include "bs_forge_resource_contract.h"
+#include "bs_forge_sync_contract.h"
 #include "bs_nibbler.h"
 #include "bs_shopkeep_host.h"
 
@@ -32,9 +33,9 @@ void st_ovl_hud_destroy(st_ovl_hud_t *oh);
 void st_verify_frame(const bs_forge_display_service_v1_t *disp, bs_nibbler_t *nib,
                      uint64_t base_faults, bs_tex_id tex, bs_selftest_gfx_stage_result_t *res);
 void st_present_and_banner(const bs_forge_display_service_v1_t *disp, const bs_forge_frame_service_v1_t *frm,
-                           st_ovl_hud_t *hud, uint32_t windowed, bs_tex_id tex, uint64_t *seq,
-                           uint32_t idx, uint32_t cnt, uint32_t pm, uint32_t fm, float prog,
-                           const char *gpu, const bs_selftest_gfx_stage_result_t *sr);
+                           const bs_forge_sync_service_v1_t *sync, st_ovl_hud_t *hud, uint32_t windowed,
+                           bs_tex_id tex, uint64_t *seq, uint32_t idx, uint32_t cnt, uint32_t pm,
+                           uint32_t fm, float prog, const char *gpu, const bs_selftest_gfx_stage_result_t *sr);
 uint32_t st_collect_stages(bs_host_t *host, const bs_selftest_gfx_service_v1_t **svcs,
                            bs_selftest_showcase_report_t *out, const bs_selftest_gfx_service_v1_t *fb);
 #endif

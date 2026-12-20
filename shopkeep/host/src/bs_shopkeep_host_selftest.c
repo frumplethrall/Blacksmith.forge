@@ -46,7 +46,7 @@ static int st_tick(bs_host_t *host, void *vctx, uint64_t fidx, double dt) {
     c->sframes++; sr->frames_rendered = c->sframes;
     double ms = (double)(bs_os_uptime_ns() - c->t0_ns) / 1e6;
     float prog = c->windowed ? (float)(ms / (double)c->stage_ms) : (float)c->sframes / (float)c->frames_cap;
-    st_present_and_banner(c->disp, c->frm, &c->hud, c->windowed, tex, &c->seq, c->cur, c->count, c->pass_m, c->fail_m, prog, c->out->win_gpu_name, sr);
+    st_present_and_banner(c->disp, c->frm, c->sync, &c->hud, c->windowed, tex, &c->seq, c->cur, c->count, c->pass_m, c->fail_m, prog, c->out->win_gpu_name, sr);
     if (!sr->passed || (c->windowed && ms >= (double)c->stage_ms) || (!c->windowed && c->sframes >= c->frames_cap)) {
         sr->avg_fps = (ms > 1.0) ? (float)((double)c->sframes * 1000.0 / ms) : 60.0f;
         if (sv && sv->cleanup) sv->cleanup(sv->ctx);
