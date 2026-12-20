@@ -96,6 +96,11 @@ void st_verify_frame(const bs_forge_display_service_v1_t *disp, bs_nibbler_t *ni
     } else if (!res->sampled_texels || !res->non_black_texels) {
         res->err_kind = BS_SELFTEST_ERR_BLACK_FRAME;
         (void)snprintf(res->detail, sizeof(res->detail), "Rendered frame was completely black (0/%u lit pixels)", res->sampled_texels);
+    } else if ((ts.max_rgba[0] - ts.min_rgba[0]) < 0.15f &&
+               (ts.max_rgba[1] - ts.min_rgba[1]) < 0.15f &&
+               (ts.max_rgba[2] - ts.min_rgba[2]) < 0.15f) {
+        res->err_kind = BS_SELFTEST_ERR_BLACK_FRAME;
+        (void)snprintf(res->detail, sizeof(res->detail), "Output was a flat solid frame (no visible triangle geometry)");
     } else if (res->nibbler_faults) {
         res->err_kind = BS_SELFTEST_ERR_FAULTS;
         (void)snprintf(res->detail, sizeof(res->detail), "Renderer tripped %u Core/Nibbler fault(s)", res->nibbler_faults);
