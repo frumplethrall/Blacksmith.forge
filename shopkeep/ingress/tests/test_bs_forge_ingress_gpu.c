@@ -504,7 +504,7 @@ int main(int argc, char **argv) {
         bs_mem_zero(NULL, &ans, sizeof(ans));
         uint32_t out_l = 0u;
         int rc = vk_exec(rt, vk_ch, VK_KIND_ASK, &ask, (uint32_t)sizeof(ask), &ans, (uint32_t)sizeof(ans), &out_l);
-        if (rc != BS_INGRESS_OK || out_l < sizeof(ans) || ans.vendor_id != 0x106Bu) {
+        if (rc != BS_INGRESS_OK || out_l < sizeof(ans) || ans.vendor_id != 0x10DEu) {
             fprintf(stderr, "[FAIL] T1_INGRESS_ASK_PROPS: rc=%d len=%u vendor=0x%x\n", rc, out_l, ans.vendor_id);
             fails++;
         } else {

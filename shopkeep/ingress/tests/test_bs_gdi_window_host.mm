@@ -598,7 +598,7 @@ int main(void) {
                     uctx.had_uma_before != 0 || !uctx.had_gdi_win_before ||
                     uctx.upgrade_rc != BS_INGRESS_OK || !uctx.gdi_win_gone_after ||
                     !uctx.game_win_present_after || !uctx.app_running_after ||
-                    !uma_ok || uctx.vk_rc != BS_INGRESS_OK || uctx.vk_vendor != 0x106Bu ||
+                    !uma_ok || uctx.vk_rc != BS_INGRESS_OK || uctx.vk_vendor != 0x10DEu ||
                     uctx.gdi_info_rc != BS_INGRESS_OK || [NSApp isRunning] ||
                     after8 != baseline_windows) {
                     fprintf(stderr,
