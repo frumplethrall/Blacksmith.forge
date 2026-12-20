@@ -344,6 +344,79 @@ struct p_overlay_service_v1 {
     void  (*get_stats)(const void *ctx, p_overlay_stats_t *out_stats);
 };
 
+/* ============================================================================
+ * Agnostic DXGI Service Contract ("dxgi.v1", capability "driver.dxgi")
+ * ============================================================================ */
+#define P_DXGI_SERVICE_NAME       "dxgi.v1"
+#define P_DXGI_ABI_V1             1u
+#define P_DXGI_MAX_SWAPCHAINS     16u
+#define P_DXGI_MAX_BUFFERS        8u
+#define P_DXGI_MAX_MODES          64u
+#define P_DXGI_SC_FLAG_CPU_UPLOAD 1u
+#define P_DXGI_PRESENT_NO_SCANOUT 0x80000000u
+
+typedef struct p_dxgi_adapter_desc {
+    char     description[128];
+    uint32_t vendor_id, device_id, subsys_id, revision;
+    uint32_t luid_low;
+    int32_t  luid_high;
+    uint32_t flags, is_discrete;
+    uint64_t dedicated_vram, dedicated_sys_mem, shared_sys_mem;
+    uint32_t win_driver_ver_hi, win_driver_ver_lo;
+} p_dxgi_adapter_desc_t;
+
+typedef struct p_dxgi_vmem_info {
+    uint64_t budget, current_usage, available_for_reservation, current_reservation;
+} p_dxgi_vmem_info_t;
+
+typedef struct p_dxgi_output_desc {
+    char     device_name[32];
+    int32_t  left, top, right, bottom;
+    uint32_t refresh_num, refresh_den, bits_per_color, color_space;
+    uint32_t attached, hdr_capable;
+    float    min_luminance, max_luminance, max_full_frame_luminance;
+    uint32_t _pad;
+} p_dxgi_output_desc_t;
+
+typedef struct p_dxgi_mode_desc {
+    uint32_t width, height, refresh_num, refresh_den;
+    uint32_t dxgi_format, scanline_order, scaling, _pad;
+} p_dxgi_mode_desc_t;
+
+typedef struct p_dxgi_swapchain_desc {
+    uint32_t width, height, buffer_count, dxgi_format;
+    uint32_t swap_effect, flags, sample_count, hwnd;
+} p_dxgi_swapchain_desc_t;
+
+typedef struct p_dxgi_backbuffer {
+    bs_tex_id tex_id;
+    uint32_t  width, height, dxgi_format, core_pixel_format;
+} p_dxgi_backbuffer_t;
+
+typedef struct p_dxgi_frame_stats {
+    uint64_t present_count, sync_refresh_count, qpc_time;
+    uint32_t width, height, current_idx, color_space;
+} p_dxgi_frame_stats_t;
+
+typedef struct p_dxgi_service_v1 {
+    uint32_t size, abi_version; /* P_DXGI_ABI_V1 */
+    void    *ctx;
+    int (*get_adapter_desc)(void *ctx, uint32_t adapter_idx, p_dxgi_adapter_desc_t *out);
+    int (*query_video_memory)(void *ctx, uint32_t adapter_idx, p_dxgi_vmem_info_t *out);
+    int (*get_output_desc)(void *ctx, uint32_t adapter_idx, uint32_t output_idx, p_dxgi_output_desc_t *out);
+    int (*enum_modes)(void *ctx, uint32_t adapter_idx, uint32_t output_idx, uint32_t dxgi_fmt,
+                      p_dxgi_mode_desc_t *out_modes, uint32_t max_modes, uint32_t *out_count);
+    int (*swapchain_create)(void *ctx, const p_dxgi_swapchain_desc_t *desc, uint32_t *out_sc_id);
+    int (*swapchain_destroy)(void *ctx, uint32_t sc_id);
+    int (*swapchain_resize)(void *ctx, uint32_t sc_id, uint32_t w, uint32_t h, uint32_t buf_count, uint32_t dxgi_fmt);
+    int (*swapchain_get_buffer)(void *ctx, uint32_t sc_id, uint32_t buf_idx, p_dxgi_backbuffer_t *out_bb);
+    int (*swapchain_get_current_index)(void *ctx, uint32_t sc_id, uint32_t *out_idx);
+    int (*swapchain_present)(void *ctx, uint32_t sc_id, uint32_t sync_interval, uint32_t flags);
+    int (*swapchain_get_stats)(void *ctx, uint32_t sc_id, p_dxgi_frame_stats_t *out_stats);
+    int (*swapchain_set_color_space)(void *ctx, uint32_t sc_id, uint32_t dxgi_cs);
+    int (*swapchain_check_color_space)(void *ctx, uint32_t sc_id, uint32_t dxgi_cs, uint32_t *out_support);
+} p_dxgi_service_v1_t;
+
 #ifdef __cplusplus
 }
 #endif
