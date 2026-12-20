@@ -33,7 +33,9 @@ static const struct user_driver_funcs g_blacksmith_driver_funcs = {
 static NTSTATUS unix_init(void *args) {
     (void)args;
     __wine_set_user_driver(&g_blacksmith_driver_funcs, WINE_GDI_DRIVER_VERSION);
+    bs_drv_input_init_wake();
     bs_drv_gdi_register_hw_input_sink(bs_drv_input_inject_batch);
+    bs_drv_gdi_register_cmd_wake_cb(bs_drv_input_on_cmd_wake);
     const char *e = getenv("BS_WINEDRV_LOG");
     if (e && e[0] && e[0] != '0') {
         fprintf(stderr, "wineblacksmith: registered Forge GDI + display user driver v0x%x\n",

@@ -8,6 +8,7 @@
  * across window resizes so Win32 windows resize smoothly without recreation.
  */
 #include "bs_drv_gdi_bridge.h"
+#include "bs_drv_input.h"
 
 #include "bs_shopkeep_ingress.h"
 #include "bs_wine_abi.h"
@@ -47,8 +48,10 @@ typedef struct bs_drv_bridge_state {
     int                               ingress_checked;
     bs_wine_unix_dispatch_fn_t        dispatch_fn;
     bs_wine_set_hw_input_sink_fn_t    set_sink_fn;
+    bs_wine_set_cmd_wake_cb_fn_t      set_wake_fn;
     bs_wine_has_dedicated_waiter_fn_t has_waiter_fn;
     bs_wine_hw_input_sink_fn_t        pending_sink;
+    bs_wine_cmd_wake_fn_t             pending_wake;
     int                               trace_state; /* 0=unchecked, 1=disabled, 2=enabled */
     FILE                             *trace_fp;
     int                               win_mode_cached;
@@ -58,21 +61,25 @@ typedef struct bs_drv_bridge_state {
 
 /* Single Wine driver module state (mirrors Wine's process-global user driver) */
 static bs_drv_bridge_state_t g_bridge = {
-    PTHREAD_MUTEX_INITIALIZER, 0, NULL, NULL, NULL, NULL, 0, NULL, 0, 0u, {{0}}
+    PTHREAD_MUTEX_INITIALIZER, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, 0u, {{0}}
 };
 
 __attribute__((destructor))
 static void drv_bridge_on_unload(void) {
     pthread_mutex_lock(&g_bridge.lock);
     bs_wine_set_hw_input_sink_fn_t set_sink = g_bridge.set_sink_fn;
+    bs_wine_set_cmd_wake_cb_fn_t   set_wake = g_bridge.set_wake_fn;
     g_bridge.pending_sink = NULL;
+    g_bridge.pending_wake = NULL;
     if (g_bridge.trace_fp) {
         fclose(g_bridge.trace_fp);
         g_bridge.trace_fp = NULL;
     }
     __atomic_store_n(&g_bridge.trace_state, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_bridge.lock);
+    if (set_wake) set_wake(NULL);
     if (set_sink) set_sink(NULL);
+    bs_drv_input_shutdown_wake();
 }
 
 static void drv_trace_line(const char *fmt, ...) {
@@ -158,9 +165,13 @@ static bs_wine_unix_dispatch_fn_t resolve_ingress_dispatch(void) {
         if (h) {
             g_bridge.dispatch_fn   = (bs_wine_unix_dispatch_fn_t)dlsym(h, "bs_wine_unixlib_ensure_and_dispatch");
             g_bridge.set_sink_fn   = (bs_wine_set_hw_input_sink_fn_t)dlsym(h, "bs_wine_unixlib_set_hw_input_sink");
+            g_bridge.set_wake_fn   = (bs_wine_set_cmd_wake_cb_fn_t)dlsym(h, "bs_wine_unixlib_set_cmd_wake_cb");
             g_bridge.has_waiter_fn = (bs_wine_has_dedicated_waiter_fn_t)dlsym(h, "bs_wine_unixlib_has_dedicated_waiter");
             if (g_bridge.set_sink_fn && g_bridge.pending_sink) {
                 g_bridge.set_sink_fn(g_bridge.pending_sink);
+            }
+            if (g_bridge.set_wake_fn && g_bridge.pending_wake) {
+                g_bridge.set_wake_fn(g_bridge.pending_wake);
             }
         }
     }
@@ -329,6 +340,7 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
     if (!hwnd || !surface_rect || !surface) return FALSE;
     /* Never spawn a fullscreen native macOS window for Wine's background desktop HWND. */
     if (hwnd == NtUserGetDesktopWindow()) return FALSE;
+    bs_drv_input_ensure_queue_fd();
 
     /* Reuse existing driver surface when geometry already matches */
     if (*surface && (*surface)->funcs == &g_bs_surface_funcs) {
@@ -482,6 +494,7 @@ void bs_drv_window_pos_changed(HWND hwnd, HWND insert_after, HWND owner_hint, UI
                                const struct window_rects *rects, struct window_surface *surface) {
     (void)insert_after; (void)owner_hint; (void)surface;
     if (!hwnd || !rects) return;
+    if (hwnd != NtUserGetDesktopWindow()) bs_drv_input_ensure_queue_fd();
 
     int32_t x = (int32_t)rects->visible.left;
     int32_t y = (int32_t)rects->visible.top;
@@ -575,6 +588,15 @@ void bs_drv_gdi_register_hw_input_sink(uint32_t (*sink)(const void *cmds, uint32
     } else {
         (void)resolve_ingress_dispatch();
     }
+}
+
+void bs_drv_gdi_register_cmd_wake_cb(void (*cb)(void)) {
+    pthread_mutex_lock(&g_bridge.lock);
+    g_bridge.pending_wake = cb;
+    bs_wine_set_cmd_wake_cb_fn_t set_wake = g_bridge.set_wake_fn;
+    pthread_mutex_unlock(&g_bridge.lock);
+    if (set_wake) set_wake(cb);
+    else (void)resolve_ingress_dispatch();
 }
 
 int bs_drv_gdi_has_dedicated_waiter(void) {
