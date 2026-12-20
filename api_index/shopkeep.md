@@ -57,7 +57,7 @@ if (host) {
 
 Windows games running inside Wine/FEX call into Blacksmith through `bs_ingress_rt_t` using fixed-width 64-bit-clean structs (safe across x86_64, ARM64EC, and native ARM64):
 
-- **Three window modes + live upgrade:** Start in `BS_INGRESS_WINDOW_HEADLESS`, `BS_INGRESS_WINDOW_GDI_ONLY` (native macOS desktop windows for Windows launchers without opening an empty black game window), or `BS_INGRESS_WINDOW_FULL`. When a launcher spawns a 3D swapchain, `bs_ingress_rt_upgrade()` promotes the session in place to `FULL` + UMA pool without restarting.
+- **Three window modes + live upgrade:** Start in `BS_INGRESS_WINDOW_HEADLESS`, `BS_INGRESS_WINDOW_GDI_ONLY` (native macOS desktop windows for Windows launchers without opening an empty black game window), or `BS_INGRESS_WINDOW_FULL`. `bs_ingress_rt_upgrade()` monotonically promotes `HEADLESS → GDI_ONLY → FULL` + UMA pool in place without restarting.
 - **Single opcode dispatcher (`bs_ingress_dispatch`):** Routes opcodes for Display (`20..29`), Core waits/UMA (`30..36`), GDI (`40..47`), Post-FX (`80..88`), Overlays (`90..96`), and generic out-of-tree Patron Guest RPC (`100..102`, including Vulkan `"guest.rpc.vk"`) straight to Forge-resolved Patrons—returning `BS_INGRESS_ERR_MISSING_CAP` (`-44`) cleanly (with a one-shot Nibbler fault) if the required Patron is not installed.
 
 | Symbols | Header | Contract | Use instead of |

@@ -370,10 +370,17 @@ static void unix_dispatch_cursor_replay(bs_ingress_rt_t *rt, unix_cursor_replay_
     unix_rt_release_kind(0);
 }
 
+static uint32_t unix_window_mode_rank(uint32_t mode) {
+    if (mode == BS_INGRESS_WINDOW_FULL)     return 2u;
+    if (mode == BS_INGRESS_WINDOW_GDI_ONLY) return 1u;
+    return 0u;
+}
+
 static uint32_t unix_upgrade_existing_locked(bs_ingress_rt_t *existing,
                                              const bs_ingress_create_info_t *ci) {
+    uint32_t cur_mode  = __atomic_load_n(&g_wine_unix.win_mode, __ATOMIC_ACQUIRE);
     int promoting_full = (ci->windowed == BS_INGRESS_WINDOW_FULL &&
-                          g_wine_unix.win_mode != BS_INGRESS_WINDOW_FULL) ? 1 : 0;
+                          cur_mode != BS_INGRESS_WINDOW_FULL) ? 1 : 0;
     int upg_rc = BS_INGRESS_OK;
     if (promoting_full) {
         bs_ingress_create_info_t ci_copy = *ci;
@@ -391,12 +398,13 @@ static uint32_t unix_upgrade_existing_locked(bs_ingress_rt_t *existing,
         return 1u;
     }
 
-    if (ci->windowed == BS_INGRESS_WINDOW_FULL) {
-        g_wine_unix.win_mode = BS_INGRESS_WINDOW_FULL;
+    if (unix_window_mode_rank(ci->windowed) > unix_window_mode_rank(cur_mode)) {
+        cur_mode = ci->windowed;
+        __atomic_store_n(&g_wine_unix.win_mode, cur_mode, __ATOMIC_RELEASE);
         g_wine_unix.windowed = 1;
     }
     unix_cursor_replay_t rep;
-    int hold_replay_ref = (g_wine_unix.win_mode == BS_INGRESS_WINDOW_FULL)
+    int hold_replay_ref = (cur_mode == BS_INGRESS_WINDOW_FULL)
                               ? unix_take_pending_cursor_locked(&rep) : 0;
     if (hold_replay_ref) {
         __atomic_fetch_add(&g_wine_unix.rt_refs, 1ull, __ATOMIC_ACQ_REL);
@@ -449,7 +457,8 @@ static uint32_t unix_start_impl(void *p_args, int is_wow64) {
                               ? unix_take_pending_cursor_locked(&rep) : 0;
     __atomic_store_n(&g_wine_unix.rt, created, __ATOMIC_RELEASE);
     g_wine_unix.windowed = (created && ci.windowed) ? 1 : 0;
-    g_wine_unix.win_mode = created ? ci.windowed : BS_INGRESS_WINDOW_HEADLESS;
+    __atomic_store_n(&g_wine_unix.win_mode,
+                     created ? ci.windowed : BS_INGRESS_WINDOW_HEADLESS, __ATOMIC_RELEASE);
     if (created) {
         __atomic_store_n(&g_wine_unix.rt_refs, hold_replay_ref ? 1ull : 0ull, __ATOMIC_RELEASE);
     }
@@ -814,7 +823,7 @@ int bs_wine_unixlib_ensure_and_dispatch(uint32_t op, void *args, uint32_t defaul
         if (!c) return BS_INGRESS_ERR_INVALID;
         pthread_mutex_lock(&g_wine_unix.mtx);
         bs_ingress_rt_t *rt = g_wine_unix.rt;
-        if (!rt || g_wine_unix.win_mode != BS_INGRESS_WINDOW_FULL) {
+        if (!rt || __atomic_load_n(&g_wine_unix.win_mode, __ATOMIC_ACQUIRE) != BS_INGRESS_WINDOW_FULL) {
             unix_store_pending_cursor_locked(c);
             pthread_mutex_unlock(&g_wine_unix.mtx);
             return BS_INGRESS_OK;
@@ -830,7 +839,7 @@ int bs_wine_unixlib_ensure_and_dispatch(uint32_t op, void *args, uint32_t defaul
         if (!c) return BS_INGRESS_ERR_INVALID;
         pthread_mutex_lock(&g_wine_unix.mtx);
         bs_ingress_rt_t *rt = g_wine_unix.rt;
-        if (!rt || g_wine_unix.win_mode != BS_INGRESS_WINDOW_FULL) {
+        if (!rt || __atomic_load_n(&g_wine_unix.win_mode, __ATOMIC_ACQUIRE) != BS_INGRESS_WINDOW_FULL) {
             g_wine_unix.has_pending_clip  = 1;
             g_wine_unix.pending_clip_mode = c->mode;
             pthread_mutex_unlock(&g_wine_unix.mtx);
@@ -844,7 +853,9 @@ int bs_wine_unixlib_ensure_and_dispatch(uint32_t op, void *args, uint32_t defaul
     }
 
     bs_ingress_rt_t *rt = unix_rt_acquire_kind(0);
-    if (!rt) {
+    uint32_t cur_mode = __atomic_load_n(&g_wine_unix.win_mode, __ATOMIC_ACQUIRE);
+    if (!rt || unix_window_mode_rank(default_windowed) > unix_window_mode_rank(cur_mode)) {
+        if (rt) unix_rt_release_kind(0);
         bs_wine_start_args_t sa;
         (void)bs_mem_zero(NULL, &sa, sizeof(sa));
         sa.abi_version   = BS_INGRESS_ABI_VERSION;
@@ -872,7 +883,7 @@ static uint32_t unix_stop_impl(uint32_t drain_timeout_ms) {
     __atomic_store_n(&g_wine_unix.rt, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_wine_unix.dedicated_waiter_active, 0, __ATOMIC_RELEASE);
     g_wine_unix.windowed = 0;
-    g_wine_unix.win_mode = BS_INGRESS_WINDOW_HEADLESS;
+    __atomic_store_n(&g_wine_unix.win_mode, BS_INGRESS_WINDOW_HEADLESS, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_wine_unix.mtx);
 
     /* Unblock any dedicated display-command waiter and drain non-blocking dispatches
