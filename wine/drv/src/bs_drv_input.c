@@ -112,10 +112,17 @@ static void drv_cmd_post_key(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
 
 static void drv_cmd_cursor_to(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
     POINT pt = { cmd->x, cmd->y };
-    if (*active_hwnd) NtUserClientToScreen(*active_hwnd, &pt);
+    int gdi_mode = (*active_hwnd && !bs_drv_gdi_has_dedicated_waiter());
+    int32_t wx = 0, wy = 0;
+    if (gdi_mode && bs_drv_gdi_get_window_origin(*active_hwnd, &wx, &wy)) {
+        pt.x = wx + cmd->x;
+        pt.y = wy + cmd->y;
+    } else if (*active_hwnd) {
+        NtUserClientToScreen(*active_hwnd, &pt);
+    }
     int32_t raw_dx = (int32_t)cmd->b;
     int32_t raw_dy = (int32_t)cmd->c;
-    if (raw_dx != 0 || raw_dy != 0) {
+    if (raw_dx != 0 || raw_dy != 0 || gdi_mode) {
         INPUT in;
         struct raw_mouse raw;
         (void)bs_mem_zero(NULL, &in, sizeof(in));
@@ -124,10 +131,14 @@ static void drv_cmd_cursor_to(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
         in.mi.dwFlags  = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
         in.mi.dx       = pt.x;
         in.mi.dy       = pt.y;
-        raw.count      = 1u;
-        raw.data[0].x  = raw_dx;
-        raw.data[0].y  = raw_dy;
-        NtUserSendHardwareInput(*active_hwnd, SEND_HWMSG_RAWINPUT, &in, (LPARAM)&raw);
+        if (raw_dx != 0 || raw_dy != 0) {
+            raw.count      = 1u;
+            raw.data[0].x  = raw_dx;
+            raw.data[0].y  = raw_dy;
+            NtUserSendHardwareInput(*active_hwnd, SEND_HWMSG_RAWINPUT, &in, (LPARAM)&raw);
+        } else {
+            NtUserSendHardwareInput(*active_hwnd, 0, &in, 0);
+        }
         return;
     }
     NtUserSetCursorPos(pt.x, pt.y);
