@@ -45,41 +45,11 @@ typedef struct bs_ingress_handle_arg {
     uint32_t handle;
 } bs_ingress_handle_arg_t;
 
-typedef struct bs_ingress_disp_surface {
-    uint32_t hwnd;
-    uint32_t facts;
-} bs_ingress_disp_surface_t;
-
-typedef struct bs_ingress_disp_swapchain {
-    uint32_t width;
-    uint32_t height;
-} bs_ingress_disp_swapchain_t;
-
-typedef struct bs_ingress_disp_present {
-    uint32_t sdl_relative;
-    uint32_t reserved;
-} bs_ingress_disp_present_t;
-
 typedef struct bs_ingress_disp_drain {
     uint64_t out_cmds_ptr;
     uint32_t max_cmds;
     uint32_t out_count;
 } bs_ingress_disp_drain_t;
-
-typedef struct bs_ingress_disp_wait {
-    uint64_t out_cmds_ptr;
-    uint32_t max_cmds;
-    uint32_t timeout_ms;
-    uint32_t out_count;
-    uint32_t reserved;
-} bs_ingress_disp_wait_t;
-
-typedef struct bs_ingress_disp_input {
-    uint32_t event_type; /* enum bs_input_event_type */
-    uint32_t code;
-    int32_t  x;
-    int32_t  y;
-} bs_ingress_disp_input_t;
 
 #define BS_INGRESS_CURSOR_MAX_DIM 128u
 
