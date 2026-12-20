@@ -52,6 +52,13 @@ def parse_manifest_conf(path: Path) -> dict[str, str]:
     return out
 
 
+def ver4_maf(ver: object) -> tuple[int, int, int] | None:
+    if not isinstance(ver, str) or not VER4_RE.match(ver):
+        return None
+    parts = ver.split(".")
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
 def check_https_url(label: str, url: object, errs: list[str]) -> None:
     if not isinstance(url, str) or not url.startswith("https://"):
         errs.append(f"{label}: URL must start with https:// (got {url!r})")
@@ -175,10 +182,14 @@ def verify_source_dict(
             errs.append(f"{label}: id {sid!r} != manifest.conf stem {patron_manifest.get('stem')!r}")
         if patron_manifest.get("version") != ver:
             errs.append(f"{label}: version {ver!r} != manifest.conf version {patron_manifest.get('version')!r}")
-        if patron_manifest.get("min_sdk_version") != data.get("min_sdk_version"):
+        src_msdk = data.get("min_sdk_version")
+        pm_msdk = patron_manifest.get("min_sdk_version")
+        src_maf = ver4_maf(src_msdk)
+        pm_maf = ver4_maf(pm_msdk)
+        if src_maf is None or pm_maf is None or src_maf != pm_maf:
             errs.append(
-                f"{label}: min_sdk_version {data.get('min_sdk_version')!r} != "
-                f"manifest.conf {patron_manifest.get('min_sdk_version')!r}"
+                f"{label}: min_sdk_version {src_msdk!r} != "
+                f"manifest.conf {pm_msdk!r} (M.A.F floor mismatch)"
             )
     return errs
 
@@ -370,6 +381,12 @@ def run_self_test() -> None:
         sys.exit("[FAIL] audit_masterlist self-test: missed /Users/ path leak")
     if not verify_source_dict(good_src, patron_manifest={"stem": "vk", "version": "0.1.0.0", "min_sdk_version": "0.4.0.0"}):
         sys.exit("[FAIL] audit_masterlist self-test: missed manifest.conf version drift")
+    if verify_source_dict(good_src, patron_manifest={"stem": "vk", "version": "0.2.0.0", "min_sdk_version": "0.4.0.1"}):
+        sys.exit("[FAIL] audit_masterlist self-test: false positive on compatible P fix digit in manifest.conf")
+    if not verify_source_dict(good_src, patron_manifest={"stem": "vk", "version": "0.2.0.0", "min_sdk_version": "0.4.1.0"}):
+        sys.exit("[FAIL] audit_masterlist self-test: missed manifest.conf M.A.F feature-floor drift")
+    if not verify_source_dict(good_src, patron_manifest={"stem": "vk", "version": "0.2.0.0", "min_sdk_version": "0.4.0"}):
+        sys.exit("[FAIL] audit_masterlist self-test: missed non-4-part manifest.conf min_sdk_version")
 
     good_sdk = {
         "schema": "blacksmith.source.v1",
