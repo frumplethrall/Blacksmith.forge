@@ -86,6 +86,19 @@ typedef struct bs_patron_wine_spec {
     char                      gate[32];                                 /* optional feature gate (e.g. "dlss") */
 } bs_patron_wine_spec_t;
 
+typedef struct bs_patron_test_spec {
+    uint32_t has_test;         /* 1 if Contents/Resources/<stem>.test exists & parsed */
+    uint32_t schema;           /* 1 */
+    uint32_t stage_ms;         /* Suggested showcase duration in ms (0 -> host default) */
+    uint32_t show_huds;        /* 1 = display Profiler & Overlay HUDs during test */
+    uint32_t requires_count;
+    char     name[64];         /* Human-readable Patron test title */
+    char     kind[24];         /* "graphics", "overlay", "upscaler", "bridge" */
+    char     capability[64];   /* Runtime capability to run (e.g. "selftest.gfx.vk") */
+    char     description[160]; /* Plain-English test description */
+    char     requires[BS_PATRON_MANIFEST_MAX_CAPS][BS_PATRON_MANIFEST_CAP_MAX];
+} bs_patron_test_spec_t;
+
 typedef int (*bs_patron_scan_cb_t)(const bs_patron_manifest_t *manifest,
                                    const char *entry_path,
                                    void *user_ctx);
@@ -102,6 +115,10 @@ int bs_shopkeep_patron_inspect(const char *entry_path, bs_patron_manifest_t *out
  * `wine_if_present`, `wine_copy`) and `Contents/Resources/wine/{arm64ec,x64,i386}` directories
  * inside a `.patron` bundle (zero dlopen). Sets `out->dll_count = 0` when none are declared. */
 int bs_shopkeep_patron_inspect_wine(const char *entry_path, bs_patron_wine_spec_t *out);
+
+/* Statically inspects optional `<stem>.test` (or `*.test`) self-test profile inside
+ * `<bundle>/Contents/Resources/` (zero dlopen). Sets `out->has_test = 0` when none exists. */
+int bs_shopkeep_patron_inspect_test(const char *entry_path, bs_patron_test_spec_t *out);
 
 /* Scans `dir_path` in sorted order for `.patron` bundles and `.bsmith`/`.dylib` plugins (skipping
  * dotfiles) and invokes `cb` for each valid entry. Returns count visited, or <0 on error. */

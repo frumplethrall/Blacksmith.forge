@@ -613,6 +613,73 @@ int bs_shopkeep_patron_inspect_wine(const char *entry_path, bs_patron_wine_spec_
     return BS_PATRON_MANIFEST_OK;
 }
 
+typedef void (*pm_test_key_fn_t)(bs_patron_test_spec_t *o, const char *v);
+static void pm_t_schema(bs_patron_test_spec_t *o, const char *v) { o->schema = (uint32_t)strtoul(v, NULL, 10); }
+static void pm_t_stage_ms(bs_patron_test_spec_t *o, const char *v) { o->stage_ms = (uint32_t)strtoul(v, NULL, 10); }
+static void pm_t_show_huds(bs_patron_test_spec_t *o, const char *v) { o->show_huds = (strtoul(v, NULL, 10) != 0ul) ? 1u : 0u; }
+static void pm_t_name(bs_patron_test_spec_t *o, const char *v) { pm_copy_str(o->name, sizeof(o->name), v); }
+static void pm_t_kind(bs_patron_test_spec_t *o, const char *v) { pm_lower_copy(o->kind, sizeof(o->kind), v); }
+static void pm_t_cap(bs_patron_test_spec_t *o, const char *v) { pm_lower_copy(o->capability, sizeof(o->capability), v); }
+static void pm_t_desc(bs_patron_test_spec_t *o, const char *v) { pm_copy_str(o->description, sizeof(o->description), v); }
+static void pm_t_req(bs_patron_test_spec_t *o, const char *v) { pm_parse_cap_list(o->requires, &o->requires_count, v); }
+
+static const struct { const char *key; pm_test_key_fn_t fn; } kTestKeys[] = {
+    { "schema", pm_t_schema }, { "name", pm_t_name }, { "kind", pm_t_kind },
+    { "capability", pm_t_cap }, { "stage_ms", pm_t_stage_ms }, { "show_huds", pm_t_show_huds },
+    { "description", pm_t_desc }, { "requires", pm_t_req },
+};
+
+static void pm_parse_test_line(bs_patron_test_spec_t *out, const char *line, size_t len) {
+    char trimmed[320]; pm_trim_slice(line, len, trimmed, sizeof(trimmed));
+    if (!trimmed[0] || trimmed[0] == '#') return;
+    const char *eq = strchr(trimmed, '=');
+    if (!eq) return;
+    char key[32], lkey[32], val[256];
+    pm_trim_slice(trimmed, (size_t)(eq - trimmed), key, sizeof(key));
+    pm_trim_slice(eq + 1, strlen(eq + 1), val, sizeof(val));
+    if (!key[0] || !val[0]) return;
+    pm_lower_copy(lkey, sizeof(lkey), key);
+    for (size_t i = 0u; i < sizeof(kTestKeys) / sizeof(kTestKeys[0]); i++) {
+        if (strcmp(lkey, kTestKeys[i].key) == 0) { kTestKeys[i].fn(out, val); return; }
+    }
+}
+
+static int pm_find_test_cb(const char *name, const char *full, void *vctx) {
+    char *out = (char *)vctx;
+    if (!name || name[0] == '.' || !pm_has_suffix_ci(name, ".test")) return 0;
+    pm_copy_str(out, 1024u, full);
+    return 1;
+}
+
+int bs_shopkeep_patron_inspect_test(const char *entry_path, bs_patron_test_spec_t *out) {
+    if (!entry_path || !entry_path[0] || !out) return BS_PATRON_MANIFEST_ERR_INVALID;
+    (void)bs_mem_zero(NULL, out, sizeof(*out));
+    char clean[1024], base[64];
+    if (!pm_clean_path_and_base(entry_path, clean, sizeof(clean), base, sizeof(base))) return BS_PATRON_MANIFEST_ERR_INVALID;
+    bs_os_stat_t st;
+    if (bs_os_stat(clean, &st) != 0) return BS_PATRON_MANIFEST_ERR_NOENT;
+    if (!st.is_dir || !pm_has_suffix_ci(base, ".patron")) return BS_PATRON_MANIFEST_OK;
+    char res_dir[1024], test_path[1024];
+    test_path[0] = '\0';
+    int n = snprintf(res_dir, sizeof(res_dir), "%s/Contents/Resources", clean);
+    if (n <= 0 || (size_t)n >= sizeof(res_dir)) return BS_PATRON_MANIFEST_OK;
+    (void)bs_os_dir_scan_all(res_dir, pm_find_test_cb, test_path);
+    if (!test_path[0]) return BS_PATRON_MANIFEST_OK;
+    size_t len = 0u;
+    char *buf = (char *)bs_os_read_file_alloc(NULL, test_path, PM_CONF_MAX_BYTES, &len);
+    if (!buf) return BS_PATRON_MANIFEST_OK;
+    out->schema = 1u; out->show_huds = 1u;
+    for (size_t pos = 0u; pos < len;) {
+        size_t start = pos;
+        while (pos < len && buf[pos] != '\n') pos++;
+        pm_parse_test_line(out, buf + start, pos - start);
+        if (pos < len && buf[pos] == '\n') pos++;
+    }
+    bs_mem_host_free(NULL, buf);
+    out->has_test = (out->kind[0] || out->capability[0]) ? 1u : 0u;
+    return BS_PATRON_MANIFEST_OK;
+}
+
 typedef struct pm_scan_ctx {
     bs_patron_scan_cb_t cb;
     void               *user_ctx;
