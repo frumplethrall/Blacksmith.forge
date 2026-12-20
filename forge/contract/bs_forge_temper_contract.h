@@ -52,6 +52,8 @@ typedef struct bs_forge_temper_contract_v1 {
                                           uint32_t max_items);
     int                   (*format_summary)(const bs_forge_temper_t *temper,
                                             char *out_buf, size_t cap);
+    uint32_t              (*list_win_gpu_presets)(bs_temper_win_gpu_preset_t *out_items,
+                                                  uint32_t max_items);
 } bs_forge_temper_contract_v1_t;
 
 /* Boot-published direct const doorway ("forge.temper.v1"). */
