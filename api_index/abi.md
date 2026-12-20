@@ -234,3 +234,14 @@ Header-only canonical folder kinds (`Blacksmith`, `Patrons`, `Forge`, `Logs`, `W
 | :--- | :--- | :--- | :--- |
 | `BS_CONFIG_ABI_V1` / `BS_CONFIG_PATH_MAX` / `BS_CONFIG_TEMPER_MAX` / `BS_CONFIG_PRIMARY_DIR_COUNT` / `BS_CONFIG_CUSTOM_BIT` / `bs_config_dir_kind_t` / `BS_CONFIG_DIR_BLACKSMITH` / `BS_CONFIG_DIR_PATRONS` / `BS_CONFIG_DIR_FORGE` / `BS_CONFIG_DIR_LOGS` / `BS_CONFIG_DIR_WINE` / `bs_config_paths_t` | `abi/bs_abi_config.h` | Pure-C23 Universal Config ABI version, path/temper caps, 5 primary folder kinds, custom-override mask macro, and resolved path + Windows GPU snapshot POD. | Duplicating `HOME + "Library/Application Support/Blacksmith"` joins or ad-hoc folder/GPU-temper structs across boxes and Patrons. |
 | `BS_CONFIG_DIR_CONFIG` / `BS_CONFIG_DIR_SHELVES` / `BS_CONFIG_DIR_CASTS` / `BS_CONFIG_DIR_SDK` / `BS_CONFIG_DIR_CACHE` / `BS_CONFIG_DIR_COUNT` | `abi/bs_abi_config.h` | Pure-C23 derived managed folder slot kinds (`Config`, `Shelves`, `Casts`, `SDK`, `Cache`) and total slot count on `bs_config_paths_t`. | Hardcoding `/Config`, `/Shelves`, `/Casts`, `/SDK`, or `/Cache` suffixes outside Universal Configuration Manager. |
+
+---
+
+## 13. Patron Graphics Output Self-Test Contract (`abi/bs_abi_selftest.h`)
+
+Header-only versioned `"selftest.gfx.<stem>"` capability contract, animated frame request, per-stage pixel/fault report, and sequential showcase config/report PODs shared across Shopkeep, Patrons, and apps.
+
+| Symbols | Header | Contract | Use instead of |
+| :--- | :--- | :--- | :--- |
+| `BS_SELFTEST_GFX_ABI_V1` / `BS_SELFTEST_GFX_CAP_PREFIX` / `BS_SELFTEST_MAX_STAGES` / `bs_selftest_err_kind_t` / `BS_SELFTEST_ERR_NONE` / `BS_SELFTEST_ERR_BOOT` / `BS_SELFTEST_ERR_MISSING_DEP` / `BS_SELFTEST_ERR_ORDER` / `BS_SELFTEST_ERR_RENDER` / `BS_SELFTEST_ERR_BLACK_FRAME` / `BS_SELFTEST_ERR_NAN_INF` / `BS_SELFTEST_ERR_FAULTS` | `abi/bs_abi_selftest.h` | Self-test ABI version, capability prefix, stage cap, and structured error categories (`BS_SELFTEST_ERR_CRASH` included) for human-readable diagnostics. | Hardcoding per-Patron test entry points or raw integer error codes across Shopkeep and apps. |
+| `BS_SELFTEST_ERR_CRASH` / `bs_selftest_gfx_frame_req_t` / `bs_selftest_gfx_stage_result_t` / `bs_selftest_gfx_service_v1_t` / `bs_selftest_showcase_cfg_t` / `bs_selftest_showcase_report_t` | `abi/bs_abi_selftest.h` | Animated frame request, per-Patron pixel/fault verdict, `"selftest.gfx.*"` capability vtable, and live windowed/headless showcase config & report PODs. | Duplicating PNG/pixel readback harnesses inside individual Patrons or coupling Shopkeep to `p_*` test headers. |
