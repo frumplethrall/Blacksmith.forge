@@ -214,6 +214,58 @@ static void *t8_gdi_to_full_worker(void *arg) {
     return NULL;
 }
 
+typedef struct t9_headless_gdi_ctx {
+    bs_ingress_rt_t *rt;
+    int              upg_gdi_rc, gdi_rc, gdi_win_seen, app_running_seen;
+    int              upg_full_rc, downgrade_rc, dup_gdi_win_seen, done;
+    uint32_t         gdi_sid;
+} t9_headless_gdi_ctx_t;
+
+static void *t9_headless_to_gdi_worker(void *arg) {
+    t9_headless_gdi_ctx_t *ctx = (t9_headless_gdi_ctx_t *)arg;
+    bs_ingress_create_info_t uci = { .abi_version = BS_INGRESS_ABI_VERSION, .windowed = BS_INGRESS_WINDOW_GDI_ONLY };
+    ctx->upg_gdi_rc = bs_ingress_rt_upgrade(ctx->rt, &uci);
+
+    bs_ingress_gdi_create_t cr;
+    bs_mem_zero(NULL, &cr, sizeof(cr));
+    cr.hwnd = 0x99001u; cr.width = 240u; cr.height = 160u; cr.visible = 1u; cr.native_window = 1u;
+    snprintf(cr.title, sizeof(cr.title), "HeadlessPromotedGdiWindow");
+    ctx->gdi_rc  = bs_ingress_dispatch(ctx->rt, BS_INGRESS_OP_GDI_CREATE, &cr);
+    ctx->gdi_sid = cr.out_surface_id;
+
+    uint64_t t0 = bs_os_uptime_ms();
+    while ((bs_os_uptime_ms() - t0) < 1000ull) {
+        t8_run_on_main_sync(^{
+            if (find_live_nswindow("HeadlessPromotedGdiWindow") != nil) ctx->gdi_win_seen = 1;
+            if ([NSApp isRunning]) ctx->app_running_seen = 1;
+        });
+        if (ctx->gdi_win_seen && ctx->app_running_seen) break;
+        bs_os_thread_yield();
+    }
+
+    t8_run_on_main_sync(^{
+        bs_ingress_create_info_t fci = {
+            .abi_version = BS_INGRESS_ABI_VERSION, .windowed = BS_INGRESS_WINDOW_FULL,
+            .width = 320u, .height = 200u, .window_title = "T9FullWindow",
+        };
+        ctx->upg_full_rc  = bs_ingress_rt_upgrade(ctx->rt, &fci);
+        ctx->downgrade_rc = bs_ingress_rt_upgrade(ctx->rt, &uci);
+    });
+    bs_ingress_gdi_create_t cr2;
+    bs_mem_zero(NULL, &cr2, sizeof(cr2));
+    cr2.hwnd = 0x99002u; cr2.width = 160u; cr2.height = 120u; cr2.visible = 1u; cr2.native_window = 1u;
+    snprintf(cr2.title, sizeof(cr2.title), "T9NoDowngradeDup");
+    (void)bs_ingress_dispatch(ctx->rt, BS_INGRESS_OP_GDI_CREATE, &cr2);
+    t8_run_on_main_sync(^{
+        ctx->dup_gdi_win_seen = (find_live_nswindow("T9NoDowngradeDup") != nil) ? 1 : 0;
+        bs_ingress_rt_destroy(ctx->rt);
+        ctx->rt = NULL;
+    });
+    __atomic_store_n(&ctx->done, 1, __ATOMIC_RELEASE);
+    CFRunLoopStop(CFRunLoopGetMain());
+    return NULL;
+}
+
 static NSWindow *find_live_nswindow(const char *utf8_title) {
     NSString *want = [NSString stringWithUTF8String:utf8_title];
     if (!want) return nil;
@@ -613,6 +665,40 @@ int main(void) {
                     fails++;
                 } else {
                     printf("[PASS] T8_GDI_TO_FULL_UPGRADE: in-place GDI_ONLY -> FULL + 4 MiB Bellows VM UMA + VK_ASK_PROPS + clean stop\n");
+                }
+            }
+        }
+
+        /* T9: In-place HEADLESS -> GDI_ONLY promotion + no FULL -> GDI_ONLY downgrade */
+        {
+            bs_ingress_create_info_t ci9 = { .abi_version = BS_INGRESS_ABI_VERSION, .windowed = BS_INGRESS_WINDOW_HEADLESS };
+            bs_ingress_rt_t *rt9 = bs_ingress_rt_create(&ci9);
+            if (!rt9) {
+                fprintf(stderr, "[FAIL] T9_HEADLESS_TO_GDI_UPGRADE: rt_create failed\n");
+                fails++;
+            } else {
+                t9_headless_gdi_ctx_t ctx9;
+                bs_mem_zero(NULL, &ctx9, sizeof(ctx9));
+                ctx9.rt = rt9;
+                pthread_t th;
+                pthread_create(&th, NULL, t9_headless_to_gdi_worker, &ctx9);
+                uint64_t t0 = bs_os_uptime_ms();
+                while (!__atomic_load_n(&ctx9.done, __ATOMIC_ACQUIRE) && (bs_os_uptime_ms() - t0) < 3500ull) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+                }
+                pthread_join(th, NULL);
+                uint32_t after9 = count_live_nswindows();
+                if (ctx9.upg_gdi_rc != BS_INGRESS_OK || ctx9.gdi_rc != BS_INGRESS_OK ||
+                    ctx9.gdi_sid == 0u || !ctx9.gdi_win_seen || !ctx9.app_running_seen ||
+                    ctx9.upg_full_rc != BS_INGRESS_OK || ctx9.downgrade_rc != BS_INGRESS_OK ||
+                    ctx9.dup_gdi_win_seen || [NSApp isRunning] || after9 != baseline_windows) {
+                    fprintf(stderr, "[FAIL] T9_HEADLESS_TO_GDI_UPGRADE: upg=%d gdi=%d sid=%u win=%d app=%d full=%d dng=%d dup=%d run=%d wins=%u/%u\n",
+                            ctx9.upg_gdi_rc, ctx9.gdi_rc, ctx9.gdi_sid, ctx9.gdi_win_seen, ctx9.app_running_seen,
+                            ctx9.upg_full_rc, ctx9.downgrade_rc, ctx9.dup_gdi_win_seen,
+                            [NSApp isRunning] ? 1 : 0, after9, baseline_windows);
+                    fails++;
+                } else {
+                    printf("[PASS] T9_HEADLESS_TO_GDI_UPGRADE: HEADLESS -> GDI_ONLY created NSWindow + NSApp.run(), and FULL rejected downgrade\n");
                 }
             }
         }
