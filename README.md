@@ -2,11 +2,12 @@
 
 **Blacksmith Forge** is the core Apple Silicon **Metal 4** graphics runtime, shader compiler, render graph, and plugin platform powering [Blacksmith](https://github.com/frumplethrall/Blacksmith).
 
-Out of the box, Forge is **100% independent of Wine, FEX, Vulkan, Direct3D, Win32, optional plugins, and desktop UI code**. It boots a Metal 4 device, opens a macOS window, compiles binary Apple AIR shaders, schedules Tile-Based Deferred Rendering (TBDR) passes, plays real-time CoreAudio, and shuts down cleanly with **zero plugins installed**.
+Out of the box, Forge is **100% independent of Wine, FEX, Vulkan, Direct3D, Win32, optional plugins, and desktop UI code**.
+It boots Metal 4, opens a macOS window, compiles binary AIR shaders, schedules TBDR passes, plays CoreAudio, and shuts down cleanly with **zero plugins installed**.
 
 - **Current Version:** `0.4.1.1` (`BS_ABI_GEN = 4`)
 - **Platform:** Apple Silicon macOS (Metal 4.0 / 4.1, arm64)
-- **Languages:** Pure C23 core, plain manual-retain-count Objective-C (`.m`) sealed inside `core/`, Swift `@_cdecl` window shell (`window/`), grandfathered C++20 inside `smelter/`
+- **Languages:** Pure C23 core, plain manual-retain-count Objective-C sealed inside `core/`, Swift C-ABI window shell (`window/`), and grandfathered C++20 inside `smelter/`
 
 ---
 
@@ -62,11 +63,11 @@ flowchart LR
 
 - **Smelter (`smelter/`):** Guest-blind shader compiler that lowers neutral shader modules and **22** parameterized utility kernels directly into binary **Apple Metal 4 AIR (`.metallib`)**—zero SPIRV-Cross and zero runtime MSL text compilation.
 - **Tongs (`tongs/`):** Metal Tier-2 Argument Buffer planner and UMA descriptor heap engine with lock-free per-recording-stream ring slices, 128-entry pass caches, and 64-entry auto-flushing batch writers.
-- **Anvil (`anvil/`):** Apple Silicon TBDR render graph and sole GPU timeline owner—fuses matching `bs_pass_sig_t` passes in on-chip Tile SRAM, folds deferred clears, performs O(1) whole-texture handle swaps, manages transient placement heaps, and orders MetalFX/Post-FX execution.
-- **Core Polish (`core/polish/`):** Sole `<MetalFX/MetalFX.h>` owner (Spatial, Temporal, Temporal-Denoised, Frame Interpolation) plus built-in Two-Lane Post-FX (ACES/AgX tonemapping, CAS sharpening, `.cube` 3D LUTs, Bloom, SMAA, Motion Blur, SDR→EDR boost).
-- **Hardware Tempers (`forge.temper.v1`):** Probes the exact Apple Silicon chip (`Apple7`–`Apple11+`), CPU clusters, RAM, and live Metal 4 limits at boot—and supports downward-only developer overrides (`BLACKSMITH_TEMPER=apple_m1`, etc.) for cross-Mac verification.
+- **Anvil (`anvil/`):** Apple Silicon TBDR render graph and sole GPU timeline owner. It fuses matching `bs_pass_sig_t` passes in Tile SRAM, folds clears, swaps texture handles in O(1), manages transient heaps, and orders MetalFX and Post-FX.
+- **Core Polish (`core/polish/`):** Sole `<MetalFX/MetalFX.h>` owner for Spatial, Temporal, Temporal-Denoised, and Frame Interpolation upscaling. It also runs Two-Lane Post-FX with ACES/AgX tonemapping, CAS sharpening, `.cube` 3D LUTs, Bloom, SMAA, Motion Blur, and SDR-to-EDR boost.
+- **Hardware Tempers (`forge.temper.v1`):** Probes the Apple Silicon chip (`Apple7`–`Apple11+`), CPU clusters, RAM, and live Metal 4 limits at boot. Supports downward developer overrides (`BLACKSMITH_TEMPER=apple_m1`, etc.) for cross-Mac checks.
 - **Nibbler (`nibbler/`):** Lock-free 64-byte MPSC fault/telemetry ring drained on a background efficiency core into crash-safe PKZIP 2.0 **`.nibble`** archives, with 0% overhead when off.
-- **Bellows (`bellows/`):** Sole owner of macOS/Darwin OS calls (turnstile `os_unfair_lock`, zero-spin futexes, tracked host memory, raw `IOSurface`, atomic files, `posix_spawn`/`kqueue` processes, `AF_UNIX`/`SCM_RIGHTS` IPC, and lock-free CoreAudio PCM output).
+- **Bellows (`bellows/`):** Sole owner of macOS and Darwin OS calls. Provides turnstile `os_unfair_lock`, zero-spin futexes, tracked host memory, raw `IOSurface`, atomic files, processes, local IPC, and lock-free CoreAudio PCM.
 
 ---
 
@@ -96,7 +97,7 @@ flowchart LR
 | **[frumplethrall/Blacksmith.forge](https://github.com/frumplethrall/Blacksmith.forge)** | This repo — Metal 4 engine, runtime (`Blacksmith-Runtime-<ver>.zip`), `vol.bsmith` Cast, and Core SDK payload |
 | **[frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk)** | Standalone C23/C++20 SDK, `blacksmith-sdk.mk`, `bs-patron-pack`, `bs-patron-winegen`, examples, and all 7 developer guides |
 | **[frumplethrall/Blacksmith.shelves](https://github.com/frumplethrall/Blacksmith.shelves)** | Declarative runtime & storefront Shelf recipes (`shelf_mono`, `shelf_steam`) |
-| **`frumplethrall/Blacksmith.<name>.patron`** | 11 independent `.patron` plugins: `vk`, `dxvk`, `vkd3d`, `d3d8`, `display`, `gdi`, `overlay`, `spotify`, `dlss`, `fsr`, `xess` |
+| **`frumplethrall/Blacksmith.<name>.patron`** | 11 independent `.patron` plugins: vk, dxvk, vkd3d, d3d8, display, gdi, overlay, spotify, dlss, fsr, xess |
 
 ---
 
@@ -138,5 +139,5 @@ Every `Blacksmith.forge` GitHub Release ships a SHA-256-stamped [blacksmith-sour
 
 ## Documentation & Internals
 
-- **Developer & Patron SDK Guides:** Maintained in [frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk) (`ARCHITECTURE.md`, `API_REFERENCE.md`, `RECOMP_SDK_GUIDE.md`, `WINE_PATRON_BRIDGE_GUIDE.md`, `OVERLAY_PLUGIN_GUIDE.md`, `VERSIONING.md`, `SOURCE_AND_MASTERLIST_SPEC.md`).
-- **Internal API Map:** See [API_INDEX.md](API_INDEX.md) and `api_index/*.md` for every box's live public symbols (verified automatically by Gate A14).
+- **Developer & Patron SDK Guides:** Maintained in [frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk) covering Architecture, API Reference, Recomp, Wine Bridge, Overlay, Versioning, and Masterlist specs.
+- **Internal API Map:** See [api_index/](api_index/) for every box's live public symbols, and the top-level workspace `API_INDEX.md` router (both verified automatically by Gate A14).
