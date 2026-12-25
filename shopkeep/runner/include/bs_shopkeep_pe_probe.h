@@ -47,6 +47,10 @@ typedef struct bs_pe_probe_info {
 
 int         bs_shopkeep_pe_probe(const char *exe_path, bs_pe_probe_info_t *out);
 const char *bs_shopkeep_pe_arch_str(bs_pe_arch_t arch);
+/* Extract primary Windows RT_GROUP_ICON resource from exe_path as a sorted .ico
+ * (largest pixel area and bit depth first) via atomic write-if-changed.
+ * Returns 1 if written/updated, 0 if existing out_ico_path already matches, -1 if none/error. */
+int         bs_shopkeep_pe_extract_icon_ico(const char *exe_path, const char *out_ico_path);
 
 #ifdef __cplusplus
 }
