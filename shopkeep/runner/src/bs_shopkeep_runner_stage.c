@@ -354,8 +354,20 @@ void bs_runner_stage_steam_bridge(const bs_runner_paths_t *p, bs_runner_stage_st
     }
 }
 
+static void prune_dangling_symlink(const char *dir, const char *name) {
+    char dst[512];
+    bs_os_stat_t lst;
+    if (bs_runner_join(dst, sizeof(dst), dir, name) == 0 &&
+        bs_os_lstat(dst, &lst) == 0 && lst.is_symlink && !bs_os_path_exists(dst)) {
+        (void)bs_os_unlink(dst);
+    }
+}
+
 static void symlink_if_exists(const char *src, const char *dir, const char *name) {
-    if (!src || !src[0] || !bs_os_path_exists(src)) return;
+    if (!src || !src[0] || !bs_os_path_exists(src)) {
+        prune_dangling_symlink(dir, name);
+        return;
+    }
     char dst[512];
     if (bs_runner_join(dst, sizeof(dst), dir, name) == 0) {
         (void)bs_os_symlink(src, dst, 1);
@@ -406,6 +418,11 @@ void bs_runner_prepare_dllpath_overlay(bs_runner_paths_t *p, const bs_runner_sta
         if (bs_runner_join(src, sizeof(src), p->drv_dir, "aarch64-unix/wineblacksmith.so") == 0) {
             symlink_if_exists(src, d_unx, "wineblacksmith.so");
         }
+    } else {
+        prune_dangling_symlink(d_a64, "wineblacksmith.drv");
+        prune_dangling_symlink(d_x64, "wineblacksmith.drv");
+        prune_dangling_symlink(d_x86, "wineblacksmith.drv");
+        prune_dangling_symlink(d_unx, "wineblacksmith.so");
     }
     if (p->build_dir[0] &&
         bs_runner_join(src, sizeof(src), p->build_dir, "bs_forge_ingress.so") == 0) {
