@@ -48,6 +48,7 @@ struct bs_os_proc {
     int              kq;
     int              pgroup;
     int              watch_sigs;
+    int              proc_exiting;
     int              reaped;
     int              exit_code;
     struct sigaction old_acts[3];
@@ -99,7 +100,7 @@ uint32_t bs_os_uid(void) {
 }
 
 int bs_os_pid_alive(uint32_t pid) {
-    if (pid == 0u) return 0;
+    if (pid == 0u || pid > (uint32_t)INT32_MAX) return 0;
     return (kill((pid_t)pid, 0) == 0 || errno != ESRCH) ? 1 : 0;
 }
 
@@ -146,6 +147,87 @@ int bs_os_setenv(const char *name, const char *value, int overwrite) {
 int bs_os_unsetenv(const char *name) {
     if (!name || name[0] == '\0' || strchr(name, '=') != NULL) return -1;
     return (unsetenv(name) == 0) ? 0 : -1;
+}
+
+static size_t os_env_parse_key(const char *entry, const char **out_key, int *out_is_unset) {
+    if (!entry || entry[0] == '\0') return 0u;
+    if (entry[0] == '!') {
+        const char *k = entry + 1;
+        size_t len = strlen(k);
+        if (len == 0u || strchr(k, '=') != NULL) return 0u;
+        *out_key = k;
+        *out_is_unset = 1;
+        return len;
+    }
+    const char *eq = strchr(entry, '=');
+    if (!eq || eq == entry) return 0u;
+    *out_key = entry;
+    *out_is_unset = 0;
+    return (size_t)(eq - entry);
+}
+
+static int os_env_overrides_have_key(const char *const *overrides, uint32_t start,
+                                     uint32_t count, const char *key, size_t klen) {
+    for (uint32_t i = start; i < count; i++) {
+        const char *ok = NULL;
+        int is_unset = 0;
+        size_t olen = os_env_parse_key(overrides[i], &ok, &is_unset);
+        (void)is_unset;
+        if (olen == klen && strncmp(ok, key, klen) == 0) return 1;
+    }
+    return 0;
+}
+
+static char *os_env_dup_str(const char *s) {
+    size_t n = strlen(s) + 1u;
+    char *copy = (char *)bs_mem_host_alloc(NULL, n, 8u);
+    if (!copy) return NULL;
+    (void)bs_mem_copy(NULL, copy, n, s, n);
+    return copy;
+}
+
+void bs_os_env_free(char **envp) {
+    if (!envp) return;
+    for (size_t i = 0u; envp[i] != NULL; i++) {
+        bs_mem_host_free(NULL, envp[i]);
+    }
+    bs_mem_host_free(NULL, envp);
+}
+
+char **bs_os_env_build_merged(const char *const *overrides, uint32_t override_count) {
+    if (override_count > 0u && !overrides) return NULL;
+    char *const *base = *_NSGetEnviron();
+    size_t base_cnt = 0u;
+    if (base) {
+        while (base[base_cnt] != NULL) base_cnt++;
+    }
+    size_t cap = base_cnt + (size_t)override_count + 1u;
+    char **out = (char **)bs_mem_host_calloc(NULL, cap, sizeof(char *));
+    if (!out) return NULL;
+
+    size_t n = 0u;
+    for (size_t i = 0u; i < base_cnt; i++) {
+        const char *bk = NULL;
+        int is_unset = 0;
+        size_t klen = os_env_parse_key(base[i], &bk, &is_unset);
+        if (klen == 0u || is_unset) continue;
+        if (os_env_overrides_have_key(overrides, 0u, override_count, bk, klen)) continue;
+        char *dup = os_env_dup_str(base[i]);
+        if (!dup) { bs_os_env_free(out); return NULL; }
+        out[n++] = dup;
+    }
+    for (uint32_t i = 0u; i < override_count; i++) {
+        const char *ok = NULL;
+        int is_unset = 0;
+        size_t klen = os_env_parse_key(overrides[i], &ok, &is_unset);
+        if (klen == 0u || is_unset) continue;
+        if (os_env_overrides_have_key(overrides, i + 1u, override_count, ok, klen)) continue;
+        char *dup = os_env_dup_str(overrides[i]);
+        if (!dup) { bs_os_env_free(out); return NULL; }
+        out[n++] = dup;
+    }
+    out[n] = NULL;
+    return out;
 }
 
 int bs_os_is_main_thread(void) {
@@ -321,16 +403,51 @@ static int bs_os_rem_ms(uint64_t deadline_ns) {
 static int bs_os_reap_child(pid_t pid, uint64_t deadline_ns, int timed_out) {
     int st = 0;
     if (!timed_out && deadline_ns > 0ull) {
-        for (;;) {
-            pid_t r = waitpid(pid, &st, WNOHANG);
-            if (r == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-            if (r < 0 && errno != EINTR) return -1;
-            int rem = bs_os_rem_ms(deadline_ns);
-            if (rem <= 0) {
-                timed_out = 1;
-                break;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (r < 0 && errno != EINTR) return -1;
+        int kq = kqueue();
+        if (kq >= 0) {
+            (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
+            struct kevent pev;
+            EV_SET(&pev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+            if (kevent(kq, &pev, 1, NULL, 0, NULL) == 0) {
+                for (;;) {
+                    r = waitpid(pid, &st, WNOHANG);
+                    if (r == pid) {
+                        (void)close(kq);
+                        return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                    }
+                    if (r < 0 && errno != EINTR) {
+                        (void)close(kq);
+                        return -1;
+                    }
+                    uint64_t now = bs_os_uptime_ns();
+                    if (now >= deadline_ns) {
+                        timed_out = 1;
+                        break;
+                    }
+                    uint64_t rem_ns = deadline_ns - now;
+                    struct timespec ts = { (time_t)(rem_ns / 1000000000ull),
+                                           (long)(rem_ns % 1000000000ull) };
+                    struct kevent ev;
+                    int n = kevent(kq, NULL, 0, &ev, 1, &ts);
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n == 0) {
+                        if (waitpid(pid, &st, WNOHANG) == pid) {
+                            (void)close(kq);
+                            return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                        }
+                        timed_out = 1;
+                        break;
+                    }
+                    /* n > 0: EV_ONESHOT NOTE_EXIT fired (child is exiting) — break to
+                     * blocking waitpid() below instead of re-entering an empty kqueue.
+                     * n < 0: kqueue error — also break to blocking waitpid() below. */
+                    break;
+                }
             }
-            (void)poll(NULL, 0u, (rem < 5) ? rem : 5);
+            (void)close(kq);
         }
     }
     if (timed_out) {
@@ -362,6 +479,7 @@ static int bs_os_drain_capture_fd(int fd, uint64_t deadline_ns,
             break;
         }
         if (pr == 0) {
+            if (deadline_ns > 0ull && bs_os_uptime_ns() < deadline_ns) continue;
             if (out_used) *out_used = used;
             return -2;
         }
@@ -444,7 +562,9 @@ static int bs_os_decode_wait_status(int st) {
 static void bs_os_proc_restore_sigwatch(bs_os_proc_t *p) {
     if (!p) return;
     for (int i = 0; i < p->watch_sigs && i < 3; i++) {
-        (void)sigaction(kProcWatchSigs[i], &p->old_acts[i], NULL);
+        if (p->old_acts[i].sa_handler != SIG_IGN) {
+            (void)sigaction(kProcWatchSigs[i], &p->old_acts[i], NULL);
+        }
     }
     p->watch_sigs = 0;
 }
@@ -541,7 +661,9 @@ bs_os_proc_t *bs_os_proc_spawn(const bs_os_proc_desc_t *desc) {
 
     struct kevent pev;
     EV_SET(&pev, (uintptr_t)p->pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-    (void)kevent(p->kq, &pev, 1, NULL, 0, NULL); /* ESRCH harmless: wait() checks waitpid(WNOHANG) */
+    if (kevent(p->kq, &pev, 1, NULL, 0, NULL) != 0 && errno == ESRCH) {
+        p->proc_exiting = 1;
+    }
     return p;
 }
 
@@ -567,6 +689,16 @@ bs_os_proc_wait_rc_t bs_os_proc_wait(bs_os_proc_t *proc, uint32_t timeout_ms,
     if (out_sig)       *out_sig       = 0;
     if (!proc || proc->pid <= 0 || proc->kq < 0) return BS_OS_PROC_ERR;
     if (bs_os_proc_try_reap(proc)) {
+        if (out_exit_code) *out_exit_code = proc->exit_code;
+        return BS_OS_PROC_EXITED;
+    }
+    if (proc->proc_exiting) {
+        int st = 0;
+        while (waitpid(proc->pid, &st, 0) < 0) {
+            if (errno != EINTR) return BS_OS_PROC_ERR;
+        }
+        proc->reaped    = 1;
+        proc->exit_code = bs_os_decode_wait_status(st);
         if (out_exit_code) *out_exit_code = proc->exit_code;
         return BS_OS_PROC_EXITED;
     }
@@ -624,6 +756,7 @@ int bs_os_proc_terminate(bs_os_proc_t *proc, int force_kill) {
 
 void bs_os_proc_destroy(bs_os_proc_t *proc) {
     if (!proc) return;
+    if (!proc->reaped && proc->pid > 0) (void)bs_os_proc_try_reap(proc);
     bs_os_proc_restore_sigwatch(proc);
     if (proc->kq >= 0) {
         (void)close(proc->kq);

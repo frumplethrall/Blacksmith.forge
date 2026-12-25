@@ -130,6 +130,8 @@ void        bs_os_sample_proc_metrics(bs_os_proc_metrics_t *out);
 const char *bs_os_getenv(const char *name);
 int         bs_os_setenv(const char *name, const char *value, int overwrite);
 int         bs_os_unsetenv(const char *name);
+char      **bs_os_env_build_merged(const char *const *overrides, uint32_t override_count);
+void        bs_os_env_free(char **envp);
 int         bs_os_is_main_thread(void);
 void        bs_os_cpu_topology(uint32_t *out_non_eff, uint32_t *out_super);
 uint32_t    bs_os_logical_cpu_count(void);

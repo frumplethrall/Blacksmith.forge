@@ -193,20 +193,36 @@ uint32_t bs_hash_crc32_bytes(uint32_t seed, const void *data, size_t len) {
     return ~crc;
 }
 
+_Static_assert(sizeof(CC_SHA256_CTX) <= sizeof(bs_sha256_ctx_t), "bs_sha256_ctx_t too small");
+_Static_assert(_Alignof(CC_SHA256_CTX) <= _Alignof(bs_sha256_ctx_t), "bs_sha256_ctx_t alignment");
+
+void bs_hash_sha256_init(bs_sha256_ctx_t *ctx) {
+    if (!ctx) return;
+    CC_SHA256_Init((CC_SHA256_CTX *)(void *)ctx->opaque);
+}
+
+void bs_hash_sha256_update(bs_sha256_ctx_t *ctx, const void *data, size_t len) {
+    if (!ctx || !data || len == 0u) return;
+    const uint8_t *p = (const uint8_t *)data;
+    while (len > 0u) {
+        CC_LONG chunk = (len > 0x40000000u) ? 0x40000000u : (CC_LONG)len;
+        CC_SHA256_Update((CC_SHA256_CTX *)(void *)ctx->opaque, p, chunk);
+        p   += chunk;
+        len -= (size_t)chunk;
+    }
+}
+
+void bs_hash_sha256_final(bs_sha256_ctx_t *ctx, uint8_t out[BS_HASH_SHA256_LEN]) {
+    if (!ctx || !out) return;
+    CC_SHA256_Final(out, (CC_SHA256_CTX *)(void *)ctx->opaque);
+}
+
 void bs_hash_sha256(const void *data, size_t len, uint8_t out[BS_HASH_SHA256_LEN]) {
     if (!out) return;
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    const uint8_t *p = (const uint8_t *)data;
-    if (p) {
-        while (len > 0u) {
-            CC_LONG chunk = (len > 0x40000000u) ? 0x40000000u : (CC_LONG)len;
-            CC_SHA256_Update(&ctx, p, chunk);
-            p   += chunk;
-            len -= (size_t)chunk;
-        }
-    }
-    CC_SHA256_Final(out, &ctx);
+    bs_sha256_ctx_t ctx;
+    bs_hash_sha256_init(&ctx);
+    bs_hash_sha256_update(&ctx, data, len);
+    bs_hash_sha256_final(&ctx, out);
 }
 
 uint64_t bs_hash_sha256_u64(const uint8_t digest[BS_HASH_SHA256_LEN]) {

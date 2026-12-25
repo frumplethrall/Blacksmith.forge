@@ -43,7 +43,15 @@ uint64_t bs_hash_fast64(const void *data, size_t len);
 /* IEEE 802.3 CRC-32 (poly 0xEDB88320, ARM64 hardware-accelerated; seed = BS_HASH_CRC32_SEED). */
 uint32_t bs_hash_crc32_bytes(uint32_t seed, const void *data, size_t len);
 
-/* SHA-256 cryptographic digest (chunk-safe > 4 GiB) and non-zero 64-bit fold. */
+/* Opaque-sized stack-allocatable streaming SHA-256 context (zero OS headers). */
+typedef struct bs_sha256_ctx {
+    uint64_t opaque[16];
+} bs_sha256_ctx_t;
+
+/* SHA-256 cryptographic digest (one-shot and streaming, chunk-safe > 4 GiB) and 64-bit fold. */
+void     bs_hash_sha256_init(bs_sha256_ctx_t *ctx);
+void     bs_hash_sha256_update(bs_sha256_ctx_t *ctx, const void *data, size_t len);
+void     bs_hash_sha256_final(bs_sha256_ctx_t *ctx, uint8_t out[BS_HASH_SHA256_LEN]);
 void     bs_hash_sha256(const void *data, size_t len, uint8_t out[BS_HASH_SHA256_LEN]);
 uint64_t bs_hash_sha256_u64(const uint8_t digest[BS_HASH_SHA256_LEN]);
 
