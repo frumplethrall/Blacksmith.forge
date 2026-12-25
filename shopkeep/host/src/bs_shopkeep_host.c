@@ -189,6 +189,11 @@ static bs_host_hud_t *host_load_hud(const bs_host_t *h) {
     return h ? __atomic_load_n(&h->hud, __ATOMIC_ACQUIRE) : NULL;
 }
 
+static void host_rebuild_patron_hotkeys_locked(bs_host_t *h) {
+    h->patron_hotkeys = h->patron_hk_defaults;
+    bs_shopkeep_hotkeys_merge_patron_overrides(&h->patron_hotkeys, &h->patron_hk_overrides);
+}
+
 static void host_poll_hotkeys_reload(bs_host_t *h, bs_window_t *win) {
     if (!h || !win) return;
     uint64_t now_ns  = bs_os_uptime_ns();
@@ -258,11 +263,6 @@ static void host_on_core_present(void *user_ctx, uint64_t flip_count) {
     }
     if (hud) bs_host_hud_on_present(hud);
     host_cb_leave(h);
-}
-
-static void host_rebuild_patron_hotkeys_locked(bs_host_t *h) {
-    h->patron_hotkeys = h->patron_hk_defaults;
-    bs_shopkeep_hotkeys_merge_patron_overrides(&h->patron_hotkeys, &h->patron_hk_overrides);
 }
 
 static void host_on_win_hotkey(void *user_ctx, uint32_t hotkey_id) {
