@@ -9,7 +9,6 @@
 #include "bs_vk_fe_core.h"
 #include "bs_vk_fe_resources.h"
 #include "bs_vk_fe_desc.h"
-#include "bs_vk_id_pool.h"
 #include "bs_vk_wsi.h"
 
 #include <stdint.h>
@@ -34,12 +33,6 @@ typedef struct vk_pipe_layout_obj {
     uint32_t ref_count;
     uint32_t app_destroyed;
 } vk_pipe_layout_obj_t;
-
-static void *vk_desc_inst_ctor(void) { return bs_vk_pool16_create(VK_MAX_HOST_PL); }
-static void  vk_desc_inst_dtor(void *p) { bs_vk_pool16_destroy((bs_vk_pool16_t *)p); }
-static bs_vk_pool16_t *vk_desc_pl_pool(VkDevice d) {
-    return (bs_vk_pool16_t *)bs_vk_fe_dev_inst_substate(d, BS_VK_FE_INST_SUB_DESC, vk_desc_inst_ctor, vk_desc_inst_dtor);
-}
 
 static void vk_send_rp_ctrl(VkDevice dev, uint32_t op, uint32_t id0,
                             uint32_t aux0, uint32_t aux1, uint32_t aux2, uint32_t aux3,
@@ -785,7 +778,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(VkDevice d, const VkPipeli
     if (!pl) return VK_ERROR_OUT_OF_HOST_MEMORY;
     pl->magic     = VK_PL_MAGIC;
     pl->ref_count = 1u;
-    pl->pl_id     = bs_vk_pool16_alloc(vk_desc_pl_pool(d));
+    pl->pl_id     = bs_vk_fe_alloc_id(d, VK_ALLOC_ID_PL);
     if (pl->pl_id == 0u) {
         pl->magic = 0u;
         bs_mem_host_free(NULL, pl);
@@ -796,7 +789,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(VkDevice d, const VkPipeli
         uint32_t alloc_sz = (uint32_t)((sizeof(vk_wire_pl_t) + 15u) & ~15u);
         vk_wire_pl_t *wp = (vk_wire_pl_t *)bs_vk_fe_staging_alloc(d, alloc_sz, 16u, 1ull, 4u, &ref);
         if (!wp) {
-            bs_vk_pool16_free(vk_desc_pl_pool(d), pl->pl_id);
+            vk_send_ds_ctrl(d, VK_DS_CTRL_DESTROY_PL, pl->pl_id, 0u, 0u, NULL);
             pl->magic = 0u;
             bs_mem_host_free(NULL, pl);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -818,7 +811,6 @@ static void vk_pipe_layout_release_obj(VkDevice d, vk_pipe_layout_obj_t *pl) {
     if (__atomic_sub_fetch(&pl->ref_count, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     if (pl->pl_id != 0u && bs_vk_fe_dev_cli(d)) {
         vk_send_ds_ctrl(d, VK_DS_CTRL_DESTROY_PL, pl->pl_id, 0u, 0u, NULL);
-        bs_vk_pool16_free(vk_desc_pl_pool(d), pl->pl_id);
     }
     pl->magic = 0u;
     bs_mem_host_free(NULL, pl);

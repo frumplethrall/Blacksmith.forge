@@ -53,7 +53,6 @@ struct vk_inst_obj {
     vk_phys_dev_obj_t phys_dev;
     bs_vk_client_t   *cli;
     uint32_t        in_flight;
-    uint64_t        last_forge_seq; /* Read-only mirror of Forge's authoritative committed_fn */
     int             force_headless;
     int             force_readback;
     int             keep_host;
@@ -134,18 +133,12 @@ static int vk_ask_host_sync(vk_inst_obj_t *inst, const vk_ask_pkt_t *req_tpl,
                             void *out_ans, uint32_t out_cap, uint32_t *out_len);
 
 static inline void vk_note_forge_seq(vk_inst_obj_t *inst, uint64_t seq) {
-    if (!inst || seq == 0ull) return;
-    uint64_t cur = __atomic_load_n(&inst->last_forge_seq, __ATOMIC_ACQUIRE);
-    while (seq > cur) {
-        if (__atomic_compare_exchange_n(&inst->last_forge_seq, &cur, seq, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-            break;
-        }
-    }
+    if (inst && inst->cli) bs_vk_client_note_forge_seq(inst->cli, seq);
 }
 
 static inline uint64_t vk_live_retire_epoch(vk_inst_obj_t *inst, uint64_t lead) {
     uint64_t base = (inst && inst->cli) ? bs_vk_client_done_frame(inst->cli) : 0ull;
-    uint64_t seq  = inst ? __atomic_load_n(&inst->last_forge_seq, __ATOMIC_ACQUIRE) : 0ull;
+    uint64_t seq  = (inst && inst->cli) ? bs_vk_client_last_forge_seq(inst->cli) : 0ull;
     if (seq > base) base = seq;
     return base + lead;
 }
@@ -210,16 +203,6 @@ static uint64_t vk_ask_sync_commit_ex(vk_dev_obj_t *dev, uint32_t mode, uint32_t
 
 static uint64_t vk_ask_sync_commit(vk_dev_obj_t *dev, uint32_t mode, uint32_t arg1, uint64_t *out_wait_fn) {
     return vk_ask_sync_commit_ex(dev, mode, arg1, 0ull, out_wait_fn);
-}
-
-static uint32_t vk_ask_alloc_id_ex(vk_dev_obj_t *dev, uint32_t kind, uint32_t arg1) {
-    if (!dev || !dev->inst) return 0u;
-    vk_ans_cache_pkt_t ans;
-    if (vk_inst_ask_query(dev->inst, VK_ASK_ALLOC_ID, kind, arg1, 0ull,
-                          NULL, &ans, (uint32_t)sizeof(ans)) && ans.status == 0u) {
-        return ans.entry_count;
-    }
-    return 0u;
 }
 
 static void vk_sync_drain_ex(vk_dev_obj_t *dev, uint32_t force_advance) {
@@ -529,18 +512,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *pCre
     return inst ? vk_finalize_inst_create(inst, pCreateInfo, 1, pInstance) : VK_ERROR_INITIALIZATION_FAILED;
 }
 
-VkResult bs_vk_fe_create_instance_with_transport(const VkInstanceCreateInfo *pCreateInfo,
-                                                 const bs_vk_transport_ops_t *ops,
-                                                 void *borrowed_transport_ctx,
-                                                 int force_headless, VkInstance *pInstance) {
-    if (!pInstance || !ops || !ops->dispatch || !borrowed_transport_ctx) {
-        if (ops && ops->close && borrowed_transport_ctx) ops->close(borrowed_transport_ctx);
+VkResult bs_vk_fe_create_instance_with_client(const VkInstanceCreateInfo *pCreateInfo,
+                                              bs_vk_client_t *cli,
+                                              int force_headless, VkInstance *pInstance) {
+    if (!pInstance || !cli) {
+        if (cli) bs_vk_client_destroy(cli);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     *pInstance = VK_NULL_HANDLE;
     bs_vk_wsi_trace_init_once();
-    bs_vk_client_t *cli = bs_vk_client_create_borrowed(borrowed_transport_ctx, ops);
-    if (!cli) return VK_ERROR_INITIALIZATION_FAILED;
     vk_inst_obj_t *inst = vk_init_inst_from_client(cli, force_headless, 0u, 0u, 0);
     return inst ? vk_finalize_inst_create(inst, pCreateInfo, 0, pInstance) : VK_ERROR_OUT_OF_HOST_MEMORY;
 }
@@ -1486,8 +1466,21 @@ int bs_vk_fe_ask_cache_ok(VkDevice device, uint32_t query_type, uint32_t arg0,
 }
 
 void bs_vk_fe_store_ensure_free_chunks(VkDevice device, uint32_t need) { vk_store_ensure_free_chunks((vk_dev_obj_t *)device, need); }
-uint32_t bs_vk_fe_alloc_id(VkDevice device, uint32_t kind) { return vk_ask_alloc_id_ex((vk_dev_obj_t *)device, kind, 0u); }
-uint32_t bs_vk_fe_alloc_id_ex(VkDevice device, uint32_t kind, uint32_t arg1) { return vk_ask_alloc_id_ex((vk_dev_obj_t *)device, kind, arg1); }
+bs_vk_handle_t bs_vk_fe_alloc_handle(VkDevice device, uint32_t kind, uint32_t mode, uint32_t wanted_id) {
+    bs_vk_handle_t h = { 0u, 0u };
+    vk_dev_obj_t *dev = (vk_dev_obj_t *)device;
+    vk_ans_cache_pkt_t ans;
+    if (dev && dev->inst &&
+        vk_inst_ask_query(dev->inst, VK_ASK_ALLOC_ID, kind, mode, (uint64_t)wanted_id,
+                          NULL, &ans, (uint32_t)sizeof(ans)) &&
+        ans.status == 0u && ans.entry_count != 0u) {
+        h.slot = ans.entry_count;
+        h.gen  = ans.byte_size ? ans.byte_size : 1u;
+    }
+    return h;
+}
+uint32_t bs_vk_fe_alloc_id(VkDevice device, uint32_t kind) { return bs_vk_fe_alloc_handle(device, kind, 0u, 0u).slot; }
+uint32_t bs_vk_fe_alloc_id_ex(VkDevice device, uint32_t kind, uint32_t arg1) { return bs_vk_fe_alloc_handle(device, kind, arg1, 0u).slot; }
 
 const void *bs_vk_fe_find_pnext_const(const void *pNext, VkStructureType sType) {
     uint32_t hops = 0u;
@@ -1669,7 +1662,7 @@ uint64_t bs_vk_fe_dev_live_retire_epoch(VkDevice device, uint64_t lead) { vk_dev
 void bs_vk_fe_sync_drain(VkDevice device) { vk_dev_obj_t *dev = (vk_dev_obj_t *)device; if (dev) vk_sync_drain(dev); }
 uint64_t bs_vk_fe_sync_commit_present(VkDevice device, uint32_t in_flight, uint64_t *out_wait_fn) { return vk_ask_sync_commit_ex((vk_dev_obj_t *)device, 0u, in_flight, 0ull, out_wait_fn); }
 uint64_t bs_vk_fe_sync_commit_submit(VkDevice device, uint32_t force_advance, uint64_t min_seq, uint64_t *out_wait_fn) { return vk_ask_sync_commit_ex((vk_dev_obj_t *)device, 2u, force_advance, min_seq, out_wait_fn); }
-uint64_t bs_vk_fe_dev_last_forge_seq(VkDevice device) { vk_dev_obj_t *dev = (vk_dev_obj_t *)device; return (dev && dev->inst) ? __atomic_load_n(&dev->inst->last_forge_seq, __ATOMIC_ACQUIRE) : 0ull; }
+uint64_t bs_vk_fe_dev_last_forge_seq(VkDevice device) { vk_dev_obj_t *dev = (vk_dev_obj_t *)device; return (dev && dev->inst && dev->inst->cli) ? bs_vk_client_last_forge_seq(dev->inst->cli) : 0ull; }
 void bs_vk_fe_dev_note_forge_seq(VkDevice device, uint64_t seq) { vk_dev_obj_t *dev = (vk_dev_obj_t *)device; if (dev && dev->inst) vk_note_forge_seq(dev->inst, seq); }
 
 void bs_vk_fe_dev_swapchain_config(VkDevice device, const bs_vk_fe_swap_cfg_in_t *in,

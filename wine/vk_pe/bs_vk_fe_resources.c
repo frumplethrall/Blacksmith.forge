@@ -10,7 +10,6 @@
 #include "bs_abi_binding.h"
 #include "bs_vk_fe_core.h"
 #include "bs_vk_fe_resources.h"
-#include "bs_vk_id_pool.h"
 #include "bs_vk_os.h"
 #include "bs_vk_wsi.h"
 
@@ -118,11 +117,6 @@ typedef struct vk_res_dev_state {
 } vk_res_dev_state_t;
 
 typedef struct vk_res_inst_state {
-    bs_vk_gen_pool_t   *vbuf_pool;
-    bs_vk_gen_pool_t   *vsmp_pool;
-    bs_vk_gen_pool_t   *mem_pool;
-    bs_vk_pool16_t     *qp_pool;
-    bs_vk_pool16_t     *ev_pool;
     bs_vk_mutex_t       ext_mtx;
     bs_vk_wsi_extmem_t *extmem;
     vk_extmem_rec_t    *ext_recs;
@@ -153,21 +147,10 @@ static void *vk_res_inst_ctor(void) {
     vk_res_inst_state_t *st = (vk_res_inst_state_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*st));
     if (!st) return NULL;
     bs_vk_mutex_init(&st->ext_mtx);
-    st->vbuf_pool    = bs_vk_gen_pool_create(VK_MAX_HOST_BUF, VK_WIRE_RESERVED_BUF_LO, VK_WIRE_RESERVED_BUF_HI, 256u);
-    st->vsmp_pool    = bs_vk_gen_pool_create(VK_MAX_HOST_SMP, VK_WIRE_RESERVED_SMP_LO, VK_WIRE_RESERVED_SMP_HI, 128u);
-    st->mem_pool     = bs_vk_gen_pool_create(VK_MAX_HOST_MEM, 0u, 0u, 64u);
-    st->qp_pool      = bs_vk_pool16_create(VK_MAX_HOST_QPOOL);
-    st->ev_pool      = bs_vk_pool16_create(VK_MAX_HOST_EVENT);
     st->extmem       = bs_vk_wsi_extmem_create();
     st->ext_img_bits = (uint32_t *)bs_mem_host_calloc(NULL, VK_MAX_HOST_TEX / 32u, sizeof(uint32_t));
-    if (!st->vbuf_pool || !st->vsmp_pool || !st->mem_pool || !st->qp_pool || !st->ev_pool || !st->ext_img_bits) {
-        bs_vk_gen_pool_destroy(st->vbuf_pool);
-        bs_vk_gen_pool_destroy(st->vsmp_pool);
-        bs_vk_gen_pool_destroy(st->mem_pool);
-        bs_vk_pool16_destroy(st->qp_pool);
-        bs_vk_pool16_destroy(st->ev_pool);
+    if (!st->ext_img_bits) {
         bs_vk_wsi_extmem_destroy(st->extmem);
-        bs_mem_host_free(NULL, st->ext_img_bits);
         bs_vk_mutex_destroy(&st->ext_mtx);
         bs_mem_host_free(NULL, st);
         return NULL;
@@ -192,11 +175,6 @@ static void vk_res_inst_dtor(void *p) {
     bs_vk_wsi_extmem_destroy(st->extmem);
     bs_mem_host_free(NULL, st->ext_img_bits);
     bs_vk_mutex_destroy(&st->ext_mtx);
-    bs_vk_gen_pool_destroy(st->vbuf_pool);
-    bs_vk_gen_pool_destroy(st->vsmp_pool);
-    bs_vk_gen_pool_destroy(st->mem_pool);
-    bs_vk_pool16_destroy(st->qp_pool);
-    bs_vk_pool16_destroy(st->ev_pool);
     bs_mem_host_free(NULL, st);
 }
 
@@ -213,8 +191,6 @@ static vk_res_inst_state_t *vk_res_inst(VkDevice dev) {
  * ============================================================================ */
 static VkResult vk_buf_alloc_handle(VkDevice device, const VkBufferCreateInfo *ci, bs_vk_handle_t *out) {
     out->slot = 0u; out->gen = 0u;
-    vk_res_inst_state_t *is = vk_res_inst(device);
-    if (!is || !is->vbuf_pool) return VK_ERROR_TOO_MANY_OBJECTS;
     uint64_t req_addr = 0ull;
     const VkBufferOpaqueCaptureAddressCreateInfo *oci = (const VkBufferOpaqueCaptureAddressCreateInfo *)
         bs_vk_fe_find_pnext_const(ci->pNext, VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO);
@@ -231,12 +207,12 @@ static VkResult vk_buf_alloc_handle(VkDevice device, const VkBufferCreateInfo *c
         if ((rel & BS_BDA_OFF_MASK) != 0ull || slot == 0ull || slot >= (uint64_t)VK_MAX_HOST_BUF) {
             return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
         }
-        *out = bs_vk_gen_pool_claim(is->vbuf_pool, (uint32_t)slot);
+        *out = bs_vk_fe_alloc_handle(device, VK_ALLOC_ID_BUF, VK_ALLOC_ID_MODE_CLAIM, (uint32_t)slot);
         return (out->slot != 0u) ? VK_SUCCESS : VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
     }
-    *out = (ci->flags & VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)
-               ? bs_vk_gen_pool_alloc_top(is->vbuf_pool)
-               : bs_vk_gen_pool_alloc(is->vbuf_pool);
+    uint32_t mode = (ci->flags & VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)
+                        ? VK_ALLOC_ID_MODE_TOP : VK_ALLOC_ID_MODE_NORMAL;
+    *out = bs_vk_fe_alloc_handle(device, VK_ALLOC_ID_BUF, mode, 0u);
     return (out->slot != 0u) ? VK_SUCCESS : VK_ERROR_TOO_MANY_OBJECTS;
 }
 
@@ -267,7 +243,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice device, const VkBufferCre
     pkt.byte_size = b->byte_size ? ((b->byte_size + 3u) & ~3u) : 256u;
     pkt.usage     = b->usage;
     if (bs_vk_client_send_pkt(cli, VK_KIND_CREATE_BUFFER, &pkt, (uint32_t)sizeof(pkt)) != BS_VK_CLI_OK) {
-        if (vk_res_inst(device)) bs_vk_gen_pool_free(vk_res_inst(device)->vbuf_pool, b->handle.slot);
+        bs_vk_client_send_destroy_res(cli, 0u, b->handle.slot, b->handle.gen);
         bs_mem_host_free(NULL, b);
         return VK_ERROR_DEVICE_LOST;
     }
@@ -282,7 +258,6 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buffer, con
     if (!b) return;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(device);
     bs_vk_client_send_destroy_res(cli, 0u, b->handle.slot, b->handle.gen);
-    if (vk_res_inst(device)) bs_vk_gen_pool_free(vk_res_inst(device)->vbuf_pool, b->handle.slot);
     bs_mem_host_free(NULL, b);
 }
 
@@ -493,8 +468,6 @@ static void vk_send_sync_bound_img(VkDevice device, uint32_t mem_id, uint32_t me
 
 static VkResult vk_mem_alloc_handle(VkDevice device, const VkMemoryAllocateInfo *ai, bs_vk_handle_t *out) {
     out->slot = 0u; out->gen = 0u;
-    vk_res_inst_state_t *is = vk_res_inst(device);
-    if (!is || !is->mem_pool) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     const VkMemoryOpaqueCaptureAddressAllocateInfo *oci = ai ? (const VkMemoryOpaqueCaptureAddressAllocateInfo *)
         bs_vk_fe_find_pnext_const(ai->pNext, VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO) : NULL;
     if (oci && oci->opaqueCaptureAddress != 0ull) {
@@ -505,13 +478,14 @@ static VkResult vk_mem_alloc_handle(VkDevice device, const VkMemoryAllocateInfo 
         if ((rel & 0xFFFFFFFFull) != 0ull || id == 0ull || id >= (uint64_t)VK_MAX_HOST_MEM) {
             return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
         }
-        *out = bs_vk_gen_pool_claim(is->mem_pool, (uint32_t)id);
+        *out = bs_vk_fe_alloc_handle(device, VK_ALLOC_ID_MEM, VK_ALLOC_ID_MODE_CLAIM, (uint32_t)id);
         return (out->slot != 0u) ? VK_SUCCESS : VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
     }
     const VkMemoryAllocateFlagsInfo *fi = ai ? (const VkMemoryAllocateFlagsInfo *)
         bs_vk_fe_find_pnext_const(ai->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) : NULL;
-    int is_cr = (fi && (fi->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) ? 1 : 0;
-    *out = is_cr ? bs_vk_gen_pool_alloc_top(is->mem_pool) : bs_vk_gen_pool_alloc(is->mem_pool);
+    uint32_t mode = (fi && (fi->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))
+                        ? VK_ALLOC_ID_MODE_TOP : VK_ALLOC_ID_MODE_NORMAL;
+    *out = bs_vk_fe_alloc_handle(device, VK_ALLOC_ID_MEM, mode, 0u);
     return (out->slot != 0u) ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
@@ -654,7 +628,6 @@ static void vk_mem_release_ext_rec(VkDevice d, vk_extmem_rec_t *rec) {
     if (!last) return;
     if (rec->mem_id != 0u) {
         vk_mem_send_destroy(bs_vk_fe_dev_cli(d), rec->mem_id, rec->mem_gen);
-        bs_vk_gen_pool_free(is->mem_pool, rec->mem_id);
     }
     if (rec->guest_vm_ptr) vk_res_enqueue_vm_retire(d, rec->guest_vm_ptr, rec->guest_vm_size);
     bs_vk_wsi_extmem_close_nt(rec->nt_handle);
@@ -742,7 +715,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
         if (!vk_mem_init_shared_uma(device, m)) {
             bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_ALLOC_MEMORY,
                                       m->mem_id, m->mem_gen, (uint32_t)VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            if (vk_res_inst(device)) bs_vk_gen_pool_free(vk_res_inst(device)->mem_pool, m->mem_id);
+            vk_mem_send_destroy(cli, m->mem_id, m->mem_gen);
             bs_mem_host_free(NULL, m);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
@@ -756,7 +729,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
         if (bs_vk_client_send_pkt(cli, VK_KIND_MEM_CTRL, &mc, (uint32_t)sizeof(mc)) != BS_VK_CLI_OK) {
             bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_ALLOC_MEMORY,
                                       m->mem_id, m->mem_gen, (uint32_t)VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            if (vk_res_inst(device)) bs_vk_gen_pool_free(vk_res_inst(device)->mem_pool, m->mem_id);
+            vk_mem_send_destroy(cli, m->mem_id, m->mem_gen);
             bs_mem_host_free(NULL, m);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
@@ -786,7 +759,6 @@ VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice d, VkDeviceMemory mem, const Vk
     }
     if (d != VK_NULL_HANDLE && m->mem_id != 0u) {
         vk_mem_send_destroy(bs_vk_fe_dev_cli(d), m->mem_id, m->mem_gen);
-        if (vk_res_inst(d)) bs_vk_gen_pool_free(vk_res_inst(d)->mem_pool, m->mem_id);
     }
     if (m->guest_vm_ptr) {
         if (d != VK_NULL_HANDLE) vk_res_enqueue_vm_retire(d, m->guest_vm_ptr, m->guest_vm_size);
@@ -1127,7 +1099,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSampler(VkDevice device, const VkSamplerC
     (void)a;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(device);
     if (!cli || !pSmp) return VK_ERROR_INITIALIZATION_FAILED;
-    bs_vk_handle_t h = (vk_res_inst(device) ? bs_vk_gen_pool_alloc(vk_res_inst(device)->vsmp_pool) : (bs_vk_handle_t){0u, 0u});
+    bs_vk_handle_t h = bs_vk_fe_alloc_handle(device, VK_ALLOC_ID_SMP, VK_ALLOC_ID_MODE_NORMAL, 0u);
     if (h.slot == 0u || h.slot >= VK_MAX_HOST_SMP) {
         bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_SAMPLER,
                                   h.slot, 0u, (uint32_t)(int32_t)VK_ERROR_TOO_MANY_OBJECTS);
@@ -1162,7 +1134,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSampler(VkDevice device, const VkSamplerC
         }
     }
     if (bs_vk_client_send_pkt(cli, VK_KIND_CREATE_SAMPLER, &pkt, (uint32_t)sizeof(pkt)) != BS_VK_CLI_OK) {
-        if (vk_res_inst(device)) bs_vk_gen_pool_free(vk_res_inst(device)->vsmp_pool, h.slot);
+        bs_vk_client_send_destroy_res(cli, VK_WIRE_RES_KIND_SAMPLER, h.slot, h.gen);
         *pSmp = VK_NULL_HANDLE;
         return VK_ERROR_DEVICE_LOST;
     }
@@ -1177,7 +1149,6 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySampler(VkDevice device, VkSampler smp, cons
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(device);
     if (cli) {
         bs_vk_client_send_destroy_res(cli, VK_WIRE_RES_KIND_SAMPLER, slot, gen);
-        if (vk_res_inst(device)) bs_vk_gen_pool_free(vk_res_inst(device)->vsmp_pool, slot);
     }
 }
 
@@ -1215,11 +1186,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice d, const VkQueryPoolCr
     (void)a;
     if (!ci || !qp || d == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t cnt = ci->queryCount ? ci->queryCount : 1u;
-    uint32_t id  = (vk_res_inst(d) ? bs_vk_pool16_alloc(vk_res_inst(d)->qp_pool) : 0u);
+    uint32_t id  = bs_vk_fe_alloc_id(d, VK_ALLOC_ID_QPOOL);
     if (id == 0u) return VK_ERROR_OUT_OF_HOST_MEMORY;
     vk_query_pool_obj_t *q = (vk_query_pool_obj_t *)bs_mem_host_calloc(NULL, 1u, sizeof(vk_query_pool_obj_t));
     if (!q) {
-        if (vk_res_inst(d)) bs_vk_pool16_free(vk_res_inst(d)->qp_pool, id);
+        vk_send_query_ctrl(d, VK_QUERY_CTRL_DESTROY, id, 0u, 0u, 0u, 0u);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     q->magic = VK_QPOOL_MAGIC;
@@ -1245,7 +1216,6 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(VkDevice d, VkQueryPool qp, const 
     if (!q) return;
     if (d != VK_NULL_HANDLE && q->qp_id != 0u) {
         vk_send_query_ctrl(d, VK_QUERY_CTRL_DESTROY, q->qp_id, 0u, 0u, 0u, 0u);
-        if (vk_res_inst(d)) bs_vk_pool16_free(vk_res_inst(d)->qp_pool, q->qp_id);
     }
     q->magic = 0u;
     bs_mem_host_free(NULL, q);
@@ -1294,11 +1264,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateEvent(VkDevice d, const VkEventCreateInfo
                                              const VkAllocationCallbacks *a, VkEvent *e) {
     (void)a;
     if (!e || d == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
-    uint32_t id = (vk_res_inst(d) ? bs_vk_pool16_alloc(vk_res_inst(d)->ev_pool) : 0u);
+    uint32_t id = bs_vk_fe_alloc_id(d, VK_ALLOC_ID_EVENT);
     if (id == 0u) return VK_ERROR_OUT_OF_HOST_MEMORY;
     vk_event_obj_t *ev = (vk_event_obj_t *)bs_mem_host_calloc(NULL, 1u, sizeof(vk_event_obj_t));
     if (!ev) {
-        if (vk_res_inst(d)) bs_vk_pool16_free(vk_res_inst(d)->ev_pool, id);
+        vk_send_event_ctrl(d, VK_EVENT_CTRL_DESTROY, id, 0u);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     ev->magic = VK_EVENT_MAGIC;
@@ -1314,7 +1284,6 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyEvent(VkDevice d, VkEvent e, const VkAllocat
     if (!ev) return;
     if (d != VK_NULL_HANDLE && ev->ev_id != 0u) {
         vk_send_event_ctrl(d, VK_EVENT_CTRL_DESTROY, ev->ev_id, 0u);
-        if (vk_res_inst(d)) bs_vk_pool16_free(vk_res_inst(d)->ev_pool, ev->ev_id);
     }
     ev->magic = 0u;
     bs_mem_host_free(NULL, ev);

@@ -283,23 +283,76 @@ static bs_vk_abi_proc_fn_t khronos_get_instance_proc_addr(void *vk_instance, con
     return (bs_vk_abi_proc_fn_t)(void *)vkGetInstanceProcAddr((VkInstance)vk_instance, name);
 }
 
+typedef struct bs_vk_borrowed_session {
+    bs_vk_client_t             *cli;
+    bs_vk_borrowed_backend_v1_t b;
+} bs_vk_borrowed_session_t;
+
+static int khronos_backend_valid(const bs_vk_borrowed_backend_v1_t *backend) {
+    return (backend && backend->size >= (uint32_t)sizeof(*backend) &&
+            backend->abi_version == BS_VK_BORROWED_ABI_V1 &&
+            backend->get_uma_pool && backend->exec_op) ? 1 : 0;
+}
+
+static bs_vk_client_t *khronos_open_client(const bs_vk_borrowed_backend_v1_t *backend) {
+    if (!khronos_backend_valid(backend)) return NULL;
+    bs_vk_borrowed_ctx_t *bt = (bs_vk_borrowed_ctx_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*bt));
+    if (!bt) return NULL;
+    bt->b = *backend;
+    return bs_vk_client_create_borrowed(bt, &k_borrowed_transport_ops);
+}
+
+static void *khronos_create_borrowed_session(const bs_vk_borrowed_backend_v1_t *backend) {
+    if (!khronos_backend_valid(backend)) return NULL;
+    bs_vk_borrowed_session_t *sess = (bs_vk_borrowed_session_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*sess));
+    if (!sess) return NULL;
+    sess->b   = *backend;
+    sess->cli = khronos_open_client(backend);
+    if (!sess->cli) {
+        bs_mem_host_free(NULL, sess);
+        return NULL;
+    }
+    return sess;
+}
+
+static void khronos_destroy_borrowed_session(void *session) {
+    bs_vk_borrowed_session_t *sess = (bs_vk_borrowed_session_t *)session;
+    if (!sess) return;
+    if (sess->cli) {
+        bs_vk_client_destroy(sess->cli);
+        sess->cli = NULL;
+    }
+    bs_mem_host_free(NULL, sess);
+}
+
+static int khronos_create_session_instance(void *session,
+                                           const void *vk_create_info_or_null,
+                                           void **out_vk_instance) {
+    bs_vk_borrowed_session_t *sess = (bs_vk_borrowed_session_t *)session;
+    if (!sess || !sess->cli || !out_vk_instance) return (int)VK_ERROR_INITIALIZATION_FAILED;
+    *out_vk_instance = NULL;
+    bs_vk_client_retain(sess->cli);
+    int force_headless = (sess->b.is_windowed && sess->b.is_windowed(sess->b.ctx)) ? 0 : 1;
+    VkInstance inst = VK_NULL_HANDLE;
+    VkResult vr = bs_vk_fe_create_instance_with_client(
+        (const VkInstanceCreateInfo *)vk_create_info_or_null, sess->cli, force_headless, &inst);
+    if (vr == VK_SUCCESS) *out_vk_instance = (void *)inst;
+    return (int)vr;
+}
+
 static int khronos_create_borrowed_instance(const bs_vk_borrowed_backend_v1_t *backend,
                                             const void *vk_create_info_or_null,
                                             void **out_vk_instance) {
-    if (!backend || backend->size < (uint32_t)sizeof(*backend) ||
-        backend->abi_version != BS_VK_BORROWED_ABI_V1 ||
-        !backend->get_uma_pool || !backend->exec_op || !out_vk_instance) {
+    if (!khronos_backend_valid(backend) || !out_vk_instance) {
         return (int)VK_ERROR_INITIALIZATION_FAILED;
     }
     *out_vk_instance = NULL;
-    bs_vk_borrowed_ctx_t *bt = (bs_vk_borrowed_ctx_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*bt));
-    if (!bt) return (int)VK_ERROR_OUT_OF_HOST_MEMORY;
-    bt->b = *backend;
+    bs_vk_client_t *cli = khronos_open_client(backend);
+    if (!cli) return (int)VK_ERROR_INITIALIZATION_FAILED;
     int force_headless = (backend->is_windowed && backend->is_windowed(backend->ctx)) ? 0 : 1;
     VkInstance inst = VK_NULL_HANDLE;
-    VkResult vr = bs_vk_fe_create_instance_with_transport(
-        (const VkInstanceCreateInfo *)vk_create_info_or_null,
-        &k_borrowed_transport_ops, bt, force_headless, &inst);
+    VkResult vr = bs_vk_fe_create_instance_with_client(
+        (const VkInstanceCreateInfo *)vk_create_info_or_null, cli, force_headless, &inst);
     if (vr == VK_SUCCESS) *out_vk_instance = (void *)inst;
     return (int)vr;
 }
@@ -319,7 +372,10 @@ BS_KHRONOS_EXPORT const bs_vk_khronos_factory_v1_t *bs_vk_khronos_get_factory_v1
         BS_VK_BORROWED_ABI_V1,
         khronos_get_instance_proc_addr,
         khronos_create_borrowed_instance,
-        khronos_create_host_surface
+        khronos_create_host_surface,
+        khronos_create_borrowed_session,
+        khronos_destroy_borrowed_session,
+        khronos_create_session_instance
     };
     return &k_factory;
 }

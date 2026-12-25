@@ -9,7 +9,6 @@
 #include "bs_vk_fe_core.h"
 #include "bs_vk_fe_desc.h"
 #include "bs_vk_fe_pipeline.h"
-#include "bs_vk_id_pool.h"
 #include "bs_vk_os.h"
 #include "bs_vk_wsi.h"
 
@@ -29,65 +28,6 @@ typedef struct vk_pipe_obj {
     uint32_t pipe_id;    /* Virtual GPSO ID (1..VK_MAX_HOST_GPSO-1) or Virtual CPSO ID (1..VK_MAX_HOST_CPSO-1) */
     uint32_t is_compute; /* 0 = graphics, 1 = compute */
 } vk_pipe_obj_t;
-
-typedef struct vk_pipe_inst_state {
-    bs_vk_pool16_t *vgpso_pool;
-    bs_vk_pool16_t *vcpso_pool;
-    bs_vk_pool16_t *vrt_pool;
-} vk_pipe_inst_state_t;
-
-static void *vk_pipe_inst_ctor(void) {
-    vk_pipe_inst_state_t *st = (vk_pipe_inst_state_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*st));
-    if (!st) return NULL;
-    st->vgpso_pool = bs_vk_pool16_create(VK_MAX_HOST_GPSO);
-    st->vcpso_pool = bs_vk_pool16_create(VK_MAX_HOST_CPSO);
-    st->vrt_pool   = bs_vk_pool16_create(VK_MAX_HOST_RT_PSO);
-    if (!st->vgpso_pool || !st->vcpso_pool || !st->vrt_pool) {
-        bs_vk_pool16_destroy(st->vgpso_pool);
-        bs_vk_pool16_destroy(st->vcpso_pool);
-        bs_vk_pool16_destroy(st->vrt_pool);
-        bs_mem_host_free(NULL, st);
-        return NULL;
-    }
-    return st;
-}
-
-static void vk_pipe_inst_dtor(void *p) {
-    vk_pipe_inst_state_t *st = (vk_pipe_inst_state_t *)p;
-    if (!st) return;
-    bs_vk_pool16_destroy(st->vgpso_pool);
-    bs_vk_pool16_destroy(st->vcpso_pool);
-    bs_vk_pool16_destroy(st->vrt_pool);
-    bs_mem_host_free(NULL, st);
-}
-
-static vk_pipe_inst_state_t *vk_pipe_inst(VkDevice d) {
-    return (vk_pipe_inst_state_t *)bs_vk_fe_dev_inst_substate(d, BS_VK_FE_INST_SUB_PIPE, vk_pipe_inst_ctor, vk_pipe_inst_dtor);
-}
-static uint32_t vk_pipe_alloc_vgpso(VkDevice d) {
-    vk_pipe_inst_state_t *st = vk_pipe_inst(d);
-    return st ? bs_vk_pool16_alloc(st->vgpso_pool) : 0u;
-}
-static void vk_pipe_free_vgpso(VkDevice d, uint32_t id) {
-    vk_pipe_inst_state_t *st = vk_pipe_inst(d);
-    if (st) bs_vk_pool16_free(st->vgpso_pool, id);
-}
-static uint32_t vk_pipe_alloc_vcpso(VkDevice d) {
-    vk_pipe_inst_state_t *st = vk_pipe_inst(d);
-    return st ? bs_vk_pool16_alloc(st->vcpso_pool) : 0u;
-}
-static void vk_pipe_free_vcpso(VkDevice d, uint32_t id) {
-    vk_pipe_inst_state_t *st = vk_pipe_inst(d);
-    if (st) bs_vk_pool16_free(st->vcpso_pool, id);
-}
-static uint32_t vk_pipe_alloc_vrt(VkDevice d) {
-    vk_pipe_inst_state_t *st = vk_pipe_inst(d);
-    return st ? bs_vk_pool16_alloc(st->vrt_pool) : 0u;
-}
-static void vk_pipe_free_vrt(VkDevice d, uint32_t id) {
-    vk_pipe_inst_state_t *st = vk_pipe_inst(d);
-    if (st) bs_vk_pool16_free(st->vrt_pool, id);
-}
 
 static int vk_query_host_pipe_cache_has(VkDevice dev, int is_compute,
                                         uint32_t mod0, uint32_t mod1,
@@ -882,7 +822,7 @@ static VkResult vk_gfx_create_one(VkDevice device, bs_vk_client_t *cli, vk_pipe_
                                   const VkGraphicsPipelineCreateInfo *ci, const vk_gfx_stages_t *st,
                                   VkPipeline *out_pipe) {
     *out_pipe = VK_NULL_HANDLE;
-    uint32_t vgpso_id = vk_pipe_alloc_vgpso(device);
+    uint32_t vgpso_id = bs_vk_fe_alloc_id(device, VK_ALLOC_ID_GPSO);
     if (vgpso_id == 0u) {
         bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_GFX_PIPELINES,
                                   st->id[VK_GS_VS], 1u, (uint32_t)VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -892,7 +832,7 @@ static VkResult vk_gfx_create_one(VkDevice device, bs_vk_client_t *cli, vk_pipe_
     if (!po) {
         bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_GFX_PIPELINES,
                                   vgpso_id, 2u, (uint32_t)VK_ERROR_OUT_OF_HOST_MEMORY);
-        vk_pipe_free_vgpso(device, vgpso_id);
+        bs_vk_client_send_destroy_res(cli, VK_DESTROY_KIND_GPSO, vgpso_id, 1u);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     po->pipe_id    = vgpso_id;
@@ -905,7 +845,7 @@ static VkResult vk_gfx_create_one(VkDevice device, bs_vk_client_t *cli, vk_pipe_
     if (!d) {
         bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_GFX_PIPELINES,
                                   vgpso_id, 3u, (uint32_t)VK_ERROR_OUT_OF_HOST_MEMORY);
-        vk_pipe_free_vgpso(device, vgpso_id);
+        bs_vk_client_send_destroy_res(cli, VK_DESTROY_KIND_GPSO, vgpso_id, 1u);
         bs_mem_host_free(NULL, po);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
@@ -936,7 +876,7 @@ static VkResult vk_gfx_create_one(VkDevice device, bs_vk_client_t *cli, vk_pipe_
     if (send_rc != BS_VK_CLI_OK) {
         bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_GFX_PIPELINES,
                                   vgpso_id, 4u, (uint32_t)VK_ERROR_DEVICE_LOST);
-        vk_pipe_free_vgpso(device, vgpso_id);
+        bs_vk_client_send_destroy_res(cli, VK_DESTROY_KIND_GPSO, vgpso_id, 1u);
         bs_mem_host_free(NULL, po);
         return VK_ERROR_DEVICE_LOST;
     }
@@ -1016,7 +956,7 @@ static VkResult vk_comp_create_one(VkDevice device, bs_vk_client_t *cli, vk_pipe
     }
     po->is_compute = 1u;
     if (cs_mid != 0u && cli) {
-        uint32_t vid = vk_pipe_alloc_vcpso(device);
+        uint32_t vid = bs_vk_fe_alloc_id(device, VK_ALLOC_ID_CPSO);
         if (vid == 0u) {
             bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_COMP_PIPELINES,
                                       cs_mid, 2u, (uint32_t)VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -1044,7 +984,7 @@ static VkResult vk_comp_create_one(VkDevice device, bs_vk_client_t *cli, vk_pipe
         if (bs_vk_client_send_pkt(cli, VK_KIND_CREATE_COMPUTE_PIPE, &pkt, (uint32_t)sizeof(pkt)) != BS_VK_CLI_OK) {
             bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_COMP_PIPELINES,
                                       vid, 3u, (uint32_t)VK_ERROR_DEVICE_LOST);
-            vk_pipe_free_vcpso(device, vid);
+            bs_vk_client_send_destroy_res(cli, VK_DESTROY_KIND_CPSO, vid, 1u);
             bs_mem_host_free(NULL, po);
             return VK_ERROR_DEVICE_LOST;
         }
@@ -1118,9 +1058,6 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyPipeline(VkDevice d, VkPipeline p, const VkA
         uint32_t dk = (po->is_compute == 2u) ? VK_DESTROY_KIND_RT_PSO
                     : (po->is_compute ? VK_DESTROY_KIND_CPSO : VK_DESTROY_KIND_GPSO);
         bs_vk_client_send_destroy_res(bs_vk_fe_dev_cli(d), dk, po->pipe_id, 1u);
-        if (po->is_compute == 2u)      vk_pipe_free_vrt(d, po->pipe_id);
-        else if (po->is_compute == 1u) vk_pipe_free_vcpso(d, po->pipe_id);
-        else                           vk_pipe_free_vgpso(d, po->pipe_id);
         po->pipe_id = 0u;
     }
     bs_mem_host_free(NULL, po);
@@ -1222,7 +1159,7 @@ VkResult bs_vk_fe_pipe_alloc_rt(VkDevice device, uint32_t *out_vrt_id, VkPipelin
     *out_pipe   = VK_NULL_HANDLE;
     vk_pipe_obj_t *po = (vk_pipe_obj_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*po));
     if (!po) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    uint32_t vrt_id = vk_pipe_alloc_vrt(device);
+    uint32_t vrt_id = bs_vk_fe_alloc_id(device, VK_ALLOC_ID_RT_PSO);
     if (vrt_id == 0u) {
         bs_mem_host_free(NULL, po);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1238,7 +1175,7 @@ void bs_vk_fe_pipe_free_rt_handle(VkDevice device, VkPipeline pipe) {
     vk_pipe_obj_t *po = (vk_pipe_obj_t *)(uintptr_t)pipe;
     if (!po) return;
     if (device && po->pipe_id != 0u) {
-        vk_pipe_free_vrt(device, po->pipe_id);
+        bs_vk_client_send_destroy_res(bs_vk_fe_dev_cli(device), VK_DESTROY_KIND_RT_PSO, po->pipe_id, 1u);
         po->pipe_id = 0u;
     }
     bs_mem_host_free(NULL, po);

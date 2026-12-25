@@ -80,8 +80,13 @@ bs_vk_client_t *bs_vk_client_create_with_transport(const bs_vk_client_cfg_t *cfg
 bs_vk_client_t *bs_vk_client_create_borrowed(void *borrowed_t_ctx,
                                              const bs_vk_transport_ops_t *ops);
 bs_vk_client_t *bs_vk_client_create(const bs_vk_client_cfg_t *cfg);
+void            bs_vk_client_retain(bs_vk_client_t *cli);
 void            bs_vk_client_destroy(bs_vk_client_t *cli);
 void            bs_vk_client_shutdown_for_exit(bs_vk_client_t *cli);
+
+/* Shared monotonic mirror of host's committed_fn across all instances on this client */
+void            bs_vk_client_note_forge_seq(bs_vk_client_t *cli, uint64_t seq);
+uint64_t        bs_vk_client_last_forge_seq(const bs_vk_client_t *cli);
 
 /* Direct synchronous Vulkan op execution over the injected transport */
 int      bs_vk_client_exec(bs_vk_client_t *cli, uint32_t vk_kind,

@@ -14,7 +14,6 @@
 #include "bs_vk_fe_desc.h"
 #include "bs_vk_fe_pipeline.h"
 #include "bs_vk_fe_resources.h"
-#include "bs_vk_id_pool.h"
 #include "bs_vk_os.h"
 #include "bs_vk_pe_interop.h"
 #include "bs_bellows_mem_ops.h"
@@ -180,7 +179,6 @@ static void vk_rt_fill_build_desc(const VkAccelerationStructureBuildGeometryInfo
 }
 
 typedef struct vk_rt_inst_state {
-    bs_vk_gen_pool_t *as_pool;
     uint64_t         *as_gpu_addr;
     volatile int32_t  deferred_op_seq;
 } vk_rt_inst_state_t;
@@ -188,11 +186,8 @@ typedef struct vk_rt_inst_state {
 static void *vk_rt_inst_ctor(void) {
     vk_rt_inst_state_t *st = (vk_rt_inst_state_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*st));
     if (!st) return NULL;
-    st->as_pool     = bs_vk_gen_pool_create(BS_CORE_RT_MAX_ACCEL_STRUCTS, 0u, 0u, 256u);
     st->as_gpu_addr = (uint64_t *)bs_mem_host_calloc(NULL, BS_CORE_RT_MAX_ACCEL_STRUCTS, sizeof(uint64_t));
-    if (!st->as_pool || !st->as_gpu_addr) {
-        bs_vk_gen_pool_destroy(st->as_pool);
-        bs_mem_host_free(NULL, st->as_gpu_addr);
+    if (!st->as_gpu_addr) {
         bs_mem_host_free(NULL, st);
         return NULL;
     }
@@ -202,7 +197,6 @@ static void *vk_rt_inst_ctor(void) {
 static void vk_rt_inst_dtor(void *p) {
     vk_rt_inst_state_t *st = (vk_rt_inst_state_t *)p;
     if (!st) return;
-    bs_vk_gen_pool_destroy(st->as_pool);
     bs_mem_host_free(NULL, st->as_gpu_addr);
     bs_mem_host_free(NULL, st);
 }
@@ -259,14 +253,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateAccelerationStructureKHR(
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(device);
     if (!cli || !pCreateInfo || !pAccelerationStructure) return VK_ERROR_INITIALIZATION_FAILED;
     vk_rt_inst_state_t *rst = vk_rt_inst(device);
-    bs_vk_handle_t h = rst ? bs_vk_gen_pool_alloc(rst->as_pool) : (bs_vk_handle_t){ 0u, 0u };
+    bs_vk_handle_t h = bs_vk_fe_alloc_handle(device, VK_ALLOC_ID_RT_AS, VK_ALLOC_ID_MODE_NORMAL, 0u);
     uint32_t slot = h.slot, gen = h.gen;
     if (slot == 0u || slot >= BS_CORE_RT_MAX_ACCEL_STRUCTS) {
         bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_AS,
                                   slot, 0u, (uint32_t)VK_ERROR_OUT_OF_DEVICE_MEMORY);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    __atomic_store_n(&rst->as_gpu_addr[slot], 0ull, __ATOMIC_RELAXED);
+    if (rst) __atomic_store_n(&rst->as_gpu_addr[slot], 0ull, __ATOMIC_RELAXED);
 
     vk_rt_ctrl_pkt_t pkt;
     (void)bs_mem_zero(NULL, &pkt, sizeof(pkt));
@@ -276,7 +270,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateAccelerationStructureKHR(
     pkt.count     = (pCreateInfo->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) ? 1u : 0u;
     pkt.byte_size = pCreateInfo->size ? pCreateInfo->size : 4096ull;
     if (bs_vk_client_send_pkt(cli, VK_KIND_RT_CTRL, &pkt, (uint32_t)sizeof(pkt)) != BS_VK_CLI_OK) {
-        bs_vk_gen_pool_free(rst->as_pool, slot);
+        pkt.op = VK_RT_CTRL_DESTROY_AS;
+        (void)bs_vk_client_send_pkt(cli, VK_KIND_RT_CTRL, &pkt, (uint32_t)sizeof(pkt));
         return VK_ERROR_DEVICE_LOST;
     }
 
@@ -301,7 +296,6 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyAccelerationStructureKHR(
     vk_rt_inst_state_t *rst = vk_rt_inst(device);
     if (rst) {
         __atomic_store_n(&rst->as_gpu_addr[slot], 0ull, __ATOMIC_RELAXED);
-        bs_vk_gen_pool_free(rst->as_pool, slot);
     }
 }
 

@@ -60,6 +60,8 @@ typedef struct cli_freelist {
 } cli_freelist_t;
 
 struct bs_vk_client {
+    uint32_t              ref_cnt;
+    uint64_t              last_forge_seq;
     bs_vk_transport_ops_t t_ops;
     void                 *t_ctx;
     uint32_t              vk_channel_id;
@@ -401,6 +403,7 @@ static bs_vk_client_t *cli_init_from_transport(void *t_ctx, const bs_vk_transpor
         if (ops->close) ops->close(t_ctx);
         return NULL;
     }
+    cli->ref_cnt       = 1u;
     cli->t_ops         = *ops;
     cli->t_ctx         = t_ctx;
     cli->vk_channel_id = vkb.out_channel_id;
@@ -477,8 +480,29 @@ bs_vk_client_t *bs_vk_client_create(const bs_vk_client_cfg_t *cfg) {
     return bs_vk_client_create_with_transport(cfg, bs_vk_transport_default_ops());
 }
 
+void bs_vk_client_retain(bs_vk_client_t *cli) {
+    if (!cli) return;
+    (void)__atomic_fetch_add(&cli->ref_cnt, 1u, __ATOMIC_RELAXED);
+}
+
+void bs_vk_client_note_forge_seq(bs_vk_client_t *cli, uint64_t seq) {
+    if (!cli || seq == 0ull) return;
+    uint64_t cur = __atomic_load_n(&cli->last_forge_seq, __ATOMIC_ACQUIRE);
+    while (seq > cur) {
+        if (__atomic_compare_exchange_n(&cli->last_forge_seq, &cur, seq, 1,
+                                        __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
+}
+
+uint64_t bs_vk_client_last_forge_seq(const bs_vk_client_t *cli) {
+    return cli ? __atomic_load_n(&cli->last_forge_seq, __ATOMIC_ACQUIRE) : 0ull;
+}
+
 void bs_vk_client_destroy(bs_vk_client_t *cli) {
     if (!cli) return;
+    if (__atomic_sub_fetch(&cli->ref_cnt, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     void *t_ctx = __atomic_exchange_n(&cli->t_ctx, NULL, __ATOMIC_ACQ_REL);
     if (cli->t_ops.close && t_ctx) cli->t_ops.close(t_ctx);
     cli->uma_base  = NULL;

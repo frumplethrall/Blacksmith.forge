@@ -30,9 +30,7 @@ extern "C" {
 #define BS_VK_FE_INST_SUB_RES  0u
 #define BS_VK_FE_INST_SUB_RT   1u
 #define BS_VK_FE_INST_SUB_DBG  2u
-#define BS_VK_FE_INST_SUB_DESC 3u
-#define BS_VK_FE_INST_SUB_PIPE 4u
-#define BS_VK_FE_INST_SUB_MAX  5u
+#define BS_VK_FE_INST_SUB_MAX  3u
 
 typedef void *(*bs_vk_fe_sub_ctor_fn)(void);
 typedef void  (*bs_vk_fe_sub_dtor_fn)(void *state);
@@ -50,11 +48,10 @@ typedef struct bs_vk_fe_swap_cfg_out {
 } bs_vk_fe_swap_cfg_out_t;
 
 /* Instance / PhysicalDevice queries & commands */
-VkResult         bs_vk_fe_create_instance_with_transport(const VkInstanceCreateInfo *pCreateInfo,
-                                                         const bs_vk_transport_ops_t *ops,
-                                                         void *borrowed_transport_ctx,
-                                                         int force_headless,
-                                                         VkInstance *pInstance);
+VkResult         bs_vk_fe_create_instance_with_client(const VkInstanceCreateInfo *pCreateInfo,
+                                                      bs_vk_client_t *cli,
+                                                      int force_headless,
+                                                      VkInstance *pInstance);
 VkResult         bs_vk_fe_create_host_surface(VkInstance inst, VkSurfaceKHR *pSurface);
 VkPhysicalDevice bs_vk_fe_inst_phys_dev(VkInstance inst);
 int              bs_vk_fe_inst_has_ext(VkInstance inst, const char *ext_name);
@@ -93,6 +90,8 @@ int              bs_vk_fe_ask_cache_ok(VkDevice dev, uint32_t query_type, uint32
 void             bs_vk_fe_store_ensure_free_chunks(VkDevice dev, uint32_t need);
 uint32_t         bs_vk_fe_alloc_id(VkDevice dev, uint32_t kind);
 uint32_t         bs_vk_fe_alloc_id_ex(VkDevice dev, uint32_t kind, uint32_t arg1);
+bs_vk_handle_t   bs_vk_fe_alloc_handle(VkDevice dev, uint32_t kind,
+                                       uint32_t mode, uint32_t wanted_id);
 const void      *bs_vk_fe_find_pnext_const(const void *pNext, VkStructureType sType);
 void            *bs_vk_fe_find_pnext_mut(void *pNext, VkStructureType sType);
 void            *bs_vk_fe_check_magic_handle(uint64_t raw_handle, uint32_t expected_magic);
