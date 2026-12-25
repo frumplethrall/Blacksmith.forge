@@ -20,7 +20,6 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
-#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -50,41 +49,68 @@ void bs_drv_input_init_wake(void) {
         }
         if (!g_input_state.key_inited && pthread_key_create(&g_input_state.queue_fd_key, NULL) == 0)
             g_input_state.key_inited = 1;
-        g_input_state.wake_rd = fds[0];
-        __atomic_store_n(&g_input_state.wake_wr, fds[1], __ATOMIC_RELEASE);
+        g_input_state.wake_rd      = fds[0];
+        g_input_state.wake_wr      = fds[1];
+        g_input_state.wake_pending = 0;
     }
     pthread_mutex_unlock(&g_input_state.lock);
 }
 
 void bs_drv_input_shutdown_wake(void) {
-    int wr = __atomic_exchange_n(&g_input_state.wake_wr, -1, __ATOMIC_ACQ_REL);
     pthread_mutex_lock(&g_input_state.lock);
+    int wr = g_input_state.wake_wr;
     int rd = g_input_state.wake_rd;
-    g_input_state.wake_rd = -1;
-    pthread_mutex_unlock(&g_input_state.lock);
+    g_input_state.wake_wr      = -1;
+    g_input_state.wake_rd      = -1;
+    g_input_state.wake_pending = 0;
+    if (g_input_state.key_inited) {
+        (void)pthread_key_delete(g_input_state.queue_fd_key);
+        g_input_state.key_inited = 0;
+    }
     if (wr >= 0) close(wr);
     if (rd >= 0) close(rd);
+    pthread_mutex_unlock(&g_input_state.lock);
 }
 
 void bs_drv_input_on_cmd_wake(void) {
-    int wr = __atomic_load_n(&g_input_state.wake_wr, __ATOMIC_ACQUIRE);
-    if (wr >= 0 && __atomic_exchange_n(&g_input_state.wake_pending, 1, __ATOMIC_SEQ_CST) == 0) {
+    pthread_mutex_lock(&g_input_state.lock);
+    if (g_input_state.wake_wr >= 0 && !g_input_state.wake_pending) {
+        g_input_state.wake_pending = 1;
         uint8_t b = 1u;
-        (void)write(wr, &b, 1u);
+        (void)write(g_input_state.wake_wr, &b, 1u);
     }
+    pthread_mutex_unlock(&g_input_state.lock);
 }
 
 void bs_drv_input_ensure_queue_fd(void) {
-    if (!g_input_state.key_inited || g_input_state.wake_rd < 0) return;
-    if (pthread_getspecific(g_input_state.queue_fd_key) != NULL) return;
+    int dup_rd = -1;
+    pthread_mutex_lock(&g_input_state.lock);
+    if (g_input_state.key_inited && g_input_state.wake_rd >= 0 &&
+        pthread_getspecific(g_input_state.queue_fd_key) == NULL) {
+        dup_rd = dup(g_input_state.wake_rd);
+        if (dup_rd >= 0) (void)fcntl(dup_rd, F_SETFD, FD_CLOEXEC);
+    }
+    pthread_mutex_unlock(&g_input_state.lock);
+    if (dup_rd < 0) return;
+
     HANDLE handle = NULL;
-    if (wine_server_fd_to_handle(g_input_state.wake_rd, GENERIC_READ | SYNCHRONIZE, 0, &handle) != 0) return;
+    int ok = (wine_server_fd_to_handle(dup_rd, GENERIC_READ | SYNCHRONIZE, 0, &handle) == 0);
+    close(dup_rd);
+    if (!ok) return;
+
+    NTSTATUS status;
     SERVER_START_REQ(set_queue_fd) {
         req->handle = wine_server_obj_handle(handle);
-        (void)wine_server_call(req);
+        status = wine_server_call(req);
     } SERVER_END_REQ;
     NtClose(handle);
-    (void)pthread_setspecific(g_input_state.queue_fd_key, (void *)(uintptr_t)1u);
+    if (status == STATUS_SUCCESS) {
+        pthread_mutex_lock(&g_input_state.lock);
+        if (g_input_state.key_inited) {
+            (void)pthread_setspecific(g_input_state.queue_fd_key, (void *)(uintptr_t)1u);
+        }
+        pthread_mutex_unlock(&g_input_state.lock);
+    }
 }
 
 typedef void (*bs_drv_cmd_fn_t)(const bs_display_cmd_t *cmd, HWND *active_hwnd);
@@ -104,7 +130,7 @@ static void drv_cmd_send_key(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
     NtUserSendHardwareInput(*active_hwnd, 0, &in, 0);
 }
 
-static void drv_cmd_post_key(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
+static void drv_cmd_post_msg(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
     if (*active_hwnd) {
         NtUserPostMessage(*active_hwnd, cmd->a, (WPARAM)cmd->b, (LPARAM)(uintptr_t)cmd->c);
     }
@@ -213,24 +239,12 @@ static void drv_cmd_post_input(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
     }
 }
 
-static void drv_cmd_post_input_raw(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
-    if (*active_hwnd) {
-        NtUserPostMessage(*active_hwnd, cmd->a, (WPARAM)cmd->b, (LPARAM)(uintptr_t)cmd->c);
-    }
-}
-
 static void drv_cmd_post_wheel(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
     if (*active_hwnd) {
         POINT pt = { cmd->x, cmd->y };
         NtUserClientToScreen(*active_hwnd, &pt);
         LPARAM lp = MAKELPARAM((uint16_t)pt.x, (uint16_t)pt.y);
         NtUserPostMessage(*active_hwnd, WM_MOUSEWHEEL, (WPARAM)cmd->b, lp);
-    }
-}
-
-static void drv_cmd_post_top(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
-    if (*active_hwnd) {
-        NtUserPostMessage(*active_hwnd, cmd->a, (WPARAM)cmd->b, (LPARAM)(uintptr_t)cmd->c);
     }
 }
 
@@ -247,13 +261,13 @@ static void drv_cmd_set_focus(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
 static const bs_drv_cmd_fn_t k_drv_cmd_ops[] = {
     [BS_DISPLAY_OP_ATTACH]         = drv_cmd_attach,
     [BS_DISPLAY_OP_SEND_KEY]       = drv_cmd_send_key,
-    [BS_DISPLAY_OP_POST_KEY]       = drv_cmd_post_key,
+    [BS_DISPLAY_OP_POST_KEY]       = drv_cmd_post_msg,
     [BS_DISPLAY_OP_SEND_MOUSE]     = drv_cmd_send_mouse,
     [BS_DISPLAY_OP_CURSOR_TO]      = drv_cmd_cursor_to,
     [BS_DISPLAY_OP_POST_INPUT]     = drv_cmd_post_input,
-    [BS_DISPLAY_OP_POST_INPUT_RAW] = drv_cmd_post_input_raw,
+    [BS_DISPLAY_OP_POST_INPUT_RAW] = drv_cmd_post_msg,
     [BS_DISPLAY_OP_POST_WHEEL]     = drv_cmd_post_wheel,
-    [BS_DISPLAY_OP_POST_TOP]       = drv_cmd_post_top,
+    [BS_DISPLAY_OP_POST_TOP]       = drv_cmd_post_msg,
     [BS_DISPLAY_OP_SET_FOREGROUND] = drv_cmd_set_foreground,
     [BS_DISPLAY_OP_SET_FOCUS]      = drv_cmd_set_focus,
     [BS_DISPLAY_OP_SEND_RAW_MOUSE] = drv_cmd_send_raw_mouse,
@@ -275,6 +289,7 @@ uint32_t bs_drv_input_inject_batch(const void *cmds_ptr, uint32_t count) {
     HWND cur = g_input_state.active_hwnd;
     pthread_mutex_unlock(&g_input_state.lock);
 
+    int attached = 0;
     for (uint32_t i = 0u; i < count; ) {
         if (cmds[i].op == BS_DISPLAY_OP_SEND_RAW_MOUSE) {
             uint32_t run = 1u;
@@ -294,12 +309,13 @@ uint32_t bs_drv_input_inject_batch(const void *cmds_ptr, uint32_t count) {
             i += run;
             continue;
         }
+        if (cmds[i].op == BS_DISPLAY_OP_ATTACH) attached = 1;
         bs_drv_input_apply_cmd(&cmds[i], &cur);
         i++;
     }
 
     pthread_mutex_lock(&g_input_state.lock);
-    g_input_state.active_hwnd = cur;
+    if (attached) g_input_state.active_hwnd = cur;
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     int need_sync = (now_ns >= g_input_state.last_cursor_sync_ns + BS_DRV_CURSOR_SYNC_INT_NS) ? 1 : 0;
     if (need_sync) g_input_state.last_cursor_sync_ns = now_ns;
@@ -310,13 +326,16 @@ uint32_t bs_drv_input_inject_batch(const void *cmds_ptr, uint32_t count) {
 
 BOOL bs_drv_process_events(DWORD mask) {
     (void)mask;
-    int has_fd = (g_input_state.key_inited && g_input_state.wake_rd >= 0 &&
-                  pthread_getspecific(g_input_state.queue_fd_key) != NULL);
+    int has_fd = 0;
+    pthread_mutex_lock(&g_input_state.lock);
+    has_fd = (g_input_state.key_inited && g_input_state.wake_rd >= 0 &&
+              pthread_getspecific(g_input_state.queue_fd_key) != NULL);
     if (has_fd) {
         uint8_t sink[64];
         while (read(g_input_state.wake_rd, sink, sizeof(sink)) > 0) {}
-        __atomic_store_n(&g_input_state.wake_pending, 0, __ATOMIC_SEQ_CST);
+        g_input_state.wake_pending = 0;
     }
+    pthread_mutex_unlock(&g_input_state.lock);
     if (!bs_drv_gdi_has_active_surfaces() || bs_drv_gdi_has_dedicated_waiter()) {
         return has_fd ? TRUE : FALSE;
     }
