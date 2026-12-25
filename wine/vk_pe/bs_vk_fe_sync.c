@@ -1000,6 +1000,31 @@ static void vk_sem_unlock_and_maybe_broadcast(VkDevice dev, int any_retired) {
     if (any_retired) vk_sync_sem_broadcast(dev);
 }
 
+static uint32_t vk_ns_to_ms_u32(uint64_t ns) {
+    uint64_t ms = ns / 1000000ull;
+    return (ms >= 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)ms;
+}
+
+static uint64_t vk_sync_pend_gpu_wait_fn_locked(const vk_sync_dev_state_t *st, uint64_t dw) {
+    if (!st || st->pend_sub_cnt == 0u) return 0ull;
+    uint64_t best = 0ull;
+    for (uint32_t i = 0u; i < st->pend_sub_cnt; i++) {
+        const vk_pend_submit_t *ps = &st->pend_subs[i];
+        for (uint32_t w = 0u; w < ps->wait_cnt; w++) {
+            const vk_sem_obj_t *so = ps->waits[w].sem;
+            if (!so || !so->is_timeline) continue;
+            if (__atomic_load_n(&so->queued_val, __ATOMIC_ACQUIRE) >= ps->waits[w].val) continue;
+            for (uint32_t p = 0u; p < so->pend_cnt; p++) {
+                uint64_t fn = so->pend[p].target_frame_n;
+                if (so->pend[p].value >= ps->waits[w].val && fn > dw && (best == 0ull || fn < best)) {
+                    best = fn;
+                }
+            }
+        }
+    }
+    return best;
+}
+
 static const uint64_t kVkWaitRetryMinNs = 1000000000ull;  /* 1.0s: never extend short CTS/app waits */
 static const uint64_t kVkWaitHardCapNs  = 10000000000ull; /* 10.0s: hard ceiling — never freeze >10s */
 
@@ -1052,18 +1077,22 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(VkDevice device, const VkSemapho
         if (!bs_vk_fe_remaining_wait_ms(eff_to, t_start_ns, &wait_ms)) {
             vk_sem_unlock_and_maybe_broadcast(dev, scan.any_retired);
             if (eff_to > 0ull && dev) {
-                uint32_t tms = (eff_to > 0xFFFFFFFF00000ull) ? 0xFFFFFFFFu : (uint32_t)(eff_to / 1000000ull);
                 bs_vk_fe_nibbler_emit_dev(dev, VK_FE_NIB_WAIT_TIMEOUT, VK_FE_OP_WAIT_SEMAPHORES,
-                                          pWaitInfo->semaphoreCount, scan.ready, tms);
+                                          pWaitInfo->semaphoreCount, scan.ready, vk_ns_to_ms_u32(eff_to));
             }
             return VK_TIMEOUT;
         }
-        if (cli && scan.gpu_need_fn > 0ull && (any_wait || scan.all_have_gpu_need)) {
+        uint64_t wait_gpu_fn = (cli && scan.gpu_need_fn > 0ull && (any_wait || scan.all_have_gpu_need))
+                                   ? scan.gpu_need_fn : 0ull;
+        if (cli && dev && wait_gpu_fn == 0ull) {
+            wait_gpu_fn = vk_sync_pend_gpu_wait_fn_locked(vk_sync_state(dev), dw);
+        }
+        if (wait_gpu_fn > 0ull) {
             vk_sem_unlock_and_maybe_broadcast(dev, scan.any_retired);
-            if (scan.gpu_need_fn > bs_vk_fe_dev_last_forge_seq(dev)) {
-                (void)bs_vk_fe_sync_commit_submit(dev, 0u, scan.gpu_need_fn, NULL);
+            if (wait_gpu_fn > bs_vk_fe_dev_last_forge_seq(dev)) {
+                (void)bs_vk_fe_sync_commit_submit(dev, 0u, wait_gpu_fn, NULL);
             }
-            vk_wait_gpu_frame_with_retry(dev, VK_FE_OP_WAIT_SEMAPHORES, scan.gpu_need_fn,
+            vk_wait_gpu_frame_with_retry(dev, VK_FE_OP_WAIT_SEMAPHORES, wait_gpu_fn,
                                          timeout, t_start_ns, &eff_to, &retried);
             continue;
         }
@@ -1191,15 +1220,21 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice d, uint32_t c, const VkF
             (all && sc.any_never_sub) ||
             !bs_vk_fe_remaining_wait_ms(eff_to, t_start_ns, &wait_ms)) {
             if (eff_to > 0ull) {
-                uint32_t tms = (eff_to > 0xFFFFFFFF00000ull) ? 0xFFFFFFFFu : (uint32_t)(eff_to / 1000000ull);
-                bs_vk_fe_nibbler_emit_dev(d, VK_FE_NIB_WAIT_TIMEOUT, VK_FE_OP_WAIT_FENCES, c, sc.sig_cnt, tms);
+                bs_vk_fe_nibbler_emit_dev(d, VK_FE_NIB_WAIT_TIMEOUT, VK_FE_OP_WAIT_FENCES,
+                                          c, sc.sig_cnt, vk_ns_to_ms_u32(eff_to));
             }
             return VK_TIMEOUT;
         }
         if (sc.any_pending_sub && (all || !sc.any_gpu_wait)) {
+            bs_vk_client_t *cli = bs_vk_fe_dev_cli(d);
+            uint64_t dw = cli ? bs_vk_client_done_frame(cli) : 0ull;
             vk_sync_sem_lock(d);
-            if (vk_fences_any_still_pending(c, f)) vk_sync_sem_timedwait_ms(d, wait_ms);
+            uint64_t dep_fn = vk_sync_pend_gpu_wait_fn_locked(vk_sync_state(d), dw);
+            if (dep_fn == 0ull && vk_fences_any_still_pending(c, f)) vk_sync_sem_timedwait_ms(d, wait_ms);
             vk_sync_sem_unlock(d);
+            if (dep_fn > 0ull) {
+                vk_wait_gpu_frame_with_retry(d, VK_FE_OP_WAIT_FENCES, dep_fn, to, t_start_ns, &eff_to, &retried);
+            }
             continue;
         }
         if (sc.wait_t > 0ull) {
