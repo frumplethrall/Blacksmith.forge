@@ -121,49 +121,54 @@ static uint32_t drv_default_window_mode(void) {
     return mode;
 }
 
+static void *open_ingress_library(void) {
+    void *h = NULL;
+    const char *env_so = getenv("BS_UNIXLIB_PATH");
+    if (env_so && env_so[0]) {
+        h = dlopen(env_so, RTLD_NOLOAD | RTLD_LAZY);
+        if (!h) h = dlopen(env_so, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!h) h = dlopen("bs_forge_ingress.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (!h) {
+        Dl_info di;
+        if (dladdr((const void *)open_ingress_library, &di) && di.dli_fname) {
+            char candidate[1024];
+            const char *slash = strrchr(di.dli_fname, '/');
+            if (slash) {
+                size_t dir_len = (size_t)(slash - di.dli_fname);
+                if (dir_len + 32u < sizeof(candidate)) {
+                    (void)bs_mem_copy(NULL, candidate, sizeof(candidate), di.dli_fname, dir_len);
+                    snprintf(candidate + dir_len, sizeof(candidate) - dir_len, "/bs_forge_ingress.so");
+                    h = dlopen(candidate, RTLD_NOW | RTLD_LOCAL);
+                }
+            }
+        }
+    }
+    if (!h) {
+        const char *dllpath = getenv("WINEDLLPATH");
+        if (dllpath && dllpath[0]) {
+            char copy[2048];
+            snprintf(copy, sizeof(copy), "%s", dllpath);
+            char *saveptr = NULL;
+            for (char *tok = strtok_r(copy, ":", &saveptr); tok && !h; tok = strtok_r(NULL, ":", &saveptr)) {
+                char cand1[1024], cand2[1024];
+                snprintf(cand1, sizeof(cand1), "%s/bs_forge_ingress.so", tok);
+                h = dlopen(cand1, RTLD_NOW | RTLD_LOCAL);
+                if (!h) {
+                    snprintf(cand2, sizeof(cand2), "%s/aarch64-unix/bs_forge_ingress.so", tok);
+                    h = dlopen(cand2, RTLD_NOW | RTLD_LOCAL);
+                }
+            }
+        }
+    }
+    return h;
+}
+
 static bs_wine_unix_dispatch_fn_t resolve_ingress_dispatch(void) {
     pthread_mutex_lock(&g_bridge.lock);
     if (!g_bridge.ingress_checked) {
         g_bridge.ingress_checked = 1;
-        void *h = NULL;
-        const char *env_so = getenv("BS_UNIXLIB_PATH");
-        if (env_so && env_so[0]) {
-            h = dlopen(env_so, RTLD_NOLOAD | RTLD_LAZY);
-            if (!h) h = dlopen(env_so, RTLD_NOW | RTLD_LOCAL);
-        }
-        if (!h) h = dlopen("bs_forge_ingress.so", RTLD_NOLOAD | RTLD_LAZY);
-        if (!h) {
-            Dl_info di;
-            if (dladdr((const void *)resolve_ingress_dispatch, &di) && di.dli_fname) {
-                char candidate[1024];
-                const char *slash = strrchr(di.dli_fname, '/');
-                if (slash) {
-                    size_t dir_len = (size_t)(slash - di.dli_fname);
-                    if (dir_len + 32u < sizeof(candidate)) {
-                        (void)bs_mem_copy(NULL, candidate, sizeof(candidate), di.dli_fname, dir_len);
-                        snprintf(candidate + dir_len, sizeof(candidate) - dir_len, "/bs_forge_ingress.so");
-                        h = dlopen(candidate, RTLD_NOW | RTLD_LOCAL);
-                    }
-                }
-            }
-        }
-        if (!h) {
-            const char *dllpath = getenv("WINEDLLPATH");
-            if (dllpath && dllpath[0]) {
-                char copy[2048];
-                snprintf(copy, sizeof(copy), "%s", dllpath);
-                char *saveptr = NULL;
-                for (char *tok = strtok_r(copy, ":", &saveptr); tok && !h; tok = strtok_r(NULL, ":", &saveptr)) {
-                    char cand1[1024], cand2[1024];
-                    snprintf(cand1, sizeof(cand1), "%s/bs_forge_ingress.so", tok);
-                    h = dlopen(cand1, RTLD_NOW | RTLD_LOCAL);
-                    if (!h) {
-                        snprintf(cand2, sizeof(cand2), "%s/aarch64-unix/bs_forge_ingress.so", tok);
-                        h = dlopen(cand2, RTLD_NOW | RTLD_LOCAL);
-                    }
-                }
-            }
-        }
+        void *h = open_ingress_library();
         if (h) {
             g_bridge.dispatch_fn   = (bs_wine_unix_dispatch_fn_t)dlsym(h, "bs_wine_unixlib_ensure_and_dispatch");
             g_bridge.set_sink_fn   = (bs_wine_set_hw_input_sink_fn_t)dlsym(h, "bs_wine_unixlib_set_hw_input_sink");
