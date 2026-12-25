@@ -189,8 +189,13 @@ static bs_host_hud_t *host_load_hud(const bs_host_t *h) {
     return h ? __atomic_load_n(&h->hud, __ATOMIC_ACQUIRE) : NULL;
 }
 
+static void host_copy_patron_hk_tbl(bs_window_patron_hotkey_table_t *dst,
+                                    const bs_window_patron_hotkey_table_t *src) {
+    (void)bs_mem_copy(NULL, dst, sizeof(*dst), src, sizeof(*src));
+}
+
 static void host_rebuild_patron_hotkeys_locked(bs_host_t *h) {
-    h->patron_hotkeys = h->patron_hk_defaults;
+    host_copy_patron_hk_tbl(&h->patron_hotkeys, &h->patron_hk_defaults);
     bs_shopkeep_hotkeys_merge_patron_overrides(&h->patron_hotkeys, &h->patron_hk_overrides);
 }
 
@@ -226,7 +231,7 @@ static void host_poll_hotkeys_reload(bs_host_t *h, bs_window_t *win) {
         h->hotkeys_size  = 0u;
         bs_shopkeep_hotkeys_patron_table_init(&h->patron_hk_overrides);
         host_rebuild_patron_hotkeys_locked(h);
-        ptbl = h->patron_hotkeys;
+        host_copy_patron_hk_tbl(&ptbl, &h->patron_hotkeys);
         bs_lock_unlock(&h->hotkeys_lock);
         bs_window_set_hotkeys(win, &defs);
         bs_window_set_patron_hotkeys(win, &ptbl);
@@ -241,12 +246,12 @@ static void host_poll_hotkeys_reload(bs_host_t *h, bs_window_t *win) {
         bs_shopkeep_hotkeys_patron_table_init(&povr);
     }
     bs_lock_lock(&h->hotkeys_lock);
-    h->hotkeys             = tbl;
-    h->hotkeys_mtime       = st.mtime_sec;
-    h->hotkeys_size        = st.byte_size;
-    h->patron_hk_overrides = povr;
+    h->hotkeys       = tbl;
+    h->hotkeys_mtime = st.mtime_sec;
+    h->hotkeys_size  = st.byte_size;
+    host_copy_patron_hk_tbl(&h->patron_hk_overrides, &povr);
     host_rebuild_patron_hotkeys_locked(h);
-    ptbl = h->patron_hotkeys;
+    host_copy_patron_hk_tbl(&ptbl, &h->patron_hotkeys);
     bs_lock_unlock(&h->hotkeys_lock);
     bs_window_set_hotkeys(win, &tbl);
     bs_window_set_patron_hotkeys(win, &ptbl);
@@ -457,7 +462,7 @@ static void host_register_patron_hotkeys(bs_host_t *h, const char *stem,
         }
     }
     host_rebuild_patron_hotkeys_locked(h);
-    snap = h->patron_hotkeys;
+    host_copy_patron_hk_tbl(&snap, &h->patron_hotkeys);
     bs_lock_unlock(&h->hotkeys_lock);
     bs_window_t *win = host_load_win(h);
     if (win) bs_window_set_patron_hotkeys(win, &snap);
@@ -725,10 +730,10 @@ static void host_init_hotkeys_for_window(bs_host_t *h, bs_window_t *win) {
 
     bs_lock_lock(&h->hotkeys_lock);
     if (!h->hotkeys_path[0]) {
-        h->hotkeys             = tbl;
-        h->hotkeys_mtime       = mtime;
-        h->hotkeys_size        = fsz;
-        h->patron_hk_overrides = povr;
+        h->hotkeys       = tbl;
+        h->hotkeys_mtime = mtime;
+        h->hotkeys_size  = fsz;
+        host_copy_patron_hk_tbl(&h->patron_hk_overrides, &povr);
         host_rebuild_patron_hotkeys_locked(h);
         size_t n = strlen(path);
         if (n >= sizeof(h->hotkeys_path)) n = sizeof(h->hotkeys_path) - 1u;
@@ -737,7 +742,7 @@ static void host_init_hotkeys_for_window(bs_host_t *h, bs_window_t *win) {
     } else {
         tbl = h->hotkeys;
     }
-    ptbl = h->patron_hotkeys;
+    host_copy_patron_hk_tbl(&ptbl, &h->patron_hotkeys);
     bs_lock_unlock(&h->hotkeys_lock);
     __atomic_store_n(&h->hotkeys_last_poll_ns, bs_os_uptime_ns(), __ATOMIC_RELEASE);
     bs_window_set_hotkeys(win, &tbl);
@@ -1573,12 +1578,12 @@ int bs_host_load_hotkeys_file(bs_host_t *h, const char *conf_path) {
         fsz   = st.byte_size;
     }
     bs_lock_lock(&h->hotkeys_lock);
-    h->hotkeys             = tbl;
-    h->hotkeys_mtime       = mtime;
-    h->hotkeys_size        = fsz;
-    h->patron_hk_overrides = povr;
+    h->hotkeys       = tbl;
+    h->hotkeys_mtime = mtime;
+    h->hotkeys_size  = fsz;
+    host_copy_patron_hk_tbl(&h->patron_hk_overrides, &povr);
     host_rebuild_patron_hotkeys_locked(h);
-    ptbl = h->patron_hotkeys;
+    host_copy_patron_hk_tbl(&ptbl, &h->patron_hotkeys);
     size_t n = strlen(conf_path);
     if (n >= sizeof(h->hotkeys_path)) n = sizeof(h->hotkeys_path) - 1u;
     if (n > 0u) (void)bs_mem_copy(NULL, h->hotkeys_path, sizeof(h->hotkeys_path), conf_path, n);
