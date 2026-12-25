@@ -113,7 +113,7 @@ INC_FENCE_TABLE = (
     ("INC_FORGE_GDI_HOST",   {"abi", "bellows/contract", "nibbler/contract", "core/contract", "core/include", "forge/contract", "forge/include", "window/include", "shopkeep/ingress/include"}),
     ("INC_FORGE_INGRESS",    {"abi", "bellows/contract", "nibbler/contract", "core/contract", "core/include", "forge/contract", "forge/include", "window/include", "anvil/contract", "smelter/contract", "shopkeep/host/include", "shopkeep/ingress/include"}),
     ("INC_WINE_UNIXLIB",     {"abi", "bellows/contract", "shopkeep/ingress/include", "wine/include"}),
-    ("INC_WINEDRV",          {"abi", "bellows/contract", "shopkeep/ingress/include", "wine/include"}),
+    ("INC_WINEDRV",          {"abi", "bellows/contract"}),
     ("INC_PE_VK",            {"abi", "bellows/contract", "shopkeep/ingress/include", "wine/include", "wine/vk_pe"}),
     ("INC_VK_ICD",           {"abi", "bellows/contract", "shopkeep/ingress/include", "wine/vk_pe"}),
 )

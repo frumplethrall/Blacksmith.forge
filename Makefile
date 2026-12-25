@@ -87,7 +87,7 @@ INC_FORGE_INGRESS   := \
 	$(INC_FORGE) $(INC_WINDOW)
 
 INC_WINE_UNIXLIB    := -Iwine/include -Ishopkeep/ingress/include $(INC_BELLOWS)
-INC_WINEDRV         := -Iwine/include -Ishopkeep/ingress/include $(INC_BELLOWS)
+INC_WINEDRV         := $(INC_BELLOWS)
 INC_PE_VK           := -Iwine/include -Iwine/vk_pe -Ishopkeep/ingress/include $(INC_BELLOWS) $(VK_INC)
 INC_VK_ICD          := -Iwine/vk_pe -Ishopkeep/ingress/include $(INC_BELLOWS) $(VK_ICD_INC)
 
@@ -692,13 +692,13 @@ $(WINE_SO): $(OBJ)/bs_wine_unixlib.o $(LIB_INGRESS) $(LIB_HOST_DYLIB) abi/bs_abi
 	@ln -sfn ../bs_forge_ingress.so $(BUILD)/aarch64-unix/bs_forge_ingress.so
 	@ln -sfn ../blacksmith.bsmith $(BUILD)/aarch64-unix/blacksmith.bsmith
 
-$(OBJ)/bs_drv_display.o: wine/drv/src/bs_drv_display.c wine/drv/src/bs_drv_display.h abi/bs_abi_display_state_wire.h | $(OBJ)
+$(OBJ)/bs_drv_display.o: wine/drv/src/bs_drv_display.c wine/drv/src/bs_drv_display.h abi/bs_abi_display_state_wire.h abi/bs_abi_ingress_wire.h | $(OBJ)
 	$(CC) $(CFLAGS_WINEDRV) -c $< -o $@
 
-$(OBJ)/bs_drv_gdi_bridge.o: wine/drv/src/bs_drv_gdi_bridge.c wine/drv/src/bs_drv_gdi_bridge.h abi/bs_abi_ingress_wire.h shopkeep/ingress/include/bs_shopkeep_ingress.h wine/include/bs_wine_abi.h | $(OBJ)
+$(OBJ)/bs_drv_gdi_bridge.o: wine/drv/src/bs_drv_gdi_bridge.c wine/drv/src/bs_drv_gdi_bridge.h abi/bs_abi_ingress_wire.h | $(OBJ)
 	$(CC) $(CFLAGS_WINEDRV) -c $< -o $@
 
-$(OBJ)/bs_drv_input.o: wine/drv/src/bs_drv_input.c wine/drv/src/bs_drv_input.h wine/drv/src/bs_drv_gdi_bridge.h abi/bs_abi_display_cmd_wire.h shopkeep/ingress/include/bs_shopkeep_ingress.h | $(OBJ)
+$(OBJ)/bs_drv_input.o: wine/drv/src/bs_drv_input.c wine/drv/src/bs_drv_input.h wine/drv/src/bs_drv_gdi_bridge.h abi/bs_abi_display_cmd_wire.h abi/bs_abi_ingress_wire.h | $(OBJ)
 	$(CC) $(CFLAGS_WINEDRV) -c $< -o $@
 
 $(OBJ)/wineblacksmith_unix.o: wine/drv/src/wineblacksmith_unix.c wine/drv/src/bs_drv_display.h wine/drv/src/bs_drv_gdi_bridge.h wine/drv/src/bs_drv_input.h | $(OBJ)
