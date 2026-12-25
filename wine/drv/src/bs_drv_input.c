@@ -13,7 +13,7 @@
 #include "bs_drv_input.h"
 #include "bs_drv_display.h"
 #include "bs_drv_gdi_bridge.h"
-#include "bs_shopkeep_ingress.h"
+#include "bs_abi_ingress_wire.h"
 #include "bs_bellows_mem_ops.h"
 #include "wine/server.h"
 

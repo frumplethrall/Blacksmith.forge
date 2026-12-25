@@ -10,8 +10,7 @@
 #include "bs_drv_gdi_bridge.h"
 #include "bs_drv_input.h"
 
-#include "bs_shopkeep_ingress.h"
-#include "bs_wine_abi.h"
+#include "bs_abi_ingress_wire.h"
 #include "bs_bellows_mem_ops.h"
 
 #include <dlfcn.h>
@@ -50,13 +49,13 @@ struct bs_window_surface {
 };
 
 typedef struct bs_drv_bridge_state {
-    pthread_mutex_t                   lock;
-    bs_wine_unix_dispatch_fn_t        dispatch_fn;
-    bs_wine_set_hw_input_sink_fn_t    set_sink_fn;
-    bs_wine_set_cmd_wake_cb_fn_t      set_wake_fn;
-    bs_wine_has_dedicated_waiter_fn_t has_waiter_fn;
-    bs_wine_hw_input_sink_fn_t        pending_sink;
-    bs_wine_cmd_wake_fn_t             pending_wake;
+    pthread_mutex_t                      lock;
+    bs_ingress_unix_dispatch_fn_t        dispatch_fn;
+    bs_ingress_set_hw_input_sink_fn_t    set_sink_fn;
+    bs_ingress_set_cmd_wake_cb_fn_t      set_wake_fn;
+    bs_ingress_has_dedicated_waiter_fn_t has_waiter_fn;
+    bs_ingress_hw_input_sink_fn_t        pending_sink;
+    bs_ingress_cmd_wake_fn_t             pending_wake;
     int                               trace_state; /* 0=unchecked, 1=disabled, 2=enabled */
     FILE                             *trace_fp;
     int                               win_mode_cached;
@@ -73,8 +72,8 @@ static bs_drv_bridge_state_t g_bridge = {
 __attribute__((destructor))
 static void drv_bridge_on_unload(void) {
     pthread_mutex_lock(&g_bridge.lock);
-    bs_wine_set_hw_input_sink_fn_t set_sink = g_bridge.set_sink_fn;
-    bs_wine_set_cmd_wake_cb_fn_t   set_wake = g_bridge.set_wake_fn;
+    bs_ingress_set_hw_input_sink_fn_t set_sink = g_bridge.set_sink_fn;
+    bs_ingress_set_cmd_wake_cb_fn_t   set_wake = g_bridge.set_wake_fn;
     g_bridge.pending_sink = NULL;
     g_bridge.pending_wake = NULL;
     if (g_bridge.trace_fp) {
@@ -132,7 +131,7 @@ static void *open_ingress_library(void) {
         h = dlopen(env_so, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(env_so, RTLD_NOW | RTLD_LOCAL);
     }
-    if (!h) h = dlopen("bs_forge_ingress.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (!h) h = dlopen(BS_INGRESS_UNIX_SO_NAME, RTLD_NOLOAD | RTLD_LAZY);
     if (!h) {
         Dl_info di;
         if (dladdr((const void *)open_ingress_library, &di) && di.dli_fname) {
@@ -142,7 +141,7 @@ static void *open_ingress_library(void) {
                 size_t dir_len = (size_t)(slash - di.dli_fname);
                 if (dir_len + 32u < sizeof(candidate)) {
                     (void)bs_mem_copy(NULL, candidate, sizeof(candidate), di.dli_fname, dir_len);
-                    snprintf(candidate + dir_len, sizeof(candidate) - dir_len, "/bs_forge_ingress.so");
+                    snprintf(candidate + dir_len, sizeof(candidate) - dir_len, "/%s", BS_INGRESS_UNIX_SO_NAME);
                     h = dlopen(candidate, RTLD_NOW | RTLD_LOCAL);
                 }
             }
@@ -156,10 +155,10 @@ static void *open_ingress_library(void) {
             char *saveptr = NULL;
             for (char *tok = strtok_r(copy, ":", &saveptr); tok && !h; tok = strtok_r(NULL, ":", &saveptr)) {
                 char cand1[1024], cand2[1024];
-                snprintf(cand1, sizeof(cand1), "%s/bs_forge_ingress.so", tok);
+                snprintf(cand1, sizeof(cand1), "%s/%s", tok, BS_INGRESS_UNIX_SO_NAME);
                 h = dlopen(cand1, RTLD_NOW | RTLD_LOCAL);
                 if (!h) {
-                    snprintf(cand2, sizeof(cand2), "%s/aarch64-unix/bs_forge_ingress.so", tok);
+                    snprintf(cand2, sizeof(cand2), "%s/aarch64-unix/%s", tok, BS_INGRESS_UNIX_SO_NAME);
                     h = dlopen(cand2, RTLD_NOW | RTLD_LOCAL);
                 }
             }
@@ -168,22 +167,22 @@ static void *open_ingress_library(void) {
     return h;
 }
 
-static bs_wine_unix_dispatch_fn_t resolve_ingress_dispatch(void) {
+static bs_ingress_unix_dispatch_fn_t resolve_ingress_dispatch(void) {
     pthread_mutex_lock(&g_bridge.lock);
-    bs_wine_unix_dispatch_fn_t fn = g_bridge.dispatch_fn;
+    bs_ingress_unix_dispatch_fn_t fn = g_bridge.dispatch_fn;
     pthread_mutex_unlock(&g_bridge.lock);
     if (fn) return fn;
 
     void *h = open_ingress_library();
     if (!h) return NULL;
-    bs_wine_unix_dispatch_fn_t        disp  = (bs_wine_unix_dispatch_fn_t)dlsym(h, "bs_wine_unixlib_ensure_and_dispatch");
-    bs_wine_set_hw_input_sink_fn_t    ssink = (bs_wine_set_hw_input_sink_fn_t)dlsym(h, "bs_wine_unixlib_set_hw_input_sink");
-    bs_wine_set_cmd_wake_cb_fn_t      swake = (bs_wine_set_cmd_wake_cb_fn_t)dlsym(h, "bs_wine_unixlib_set_cmd_wake_cb");
-    bs_wine_has_dedicated_waiter_fn_t hwait = (bs_wine_has_dedicated_waiter_fn_t)dlsym(h, "bs_wine_unixlib_has_dedicated_waiter");
+    bs_ingress_unix_dispatch_fn_t        disp  = (bs_ingress_unix_dispatch_fn_t)dlsym(h, BS_INGRESS_UNIX_SYM_DISPATCH);
+    bs_ingress_set_hw_input_sink_fn_t    ssink = (bs_ingress_set_hw_input_sink_fn_t)dlsym(h, BS_INGRESS_UNIX_SYM_SET_SINK);
+    bs_ingress_set_cmd_wake_cb_fn_t      swake = (bs_ingress_set_cmd_wake_cb_fn_t)dlsym(h, BS_INGRESS_UNIX_SYM_SET_WAKE);
+    bs_ingress_has_dedicated_waiter_fn_t hwait = (bs_ingress_has_dedicated_waiter_fn_t)dlsym(h, BS_INGRESS_UNIX_SYM_HAS_WAITER);
     if (!disp) return NULL;
 
-    bs_wine_hw_input_sink_fn_t pending_sink = NULL;
-    bs_wine_cmd_wake_fn_t      pending_wake = NULL;
+    bs_ingress_hw_input_sink_fn_t pending_sink = NULL;
+    bs_ingress_cmd_wake_fn_t      pending_wake = NULL;
     int installed = 0;
 
     pthread_mutex_lock(&g_bridge.lock);
@@ -207,7 +206,7 @@ static bs_wine_unix_dispatch_fn_t resolve_ingress_dispatch(void) {
 }
 
 static int ingress_call(uint32_t op, void *args) {
-    bs_wine_unix_dispatch_fn_t fn = resolve_ingress_dispatch();
+    bs_ingress_unix_dispatch_fn_t fn = resolve_ingress_dispatch();
     if (!fn) return BS_INGRESS_ERR_FAILED;
     return fn(op, args, drv_default_window_mode());
 }
@@ -721,7 +720,7 @@ int bs_drv_gdi_dispatch_ingress(uint32_t op, void *args) {
 void bs_drv_gdi_register_hw_input_sink(uint32_t (*sink)(const void *cmds, uint32_t count)) {
     pthread_mutex_lock(&g_bridge.lock);
     g_bridge.pending_sink = sink;
-    bs_wine_set_hw_input_sink_fn_t set_sink = g_bridge.set_sink_fn;
+    bs_ingress_set_hw_input_sink_fn_t set_sink = g_bridge.set_sink_fn;
     pthread_mutex_unlock(&g_bridge.lock);
     if (set_sink) {
         set_sink(sink);
@@ -733,7 +732,7 @@ void bs_drv_gdi_register_hw_input_sink(uint32_t (*sink)(const void *cmds, uint32
 void bs_drv_gdi_register_cmd_wake_cb(void (*cb)(void)) {
     pthread_mutex_lock(&g_bridge.lock);
     g_bridge.pending_wake = cb;
-    bs_wine_set_cmd_wake_cb_fn_t set_wake = g_bridge.set_wake_fn;
+    bs_ingress_set_cmd_wake_cb_fn_t set_wake = g_bridge.set_wake_fn;
     pthread_mutex_unlock(&g_bridge.lock);
     if (set_wake) set_wake(cb);
     else (void)resolve_ingress_dispatch();
@@ -741,7 +740,7 @@ void bs_drv_gdi_register_cmd_wake_cb(void (*cb)(void)) {
 
 int bs_drv_gdi_has_dedicated_waiter(void) {
     pthread_mutex_lock(&g_bridge.lock);
-    bs_wine_has_dedicated_waiter_fn_t fn = g_bridge.has_waiter_fn;
+    bs_ingress_has_dedicated_waiter_fn_t fn = g_bridge.has_waiter_fn;
     pthread_mutex_unlock(&g_bridge.lock);
     return fn ? fn() : 0;
 }
