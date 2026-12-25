@@ -943,53 +943,39 @@ static void fill_phys_dev_limits(VkPhysicalDeviceProperties *p, const vk_ans_pro
     fill_limits_fb_align_and_precision(&p->limits, ans, &blob->limits);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
-                                                         VkPhysicalDeviceProperties *pProperties) {
-    vk_inst_obj_t *inst = vk_phys_to_inst(physicalDevice);
-    if (!inst || !pProperties) return;
-    bs_mem_zero(NULL, pProperties, sizeof(*pProperties));
-
+static void vk_get_phys_dev_props_impl(VkPhysicalDevice pd, VkPhysicalDeviceProperties *pProps, void *pNext) {
+    vk_inst_obj_t *inst = vk_phys_to_inst(pd);
+    if (!inst || !pProps) return;
+    bs_mem_zero(NULL, pProps, sizeof(*pProps));
     vk_ans_props_pkt_t ans;
     int has_caps = vk_query_host_caps(inst, &ans);
     const vk_wire_caps_blob_t *blob = vk_get_caps_blob(inst);
-    if (has_caps) {
-        pProperties->apiVersion    = ans.api_version;
-        pProperties->driverVersion = ans.driver_version;
-        pProperties->vendorID      = ans.vendor_id;
-        pProperties->deviceID      = ans.device_id;
-        pProperties->deviceType    = (VkPhysicalDeviceType)ans.device_type;
-        bs_mem_copy(NULL, pProperties->pipelineCacheUUID, VK_UUID_SIZE, ans.pipeline_cache_uuid, VK_UUID_SIZE);
-        strncpy(pProperties->deviceName, ans.device_name, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1u);
-        fill_phys_dev_limits(pProperties, &ans, blob);
-    }
+    if (!has_caps) return;
+    pProps->apiVersion = ans.api_version; pProps->driverVersion = ans.driver_version;
+    pProps->vendorID = ans.vendor_id; pProps->deviceID = ans.device_id;
+    pProps->deviceType = (VkPhysicalDeviceType)ans.device_type;
+    bs_mem_copy(NULL, pProps->pipelineCacheUUID, VK_UUID_SIZE, ans.pipeline_cache_uuid, VK_UUID_SIZE);
+    strncpy(pProps->deviceName, ans.device_name, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1u);
+    fill_phys_dev_limits(pProps, &ans, blob);
+    if (pNext && blob) bs_vk_fe_pnext_fill_props(pNext, &ans, &blob->ext_props);
 }
-
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice pd, VkPhysicalDeviceProperties *pProps) {
+    vk_get_phys_dev_props_impl(pd, pProps, NULL);
+}
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice p, VkPhysicalDeviceProperties2 *p2) {
-    if (!p2) return;
-    vk_inst_obj_t *inst = vk_phys_to_inst(p);
-    vkGetPhysicalDeviceProperties(p, &p2->properties);
-    if (!inst || !p2->pNext) return;
-    vk_ans_props_pkt_t caps;
-    if (!vk_query_host_caps(inst, &caps)) return;
-    const vk_wire_caps_blob_t *blob = vk_get_caps_blob(inst);
-    if (blob) bs_vk_fe_pnext_fill_props(p2->pNext, &caps, &blob->ext_props);
+    if (p2) vk_get_phys_dev_props_impl(p, &p2->properties, p2->pNext);
 }
-
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(VkPhysicalDevice p, VkPhysicalDeviceFeatures *f) {
     if (!f) return;
     vk_ans_props_pkt_t caps;
     bs_vk_fe_pnext_fill_core_feats(f, vk_query_host_caps(vk_phys_to_inst(p), &caps) ? &caps : NULL);
 }
-
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice p, VkPhysicalDeviceFeatures2 *f2) {
     if (!f2) return;
-    vk_inst_obj_t *inst = vk_phys_to_inst(p);
-    vkGetPhysicalDeviceFeatures(p, &f2->features);
-    if (!inst || !f2->pNext) return;
     vk_ans_props_pkt_t caps;
-    if (vk_query_host_caps(inst, &caps)) {
-        bs_vk_fe_pnext_fill_feats(f2->pNext, &caps);
-    }
+    int ok = vk_query_host_caps(vk_phys_to_inst(p), &caps);
+    bs_vk_fe_pnext_fill_core_feats(&f2->features, ok ? &caps : NULL);
+    if (ok && f2->pNext) bs_vk_fe_pnext_fill_feats(f2->pNext, &caps);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(
