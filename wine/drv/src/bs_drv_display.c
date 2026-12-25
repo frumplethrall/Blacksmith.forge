@@ -251,21 +251,20 @@ UINT bs_drv_update_display_devices(const struct gdi_device_manager *device_manag
     }
     uint32_t total_mcnt = mcnt + (has_eff ? 0u : 1u);
     DEVMODEW *modes = (DEVMODEW *)bs_mem_host_calloc(NULL, total_mcnt, sizeof(DEVMODEW));
-    if (modes) {
-        if (st.mode_count > 0u && st.mode_count <= BS_DISPLAY_MAX_MODES) {
-            for (uint32_t i = 0u; i < mcnt; i++) {
-                populate_devmode(&modes[i], st.modes[i].w, st.modes[i].h, st.modes[i].hz);
-            }
-            if (!has_eff) modes[mcnt] = current;
-        } else {
-            modes[0] = current;
-            total_mcnt = 1u;
+    if (!modes) return STATUS_NO_MEMORY;
+    if (st.mode_count > 0u && st.mode_count <= BS_DISPLAY_MAX_MODES) {
+        for (uint32_t i = 0u; i < mcnt; i++) {
+            populate_devmode(&modes[i], st.modes[i].w, st.modes[i].h, st.modes[i].hz);
         }
-        if (device_manager->add_modes) {
-            device_manager->add_modes(&current, total_mcnt, modes, param);
-        }
-        bs_mem_host_free(NULL, modes);
+        if (!has_eff) modes[mcnt] = current;
+    } else {
+        modes[0] = current;
+        total_mcnt = 1u;
     }
+    if (device_manager->add_modes) {
+        device_manager->add_modes(&current, total_mcnt, modes, param);
+    }
+    bs_mem_host_free(NULL, modes);
 
     if (bs_drv_log_enabled()) {
         fprintf(stderr, "wineblacksmith: UpdateDisplayDevices did=0x%x %ux%u@%uHz modes=%u gpu=%s\n",
