@@ -1320,6 +1320,47 @@ static void test_t12_kind5c_hardening(const char *tmp_dir) {
     printf("[PASS] T12: Kind 5C hardening (streaming SHA-256, cap_check D3D8/pins, symmetric conflicts, .test)\n");
 }
 
+static void test_t13_darwin_arm64_native_runner_shelf(const char *tmp_dir) {
+    char sdir[512], bdir[512], d1[512], d2[512], d3[512], c1[512], c2[512], c3[512], dll[512];
+    snprintf(sdir, sizeof(sdir), "%s/t13_shelves", tmp_dir);
+    snprintf(bdir, sizeof(bdir), "%s/t13_build", tmp_dir);
+    snprintf(d1, sizeof(d1), "%s/shelf_wine1123", sdir);
+    snprintf(d2, sizeof(d2), "%s/shelf_native_darwin", sdir);
+    snprintf(d3, sizeof(d3), "%s/shelf_win_dxvk", sdir);
+    snprintf(c1, sizeof(c1), "%s/shelf.conf", d1);
+    snprintf(c2, sizeof(c2), "%s/shelf.conf", d2);
+    snprintf(c3, sizeof(c3), "%s/shelf.conf", d3);
+    snprintf(dll, sizeof(dll), "%s/vulkan-1.dll", bdir);
+    (void)bs_os_mkdir_p(bdir);
+    (void)bs_os_mkdir_p(d1);
+    (void)bs_os_mkdir_p(d2);
+    (void)bs_os_mkdir_p(d3);
+    write_text_file(dll, "PE");
+    write_text_file(c1, "id = shelf_wine1123\nkind = runner\ndefault = 1\nabi = x86,x64,guest_window\nloader = wine\n");
+    write_text_file(c2, "id = shelf_native_darwin\ntitle = Native macOS\nkind = runner\nabi = darwin_arm64\n"
+                        "env = BS_NATIVE_TEST=1\n");
+    write_text_file(c3, "id = shelf_win_dxvk\nkind = guest_libs\ndefault = 1\nsys32_dll = d3d11.dll\n");
+
+    bs_shelf_catalog_t *cat = bs_shopkeep_shelf_catalog_create(NULL);
+    CHECK(cat != NULL && bs_shopkeep_shelf_catalog_load_dir(cat, sdir) == BS_SHELF_OK, "T13a load catalog");
+    bs_shelf_plan_req_t req;
+    bs_mem_zero(NULL, &req, sizeof(req));
+    req.build_dir = bdir;
+    req.runner_id = "shelf_native_darwin";
+    bs_shelf_plan_t plan;
+    char err[128];
+    int rc = bs_shopkeep_shelf_plan_launch(cat, &req, &plan, err, sizeof(err));
+    CHECK(rc == BS_SHELF_OK, "T13b plan native darwin_arm64 runner (%s)", err);
+    CHECK(strcmp(plan.runner_id, "shelf_native_darwin") == 0 &&
+          (plan.runner_abi & BS_SHELF_ABI_DARWIN_ARM64) != 0u, "T13c darwin_arm64 ABI bit parsed");
+    CHECK(plan.stage_count == 0u && plan.overrides[0] == '\0' && plan.dlss_active == 0,
+          "T13d zero Windows PE/guest-lib staging on native runner (stage=%u)", plan.stage_count);
+    CHECK(plan.env_count == 1u && strcmp(plan.env_ops[0].key, "BS_NATIVE_TEST") == 0 &&
+          strcmp(plan.env_ops[0].value, "1") == 0, "T13e runner env preserved");
+    bs_shopkeep_shelf_catalog_destroy(cat);
+    printf("[PASS] T13: darwin_arm64 native runner shelf planning (zero Wine staging + runner env)\n");
+}
+
 int main(void) {
     char tmp_dir[512];
     snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/bs_test_shopkeep_runner_%d", bs_os_pid());
@@ -1338,12 +1379,13 @@ int main(void) {
     test_t10_unified_patron_wine_planner(tmp_dir);
     test_t11_fallback_cap_dll(tmp_dir);
     test_t12_kind5c_hardening(tmp_dir);
+    test_t13_darwin_arm64_native_runner_shelf(tmp_dir);
 
     (void)bs_os_remove_tree(tmp_dir);
     if (g_fails != 0) {
         fprintf(stderr, "[FAIL] test_bs_shopkeep_runner: %d failure(s)\n", g_fails);
         return 1;
     }
-    printf("ALL 12 SHOPKEEP RUNNER TESTS PASSED\n");
+    printf("ALL 13 SHOPKEEP RUNNER TESTS PASSED\n");
     return 0;
 }
