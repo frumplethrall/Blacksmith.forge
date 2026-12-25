@@ -28,6 +28,7 @@ static int                      g_shared_inst_refs  = 0;
 static void                    *g_active_inst       = NULL;
 static bs_vk_wsi_detach_inst_fn g_detach_inst_fn    = NULL;
 static INIT_ONCE                g_vk_trace_once     = INIT_ONCE_STATIC_INIT;
+static SRWLOCK                  g_vk_trace_lock     = SRWLOCK_INIT;
 static FILE                    *g_vk_trace_fp       = NULL;
 static FILE                    *g_vk_diag_fp        = NULL;
 
@@ -56,23 +57,31 @@ int bs_vk_wsi_diag_enabled(void) {
 }
 
 void bs_vk_wsi_tracef(const char *fmt, ...) {
+    if (__builtin_expect(!fmt || !__atomic_load_n(&g_vk_trace_fp, __ATOMIC_ACQUIRE), 1)) return;
+    AcquireSRWLockShared(&g_vk_trace_lock);
     FILE *fp = __atomic_load_n(&g_vk_trace_fp, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!fp || !fmt, 1)) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(fp, fmt, ap);
-    fputc('\n', fp);
-    va_end(ap);
+    if (fp) {
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(fp, fmt, ap);
+        fputc('\n', fp);
+        va_end(ap);
+    }
+    ReleaseSRWLockShared(&g_vk_trace_lock);
 }
 
 void bs_vk_wsi_diagf(const char *fmt, ...) {
+    if (__builtin_expect(!fmt || !__atomic_load_n(&g_vk_diag_fp, __ATOMIC_ACQUIRE), 1)) return;
+    AcquireSRWLockShared(&g_vk_trace_lock);
     FILE *fp = __atomic_load_n(&g_vk_diag_fp, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!fp || !fmt, 1)) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(fp, fmt, ap);
-    fputc('\n', fp);
-    va_end(ap);
+    if (fp) {
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(fp, fmt, ap);
+        fputc('\n', fp);
+        va_end(ap);
+    }
+    ReleaseSRWLockShared(&g_vk_trace_lock);
 }
 
 #define VK_TRACE(...) bs_vk_wsi_tracef(__VA_ARGS__)
@@ -114,8 +123,8 @@ typedef int  (*vk_pfn_SDL_GetRelMouse_t)(void);
 #define VK_RELAY_KBD_CAP       256u
 
 typedef struct vk_relay {
-    int      inited;
-    HWND     surface;
+    INIT_ONCE init_once;
+    HWND      surface;
     HWND     top;
     HWND     input;
     HWND     ghost_async_hwnd;
@@ -145,18 +154,19 @@ typedef struct vk_relay {
     vk_pfn_SDL_GetRelMouse_t            pSDL_GetRelMouse;
     HANDLE            kbd_thread;
     HANDLE            kbd_wake_ev;
+    HANDLE            kbd_space_ev;
     volatile LONG     kbd_stop;
     volatile uint32_t kbd_head;
     volatile uint32_t kbd_tail;
     bs_display_cmd_t  kbd_ring[VK_RELAY_KBD_CAP];
 } vk_relay_t;
 
-static void vk_relay_init(vk_relay_t *r) {
-    if (r->inited) return;
-    r->inited = 1;
+static BOOL CALLBACK vk_relay_init_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)ctx;
+    vk_relay_t *r = (vk_relay_t *)param;
     HMODULE u32 = GetModuleHandleA("user32.dll");
     if (!u32) u32 = LoadLibraryA("user32.dll");
-    if (!u32) return;
+    if (!u32) return TRUE;
     r->pPostMessageW               = (vk_pfn_PostMessageW_t)(void *)GetProcAddress(u32, "PostMessageW");
     r->pSendInput                  = (vk_pfn_SendInput_t)(void *)GetProcAddress(u32, "SendInput");
     r->pSetCursorPos               = (vk_pfn_SetCursorPos_t)(void *)GetProcAddress(u32, "SetCursorPos");
@@ -183,6 +193,11 @@ static void vk_relay_init(vk_relay_t *r) {
     /* Disable Wine's legacy SPI_SETMOUSE 2x acceleration threshold for PE SendInput fallback. */
     int no_accel[3] = { 0, 0, 0 };
     (void)SystemParametersInfoA(SPI_SETMOUSE, 0u, no_accel, 0u);
+    return TRUE;
+}
+
+static void vk_relay_init(vk_relay_t *r) {
+    if (r) (void)InitOnceExecuteOnce(&r->init_once, vk_relay_init_once_cb, r, NULL);
 }
 
 static HWND vk_relay_hwnd(uint32_t h) {
@@ -346,6 +361,7 @@ static DWORD WINAPI vk_relay_kbd_thread_main(LPVOID arg) {
         if (tail != head) {
             bs_display_cmd_t c = r->kbd_ring[tail & (VK_RELAY_KBD_CAP - 1u)];
             __atomic_store_n(&r->kbd_tail, tail + 1u, __ATOMIC_RELEASE);
+            if (r->kbd_space_ev) SetEvent(r->kbd_space_ev);
             vk_relay_key_now(r, &c);
             continue;
         }
@@ -367,6 +383,7 @@ static void vk_relay_start_kbd_thread(vk_relay_t *r) {
     __atomic_store_n(&r->kbd_head, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&r->kbd_tail, 0u, __ATOMIC_RELAXED);
     if (!r->kbd_wake_ev) r->kbd_wake_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!r->kbd_space_ev) r->kbd_space_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     if (r->kbd_wake_ev) r->kbd_thread = CreateThread(NULL, 0, vk_relay_kbd_thread_main, r, 0, NULL);
 }
 
@@ -380,23 +397,26 @@ static int vk_relay_stop_kbd_thread(vk_relay_t *r) {
         CloseHandle(r->kbd_thread);
         r->kbd_thread = NULL;
     }
-    if (clean && r->kbd_wake_ev) {
-        CloseHandle(r->kbd_wake_ev);
-        r->kbd_wake_ev = NULL;
-    }
+    if (clean && r->kbd_wake_ev) { CloseHandle(r->kbd_wake_ev); r->kbd_wake_ev = NULL; }
+    if (clean && r->kbd_space_ev) { CloseHandle(r->kbd_space_ev); r->kbd_space_ev = NULL; }
     return clean;
 }
 
 static void vk_relay_key(vk_relay_t *r, const bs_display_cmd_t *c) {
     if (r->kbd_thread) {
-        uint32_t head = __atomic_load_n(&r->kbd_head, __ATOMIC_RELAXED);
-        uint32_t tail = __atomic_load_n(&r->kbd_tail, __ATOMIC_ACQUIRE);
-        if ((head - tail) < VK_RELAY_KBD_CAP) {
-            r->kbd_ring[head & (VK_RELAY_KBD_CAP - 1u)] = *c;
-            __atomic_store_n(&r->kbd_head, head + 1u, __ATOMIC_RELEASE);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            uint32_t head = __atomic_load_n(&r->kbd_head, __ATOMIC_RELAXED);
+            uint32_t tail = __atomic_load_n(&r->kbd_tail, __ATOMIC_ACQUIRE);
+            if ((head - tail) < VK_RELAY_KBD_CAP) {
+                r->kbd_ring[head & (VK_RELAY_KBD_CAP - 1u)] = *c;
+                __atomic_store_n(&r->kbd_head, head + 1u, __ATOMIC_RELEASE);
+                SetEvent(r->kbd_wake_ev);
+                return;
+            }
             SetEvent(r->kbd_wake_ev);
-            return;
+            if (attempt == 0 && r->kbd_space_ev) (void)WaitForSingleObject(r->kbd_space_ev, 50u);
         }
+        return;
     }
     vk_relay_key_now(r, c);
 }
@@ -1151,10 +1171,15 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             }
             __atomic_store_n(&g_active_inst, NULL, __ATOMIC_RELEASE);
         }
-        FILE *tfp = __atomic_exchange_n(&g_vk_trace_fp, NULL, __ATOMIC_ACQ_REL);
-        if (tfp) fclose(tfp);
-        FILE *dfp = __atomic_exchange_n(&g_vk_diag_fp, NULL, __ATOMIC_ACQ_REL);
-        if (dfp) fclose(dfp);
+        int locked = (lpvReserved != NULL) ? (int)TryAcquireSRWLockExclusive(&g_vk_trace_lock) : 1;
+        if (lpvReserved == NULL) AcquireSRWLockExclusive(&g_vk_trace_lock);
+        if (locked) {
+            FILE *tfp = __atomic_exchange_n(&g_vk_trace_fp, NULL, __ATOMIC_ACQ_REL);
+            if (tfp) fclose(tfp);
+            FILE *dfp = __atomic_exchange_n(&g_vk_diag_fp, NULL, __ATOMIC_ACQ_REL);
+            if (dfp) fclose(dfp);
+            ReleaseSRWLockExclusive(&g_vk_trace_lock);
+        }
     }
     return TRUE;
 }
