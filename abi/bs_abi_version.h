@@ -27,8 +27,8 @@ extern "C" {
 #define BS_VER_MATURITY        0u
 #define BS_VER_ABI             4u
 #define BS_VER_FEATURE         4u
-#define BS_VER_FIX             1u
-#define BS_VER_STRING          "0.4.4.1"
+#define BS_VER_FIX             2u
+#define BS_VER_STRING          "0.4.4.2"
 
 /* Monotonic positive Mach-O / runtime ABI generation (>= 1; bumps on M or A split). */
 #define BS_ABI_GEN             4u
