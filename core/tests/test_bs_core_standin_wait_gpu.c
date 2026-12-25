@@ -58,6 +58,39 @@ static int run_draw(core_test_ctx_t *tc, bs_core_cmd_enc_t *enc, bs_tex_id rt, u
     return 1;
 }
 
+static int test_edge_cases(core_test_ctx_t *tc, bs_core_cmd_enc_t *enc, bs_tex_id rt, bs_lib_id lib) {
+    uint64_t si_c1 = 0, dr_c1 = 0, si_c2 = 0, dr_c2 = 0, si_d = 0, dr_d = 0, si_e = 0, dr_e = 0;
+    uint8_t px_c1[4] = {0}, px_d[4] = {0};
+    /* C1: mid-wait failing stand-in falls back cleanly to compiling primary (red pixel) */
+    int ok = run_draw(tc, enc, rt, 3ull, submit_gfx(tc, lib, "vs_wm", "fs_lru", NULL, 0u, 0u),
+                      submit_gfx(tc, lib, "vs_wm", "fs_missing_si", NULL, 0u, 0u), &si_c1, &dr_c1, px_c1);
+    /* C2: pre-failed stand-in falls back cleanly to compiling primary */
+    bs_pso_id pre_bad = submit_gfx(tc, lib, "vs_wm", "fs_wm", NULL, 0u, 0u);
+    tc->sv->fail_pso(tc->sh, pre_bad);
+    ok &= run_draw(tc, enc, rt, 4ull, submit_gfx(tc, lib, "vs_wm", "fs_lru", NULL, 0u, 0u),
+                   pre_bad, &si_c2, &dr_c2, NULL);
+    /* D: stale/destroyed primary waits for & binds compiling stand-in (white pixel) */
+    bs_pso_id stale = submit_gfx(tc, lib, "vs_wm", "fs_lru", NULL, 0u, 0u);
+    tc->sv->flush_compiles(tc->sh);
+    tc->sv->destroy_pso(tc->sh, stale, 0ull);
+    ok &= run_draw(tc, enc, rt, 5ull, stale, submit_gfx(tc, lib, "vs_wm", "fs_wm", NULL, 0u, 0u),
+                   &si_d, &dr_d, px_d);
+    /* E: both primary and stand-in failed -> drops cleanly without hanging */
+    uint64_t te0 = bs_os_uptime_ns();
+    ok &= run_draw(tc, enc, rt, 6ull, submit_gfx(tc, lib, "vs_wm", "fs_missing_p", NULL, 0u, 0u),
+                   submit_gfx(tc, lib, "vs_wm", "fs_missing_s", NULL, 0u, 0u), &si_e, &dr_e, NULL);
+    double e_ms = (double)(bs_os_uptime_ns() - te0) / 1e6;
+    if (!ok || si_c1 || dr_c1 || px_c1[2] != 255u || px_c1[0] != 0u || si_c2 || dr_c2 ||
+        si_d != 1ull || dr_d || px_d[0] != 255u || px_d[2] != 255u || si_e || dr_e != 1ull || e_ms >= 1000.0) {
+        fprintf(stderr, "FAIL C/D/E: ok=%d si=(%llu,%llu,%llu,%llu) dr=(%llu,%llu,%llu,%llu) e_ms=%.2f\n",
+                ok, (unsigned long long)si_c1, (unsigned long long)si_c2, (unsigned long long)si_d,
+                (unsigned long long)si_e, (unsigned long long)dr_c1, (unsigned long long)dr_c2,
+                (unsigned long long)dr_d, (unsigned long long)dr_e, e_ms);
+        return 0;
+    }
+    return 1;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     core_test_ctx_t tc;
@@ -85,13 +118,15 @@ int main(void) {
     int ok = run_draw(&tc, enc, rt, 1ull, pid, sid, &si_a, &dr_a, px_a);
     tc.sv->flush_compiles(tc.sh);
     ok &= run_draw(&tc, enc, rt, 2ull, pid, sid, &si_b, &dr_b, NULL);
-    tc.mv->destroy_tex(tc.res, rt, 2ull);
+    ok &= test_edge_cases(&tc, enc, rt, lib);
+    tc.sv->flush_compiles(tc.sh);
+    tc.mv->destroy_tex(tc.res, rt, 6ull);
     core_test_destroy(&tc);
     if (!ok || pre_p || pre_s || si_a != 1ull || dr_a || px_a[0] != 255u || px_a[2] != 255u || si_b || dr_b) {
         fprintf(stderr, "FAIL A/B: ok=%d pre=(%d,%d) si=(%llu,%llu) dr=(%llu,%llu)\n", ok, pre_p, pre_s,
                 (unsigned long long)si_a, (unsigned long long)si_b, (unsigned long long)dr_a, (unsigned long long)dr_b);
         return 1;
     }
-    printf("PASS test_bs_core_standin_wait_gpu (A/B verified)\n");
+    printf("PASS test_bs_core_standin_wait_gpu (A/B/C1/C2/D/E verified)\n");
     return 0;
 }
