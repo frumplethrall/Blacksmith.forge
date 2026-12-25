@@ -41,45 +41,6 @@ typedef struct bs_ingress_create_info {
     void       *external_uma_pool;  /* Optional 16 KiB-aligned caller-owned UMA pool */
 } bs_ingress_create_info_t;
 
-typedef struct bs_ingress_handle_arg {
-    uint32_t handle;
-} bs_ingress_handle_arg_t;
-
-typedef struct bs_ingress_disp_drain {
-    uint64_t out_cmds_ptr;
-    uint32_t max_cmds;
-    uint32_t out_count;
-} bs_ingress_disp_drain_t;
-
-#define BS_INGRESS_CURSOR_MAX_DIM 128u
-
-enum bs_ingress_cursor_mode {
-    BS_INGRESS_CURSOR_MODE_HIDDEN = 0u, /* Cursor hidden (e.g., FPS mouse look) */
-    BS_INGRESS_CURSOR_MODE_CUSTOM = 1u, /* Custom straight-RGBA8888 bitmap cursor */
-    BS_INGRESS_CURSOR_MODE_SYSTEM = 2u, /* macOS system arrow cursor */
-};
-
-enum bs_ingress_cursor_clip {
-    BS_INGRESS_CURSOR_CLIP_NONE   = 0u, /* No Win32 ClipCursor active */
-    BS_INGRESS_CURSOR_CLIP_WINDOW = 1u, /* Win32 ClipCursor active (confined to window) */
-    BS_INGRESS_CURSOR_CLIP_LOCK   = 2u, /* Win32 ClipCursor <=2x2 single-point lock */
-};
-
-typedef struct bs_ingress_disp_cursor {
-    uint32_t mode;      /* enum bs_ingress_cursor_mode */
-    uint32_t width;     /* 1..BS_INGRESS_CURSOR_MAX_DIM when mode == CUSTOM */
-    uint32_t height;    /* 1..BS_INGRESS_CURSOR_MAX_DIM when mode == CUSTOM */
-    uint32_t hotspot_x;
-    uint32_t hotspot_y;
-    uint32_t reserved;
-    uint64_t rgba_ptr;  /* Pointer to straight RGBA8888 (width * height * 4 bytes) */
-} bs_ingress_disp_cursor_t;
-
-typedef struct bs_ingress_disp_cursor_clip {
-    uint32_t mode; /* enum bs_ingress_cursor_clip */
-    uint32_t reserved;
-} bs_ingress_disp_cursor_clip_t;
-
 typedef struct bs_ingress_disp_cursor_debug {
     uint32_t effective_mode;
     uint32_t width;

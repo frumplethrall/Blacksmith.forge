@@ -31,6 +31,12 @@ extern "C" {
 #define BS_INGRESS_PE_SYM_DISPATCH      "bs_ingress_pe_dispatch"
 #define BS_INGRESS_PE_SYM_STOP          "bs_ingress_pe_stop"
 
+#define BS_INGRESS_UNIX_SO_NAME         "bs_forge_ingress.so"
+#define BS_INGRESS_UNIX_SYM_DISPATCH    "bs_wine_unixlib_ensure_and_dispatch"
+#define BS_INGRESS_UNIX_SYM_SET_SINK    "bs_wine_unixlib_set_hw_input_sink"
+#define BS_INGRESS_UNIX_SYM_SET_WAKE    "bs_wine_unixlib_set_cmd_wake_cb"
+#define BS_INGRESS_UNIX_SYM_HAS_WAITER  "bs_wine_unixlib_has_dedicated_waiter"
+
 enum bs_ingress_status {
     BS_INGRESS_OK              =  0,
     BS_INGRESS_ERR_INVALID     = -40,
@@ -66,6 +72,12 @@ _Static_assert(sizeof(bs_ingress_pe_start_args_t) == 936u, "bs_ingress_pe_start_
 typedef int  (*bs_ingress_pe_start_fn_t)(const bs_ingress_pe_start_args_t *args);
 typedef int  (*bs_ingress_pe_dispatch_fn_t)(uint32_t op, void *args);
 typedef void (*bs_ingress_pe_stop_fn_t)(void);
+typedef int      (*bs_ingress_unix_dispatch_fn_t)(uint32_t op, void *args, uint32_t default_windowed);
+typedef uint32_t (*bs_ingress_hw_input_sink_fn_t)(const void *cmds, uint32_t count);
+typedef void     (*bs_ingress_set_hw_input_sink_fn_t)(bs_ingress_hw_input_sink_fn_t sink);
+typedef void     (*bs_ingress_cmd_wake_fn_t)(void);
+typedef void     (*bs_ingress_set_cmd_wake_cb_fn_t)(bs_ingress_cmd_wake_fn_t cb);
+typedef int      (*bs_ingress_has_dedicated_waiter_fn_t)(void);
 
 enum bs_ingress_op {
     BS_INGRESS_OP_DISP_SURFACE              = 20u,
@@ -148,6 +160,50 @@ _Static_assert(sizeof(bs_ingress_disp_swapchain_t) == 8u, "bs_ingress_disp_swapc
 _Static_assert(sizeof(bs_ingress_disp_present_t) == 8u, "bs_ingress_disp_present_t ABI size");
 _Static_assert(sizeof(bs_ingress_disp_wait_t) == 24u, "bs_ingress_disp_wait_t ABI size");
 _Static_assert(sizeof(bs_ingress_disp_input_t) == 16u, "bs_ingress_disp_input_t ABI size");
+
+typedef struct bs_ingress_handle_arg {
+    uint32_t handle;
+} bs_ingress_handle_arg_t;
+
+typedef struct bs_ingress_disp_drain {
+    uint64_t out_cmds_ptr;
+    uint32_t max_cmds;
+    uint32_t out_count;
+} bs_ingress_disp_drain_t;
+
+#define BS_INGRESS_CURSOR_MAX_DIM 128u
+
+enum bs_ingress_cursor_mode {
+    BS_INGRESS_CURSOR_MODE_HIDDEN = 0u,
+    BS_INGRESS_CURSOR_MODE_CUSTOM = 1u,
+    BS_INGRESS_CURSOR_MODE_SYSTEM = 2u,
+};
+
+enum bs_ingress_cursor_clip {
+    BS_INGRESS_CURSOR_CLIP_NONE   = 0u,
+    BS_INGRESS_CURSOR_CLIP_WINDOW = 1u,
+    BS_INGRESS_CURSOR_CLIP_LOCK   = 2u,
+};
+
+typedef struct bs_ingress_disp_cursor {
+    uint32_t mode;
+    uint32_t width;
+    uint32_t height;
+    uint32_t hotspot_x;
+    uint32_t hotspot_y;
+    uint32_t reserved;
+    uint64_t rgba_ptr;
+} bs_ingress_disp_cursor_t;
+
+typedef struct bs_ingress_disp_cursor_clip {
+    uint32_t mode;
+    uint32_t reserved;
+} bs_ingress_disp_cursor_clip_t;
+
+_Static_assert(sizeof(bs_ingress_handle_arg_t) == 4u, "bs_ingress_handle_arg_t ABI size");
+_Static_assert(sizeof(bs_ingress_disp_drain_t) == 16u, "bs_ingress_disp_drain_t ABI size");
+_Static_assert(sizeof(bs_ingress_disp_cursor_t) == 32u, "bs_ingress_disp_cursor_t ABI size");
+_Static_assert(sizeof(bs_ingress_disp_cursor_clip_t) == 8u, "bs_ingress_disp_cursor_clip_t ABI size");
 
 typedef struct bs_ingress_uma_info {
     uint64_t out_base_ptr;
