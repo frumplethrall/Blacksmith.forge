@@ -57,6 +57,7 @@ int vk_icd_nibbler_gate_verify_and_clean(const char *dir, const char *suite_name
     char *log_buf = vk_icd_nibbler_gate_read_log(dir);
     (void)unlink(nib_path);
     (void)rmdir(dir);
+    (void)unsetenv("BS_NIBBLER_DIR");
     if (!log_buf) {
         fprintf(stderr, "[FAIL] %s: BS_NIBBLER gate missing archive or 'nibble128.log' in '%s'\n",
                 suite_name ? suite_name : "ICD", nib_path);

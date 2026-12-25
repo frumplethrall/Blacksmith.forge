@@ -7,6 +7,7 @@
 #define VK_ICD_NIBBLER_GATE_H
 
 int   vk_icd_nibbler_gate_begin(char out_dir[128], const char *tag);
+/* Returns NUL-terminated log text allocated via bs_mem_host_alloc; caller frees with bs_mem_host_free(NULL, p). */
 char *vk_icd_nibbler_gate_read_log(const char *dir);
 int   vk_icd_nibbler_gate_verify_and_clean(const char *dir, const char *suite_name);
 
