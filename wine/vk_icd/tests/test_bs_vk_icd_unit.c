@@ -3,6 +3,7 @@
  * Native macOS ARM64 Khronos Loader-ICD Interface v7 contract, concurrency, safety-guard,
  * and real-GPU RT/push-descriptor/UMA suites against blacksmith_vk_icd.bsmith (public ABI only).
  */
+#define VK_USE_PLATFORM_METAL_EXT
 #include <vulkan/vk_icd.h>
 
 #include <dlfcn.h>
@@ -90,12 +91,14 @@ static void test_icd_dylib(const char *dylib_path) {
     VkExtensionProperties exts[16];
     bs_mem_zero(NULL, exts, sizeof(exts));
     CHECK(p_exts(NULL, &ext_cnt, exts) == VK_SUCCESS, "ICD7b vkEnumerateInstanceExtensionProperties list");
-    int has_win32 = 0, has_surface = 0;
+    int has_win32 = 0, has_surface = 0, has_metal = 0;
     for (uint32_t i = 0u; i < ext_cnt; i++) {
         if (strcmp(exts[i].extensionName, "VK_KHR_win32_surface") == 0) has_win32 = 1;
         if (strcmp(exts[i].extensionName, "VK_KHR_surface") == 0) has_surface = 1;
+        if (strcmp(exts[i].extensionName, "VK_EXT_metal_surface") == 0) has_metal = 1;
     }
     CHECK(has_surface == 1 && has_win32 == 0, "ICD7c advertises VK_KHR_surface and excludes VK_KHR_win32_surface");
+    CHECK(has_metal == 1, "ICD7d advertises VK_EXT_metal_surface");
 
     VkApplicationInfo app;
     bs_mem_zero(NULL, &app, sizeof(app));
@@ -131,6 +134,18 @@ static void test_icd_dylib(const char *dylib_path) {
               "ICD9f GIPA(inst1, vkCreateWin32SurfaceKHR) == NULL");
         CHECK(p_gpdpa(inst1, "vkGetPhysicalDeviceWin32PresentationSupportKHR") == NULL,
               "ICD9g GPDPA(inst1, vkGetPhysicalDeviceWin32PresentationSupportKHR) == NULL");
+        PFN_vkCreateMetalSurfaceEXT p_create_metal =
+            (PFN_vkCreateMetalSurfaceEXT)p_gipa(inst1, "vkCreateMetalSurfaceEXT");
+        CHECK(p_create_metal != NULL, "ICD9h GIPA(inst1, vkCreateMetalSurfaceEXT) != NULL");
+        if (p_create_metal) {
+            VkMetalSurfaceCreateInfoEXT mci;
+            bs_mem_zero(NULL, &mci, sizeof(mci));
+            mci.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
+            VkSurfaceKHR bad_surf = VK_NULL_HANDLE;
+            CHECK(p_create_metal(inst1, &mci, NULL, &bad_surf) == VK_ERROR_INITIALIZATION_FAILED &&
+                  bad_surf == VK_NULL_HANDLE,
+                  "ICD9i vkCreateMetalSurfaceEXT rejects NULL pLayer cleanly");
+        }
 
         PFN_vkEnumeratePhysicalDevices p_enum_pd =
             (PFN_vkEnumeratePhysicalDevices)p_gipa(inst1, "vkEnumeratePhysicalDevices");
