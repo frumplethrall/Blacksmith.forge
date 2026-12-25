@@ -27,6 +27,7 @@
 #define BS_WINE_RT_WAITER_ONE           (1ull << BS_WINE_RT_WAITER_SHIFT)
 #define BS_WINE_RT_WAITER_MASK          (0x7FFFFFFFull << BS_WINE_RT_WAITER_SHIFT)
 #define BS_WINE_STOP_RUNLOOP_TIMEOUT_MS 1500u
+#define BS_WINE_STOP_DRAIN_TIMEOUT_MS   3000u
 #define BS_WINE_UNLOAD_DRAIN_TIMEOUT_MS 500u
 #define BS_WINE_WAITER_DRAIN_TIMEOUT_MS 150u
 #define BS_WINE_GUEST_USABLE_FLOOR      0x00010000ull
@@ -41,6 +42,7 @@ typedef struct bs_wine_unix_state {
     bs_ingress_rt_t *rt;
     uint64_t         rt_refs;  /* atomic: bit63=stopping, bits0..30=reg_inflight, bits32..62=waiters */
     int              stopping_in_progress; /* atomic: 1 while unix_stop_impl is tearing down rt */
+    int              starting_in_progress; /* atomic: 1 while unix_start/upgrade runs unlocked */
     bs_waitword_t    stop_ww;
     int              windowed;
     uint32_t         win_mode;
@@ -183,9 +185,15 @@ static int unix_rt_waiter_idle_pred(void *p) {
     return ((v & BS_WINE_RT_WAITER_MASK) == 0ull) ? 1 : 0;
 }
 
-static int unix_not_stopping_pred(void *p) {
+static int unix_not_busy_pred(void *p) {
     const bs_wine_unix_state_t *st = (const bs_wine_unix_state_t *)p;
-    return (__atomic_load_n(&st->stopping_in_progress, __ATOMIC_ACQUIRE) == 0) ? 1 : 0;
+    return (__atomic_load_n(&st->stopping_in_progress, __ATOMIC_ACQUIRE) == 0 &&
+            __atomic_load_n(&st->starting_in_progress, __ATOMIC_ACQUIRE) == 0) ? 1 : 0;
+}
+
+static int unix_not_starting_pred(void *p) {
+    const bs_wine_unix_state_t *st = (const bs_wine_unix_state_t *)p;
+    return (__atomic_load_n(&st->starting_in_progress, __ATOMIC_ACQUIRE) == 0) ? 1 : 0;
 }
 
 typedef void (*bs_np_overlay_install_fn_t)(void);
@@ -396,9 +404,16 @@ static uint32_t unix_window_mode_rank(uint32_t mode) {
 
 static uint32_t unix_upgrade_existing_locked(bs_ingress_rt_t *existing,
                                              const bs_ingress_create_info_t *ci) {
+    if (!unix_rt_try_add_reg_ref_locked()) {
+        pthread_mutex_unlock(&g_wine_unix.mtx);
+        return 1u;
+    }
     uint32_t cur_mode  = __atomic_load_n(&g_wine_unix.win_mode, __ATOMIC_ACQUIRE);
     int promoting_full = (ci->windowed == BS_INGRESS_WINDOW_FULL &&
                           cur_mode != BS_INGRESS_WINDOW_FULL) ? 1 : 0;
+    __atomic_store_n(&g_wine_unix.starting_in_progress, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_wine_unix.mtx);
+
     int upg_rc = BS_INGRESS_OK;
     if (promoting_full) {
         bs_ingress_create_info_t ci_copy = *ci;
@@ -411,11 +426,17 @@ static uint32_t unix_upgrade_existing_locked(bs_ingress_rt_t *existing,
     } else {
         upg_rc = bs_ingress_rt_upgrade(existing, ci);
     }
-    if (upg_rc != BS_INGRESS_OK) {
+
+    pthread_mutex_lock(&g_wine_unix.mtx);
+    __atomic_store_n(&g_wine_unix.starting_in_progress, 0, __ATOMIC_RELEASE);
+    if (upg_rc != BS_INGRESS_OK || g_wine_unix.rt != existing) {
         pthread_mutex_unlock(&g_wine_unix.mtx);
+        bs_waitword_wake_all(&g_wine_unix.stop_ww);
+        unix_rt_release_kind(0);
         return 1u;
     }
 
+    cur_mode = __atomic_load_n(&g_wine_unix.win_mode, __ATOMIC_ACQUIRE);
     if (unix_window_mode_rank(ci->windowed) > unix_window_mode_rank(cur_mode)) {
         cur_mode = ci->windowed;
         __atomic_store_n(&g_wine_unix.win_mode, cur_mode, __ATOMIC_RELEASE);
@@ -423,14 +444,13 @@ static uint32_t unix_upgrade_existing_locked(bs_ingress_rt_t *existing,
     }
     unix_cursor_replay_t *rep = (cur_mode == BS_INGRESS_WINDOW_FULL)
                                     ? unix_take_pending_cursor_locked() : NULL;
-    if (rep && !unix_rt_try_add_reg_ref_locked()) {
-        bs_mem_host_free(NULL, rep);
-        rep = NULL;
-    }
     pthread_mutex_unlock(&g_wine_unix.mtx);
+    bs_waitword_wake_all(&g_wine_unix.stop_ww);
 
     if (rep) {
         unix_dispatch_cursor_replay(existing, rep);
+    } else {
+        unix_rt_release_kind(0);
     }
     return 0u;
 }
@@ -453,15 +473,17 @@ static uint32_t unix_start_impl(void *p_args, int is_wow64) {
     unix_build_create_info(&cfg, is_wow64, &ci);
 
     pthread_mutex_lock(&g_wine_unix.mtx);
-    while (__atomic_load_n(&g_wine_unix.stopping_in_progress, __ATOMIC_ACQUIRE) != 0) {
+    while (!unix_not_busy_pred(&g_wine_unix)) {
         pthread_mutex_unlock(&g_wine_unix.mtx);
-        (void)bs_waitword_wait(&g_wine_unix.stop_ww, unix_not_stopping_pred,
+        (void)bs_waitword_wait(&g_wine_unix.stop_ww, unix_not_busy_pred,
                                &g_wine_unix, BS_FUTEX_INFINITE);
         pthread_mutex_lock(&g_wine_unix.mtx);
     }
     if (g_wine_unix.rt) {
         return unix_upgrade_existing_locked(g_wine_unix.rt, &ci);
     }
+    __atomic_store_n(&g_wine_unix.starting_in_progress, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_wine_unix.mtx);
 
     __block bs_ingress_rt_t *created = NULL;
     if (ci.windowed) {
@@ -476,6 +498,7 @@ static uint32_t unix_start_impl(void *p_args, int is_wow64) {
         created = bs_ingress_rt_create(&ci);
     }
 
+    pthread_mutex_lock(&g_wine_unix.mtx);
     unix_cursor_replay_t *rep = (created && ci.windowed == BS_INGRESS_WINDOW_FULL)
                                     ? unix_take_pending_cursor_locked() : NULL;
     __atomic_store_n(&g_wine_unix.rt, created, __ATOMIC_RELEASE);
@@ -488,7 +511,9 @@ static uint32_t unix_start_impl(void *p_args, int is_wow64) {
         }
         __atomic_store_n(&g_wine_unix.rt_refs, rep ? 1ull : 0ull, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&g_wine_unix.starting_in_progress, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_wine_unix.mtx);
+    bs_waitword_wake_all(&g_wine_unix.stop_ww);
 
     if (rep) {
         unix_dispatch_cursor_replay(created, rep);
@@ -901,6 +926,14 @@ int bs_wine_unixlib_ensure_and_dispatch(uint32_t op, void *args, uint32_t defaul
 
 static uint32_t unix_stop_impl(uint32_t drain_timeout_ms) {
     pthread_mutex_lock(&g_wine_unix.mtx);
+    if (!g_wine_unix.rt &&
+        __atomic_load_n(&g_wine_unix.starting_in_progress, __ATOMIC_ACQUIRE) != 0 &&
+        !pthread_main_np()) {
+        pthread_mutex_unlock(&g_wine_unix.mtx);
+        (void)bs_waitword_wait(&g_wine_unix.stop_ww, unix_not_starting_pred,
+                               &g_wine_unix, drain_timeout_ms);
+        pthread_mutex_lock(&g_wine_unix.mtx);
+    }
     bs_ingress_rt_t *rt = g_wine_unix.rt;
     int was_windowed    = g_wine_unix.windowed;
     if (!rt) {
@@ -922,11 +955,11 @@ static uint32_t unix_stop_impl(uint32_t drain_timeout_ms) {
                                     &g_wine_unix, drain_timeout_ms);
 
     if (drain_rc == BS_FUTEX_OK) {
-        /* Give any live DISP_WAIT_CMDS waiter a bounded window to exit cleanly; a Wine-killed
-         * waiter that never releases its waiter ref must never hang stop or skip destroy. */
-        (void)bs_waitword_wait(&g_wine_unix.stop_ww, unix_rt_waiter_idle_pred,
-                               &g_wine_unix, BS_WINE_WAITER_DRAIN_TIMEOUT_MS);
-        if (was_windowed) {
+        int waiter_rc = bs_waitword_wait(&g_wine_unix.stop_ww, unix_rt_waiter_idle_pred,
+                                         &g_wine_unix, BS_WINE_WAITER_DRAIN_TIMEOUT_MS);
+        if (waiter_rc != BS_FUTEX_OK) {
+            bs_ingress_rt_shutdown_non_appkit(rt);
+        } else if (was_windowed) {
             int ran = run_sync_on_main_runloop_timeout(^{
                 bs_ingress_rt_destroy(rt);
             }, BS_WINE_STOP_RUNLOOP_TIMEOUT_MS);
@@ -947,7 +980,7 @@ static uint32_t unix_stop_impl(uint32_t drain_timeout_ms) {
 
 static uint32_t unix_stop(void *p_args) {
     (void)p_args;
-    return unix_stop_impl(BS_FUTEX_INFINITE);
+    return unix_stop_impl(BS_WINE_STOP_DRAIN_TIMEOUT_MS);
 }
 
 __attribute__((destructor))
