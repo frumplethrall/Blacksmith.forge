@@ -48,7 +48,7 @@ extern "C" {
 #define BS_SMELTER_TARGET_M41_AIR29 2u /* macOS 27+: air64_v29-apple-macosx27.2.0, VERS=(2,9,4,1) */
 
 /* Monotonic Smelter binary/ABI cache epoch (single source of truth for shader & PSO caches). */
-#define BS_SMELTER_CACHE_EPOCH      49u
+#define BS_SMELTER_CACHE_EPOCH      50u
 
 #define BS_SMELTER_CTX_FLAG_TRACE_REJECTS (1u << 0)
 #define BS_SMELTER_CTX_FLAG_STRICT_VERIFY (1u << 1)
@@ -142,7 +142,8 @@ typedef enum bs_smelter_util_kind {
     BS_SMELTER_UTIL_YCBCR         = 19u,
     BS_SMELTER_UTIL_RT_ENTRY      = 20u,
     BS_SMELTER_UTIL_RT_IND        = 21u,
-    BS_SMELTER_UTIL_REPACK_TEX    = 22u
+    BS_SMELTER_UTIL_REPACK_TEX    = 22u,
+    BS_SMELTER_UTIL_UNPACK_LEGACY = 23u
 } bs_smelter_util_kind_t;
 
 bs_smelter_ctx_t *bs_smelter_ctx_create(const bs_smelter_deps_t *deps);
@@ -234,7 +235,7 @@ uint32_t          bs_smelter_get_util_air(bs_smelter_util_kind_t kind,
 void              bs_smelter_get_stats(const bs_smelter_ctx_t *ctx,
                                        bs_smelter_stats_t *out_stats);
 
-/* Print sorted per-reason reject diagnostics from a context (stderr via Bellows). */
+/* Emit sorted per-reason reject diagnostics from a context (via Nibbler "engine.dair"). */
 void              bs_smelter_dump_reject_stats(const bs_smelter_ctx_t *ctx);
 
 /* Format sorted per-reason reject diagnostics into caller buffer (NUL-terminated). */

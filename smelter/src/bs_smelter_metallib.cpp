@@ -56,14 +56,17 @@ bool fn_uses_fc(const Function &fn) {
 bs_mem::Vec<uint8_t> build_pub_meta(const Module &mod, const Function &fn) {
   bs_mem::Vec<uint8_t> body;
   if (fn_uses_fc(fn) && !mod.func_constants.empty()) {
+    if (mod.func_constants.size() > 0xFFFFu) return {};
     bs_mem::Vec<uint8_t> cnst;
     append_u16(cnst, static_cast<uint16_t>(mod.func_constants.size()));
     for (const FunctionConstant &fc : mod.func_constants) {
+      if (fc.index > 0xFFFFu) return {};
       append_bytes(cnst, fc.name.data(), fc.name.size() + 1u);
       append_u8(cnst, static_cast<uint8_t>(fc.type));
       append_u16(cnst, static_cast<uint16_t>(fc.index));
       append_u8(cnst, 1u);
     }
+    if (cnst.size() > 0xFFFFu) return {};
     append_tag(body, "CNST", cnst.data(), static_cast<uint16_t>(cnst.size()));
   }
   append_bytes(body, "ENDT", 4u);
@@ -91,6 +94,7 @@ struct PackedEntry {
 
 bs_mem::Vec<uint8_t> build_func_entry(const Module &mod, const PackedEntry &e, uint64_t pub_off,
                                       uint64_t priv_off, uint64_t bc_off) {
+  if (e.name.size() + 1u > 0xFFFFu) return {};
   bs_mem::Vec<uint8_t> tags;
   append_tag(tags, "NAME", e.name.c_str(), static_cast<uint16_t>(e.name.size() + 1u));
   append_tag(tags, "TYPE", &e.stage, 1u);
@@ -122,6 +126,7 @@ bs_mem::Vec<uint8_t> emit_metallib(const Module &mod) {
     e.name = fn.name;
     e.stage = static_cast<uint8_t>(fn.stage);
     e.pub_meta = build_pub_meta(mod, fn);
+    if (e.pub_meta.empty()) return {};
     e.priv_meta = build_priv_meta();
     e.bitcode = emit_entry_bitcode(mod, FuncId{i});
     if (e.bitcode.empty()) return {};  // DMX-0580: an entry the emitter refused; no library without it
@@ -140,6 +145,7 @@ bs_mem::Vec<uint8_t> emit_metallib(const Module &mod) {
     const uint64_t priv_off = priv_region.size();
     const uint64_t bc_off = bc_region.size();
     const bs_mem::Vec<uint8_t> ent = build_func_entry(mod, e, pub_off, priv_off, bc_off);
+    if (ent.empty()) return {};
     append_bytes(func_list, ent.data(), ent.size());
     append_bytes(pub_region, e.pub_meta.data(), e.pub_meta.size());
     append_bytes(priv_region, e.priv_meta.data(), e.priv_meta.size());

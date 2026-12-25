@@ -244,15 +244,34 @@ void smelter_maybe_promote_early_z(bs::smelter::Module &mod, bs::smelter::FuncId
   }
 }
 
-int smelter_optimize_and_verify_mod(bs_smelter_ctx_t *ctx, bs::smelter::Module &mod,
-                                    uint32_t stage, uint32_t wc, uint32_t wg_total,
-                                    uint32_t opt_level, bool strict_verify, uint32_t compile_flags,
-                                    const char *ssa_tag, const char *fin_tag, const char *op) {
-  bs::smelter::FuncId fn = smelter_find_entry(mod);
-  if (!fn.valid()) {
-    smelter_note_reject(ctx, stage, wc, "emit_empty", 0u, __LINE__, nullptr, op);
-    return BS_SMELTER_ERR_INVALID;
+uint32_t smelter_stage_from_mir(bs::smelter::Stage st) {
+  struct StageRow { bs::smelter::Stage mir; uint32_t pub; };
+  static constexpr StageRow kStageMap[] = {
+    { bs::smelter::Stage::Vertex,       BS_SMELTER_STAGE_VS   },
+    { bs::smelter::Stage::Fragment,     BS_SMELTER_STAGE_FS   },
+    { bs::smelter::Stage::Kernel,       BS_SMELTER_STAGE_CS   },
+    { bs::smelter::Stage::Visible,      BS_SMELTER_STAGE_RGEN },
+    { bs::smelter::Stage::Intersection, BS_SMELTER_STAGE_RINT },
+    { bs::smelter::Stage::Mesh,         BS_SMELTER_STAGE_MESH },
+    { bs::smelter::Stage::Object,       BS_SMELTER_STAGE_TASK },
+  };
+  for (const StageRow &r : kStageMap) {
+    if (r.mir == st) return r.pub;
   }
+  return BS_SMELTER_STAGE_VS;
+}
+
+void smelter_legalize_agx_fn(bs::smelter::Module &mod, bs::smelter::FuncId fn) {
+  bs::smelter::clean_and_canonicalize_cfg(mod, fn);
+  bs::smelter::legalize_agx_null_checks(mod, fn);
+  bs::smelter::legalize_agx_byte_allocas(mod, fn);
+  bs::smelter::legalize_agx_pos_inf(mod, fn);
+}
+
+int smelter_optimize_and_verify_fn(bs_smelter_ctx_t *ctx, bs::smelter::Module &mod, bs::smelter::FuncId fn,
+                                   uint32_t stage, uint32_t wc, uint32_t wg_total,
+                                   uint32_t opt_level, bool strict_verify, uint32_t compile_flags,
+                                   const char *ssa_tag, const char *fin_tag, const char *op) {
   bs::smelter::clean_and_canonicalize_cfg(mod, fn);
   bs::smelter::promote_allocas_to_ssa(mod, fn);
   if (strict_verify) {
@@ -290,12 +309,29 @@ int smelter_optimize_and_verify_mod(bs_smelter_ctx_t *ctx, bs::smelter::Module &
       if (rc != BS_SMELTER_OK) return rc;
     }
   }
-  bs::smelter::clean_and_canonicalize_cfg(mod, fn);
-  bs::smelter::legalize_agx_null_checks(mod, fn);
-  bs::smelter::legalize_agx_byte_allocas(mod, fn);
-  bs::smelter::legalize_agx_pos_inf(mod, fn);
+  smelter_legalize_agx_fn(mod, fn);
   if (stage == BS_SMELTER_STAGE_FS) smelter_maybe_promote_early_z(mod, fn, compile_flags);
   return smelter_verify_fn(ctx, mod, fn, stage, wc, fin_tag ? fin_tag : "verify", __LINE__, op);
+}
+
+int smelter_optimize_and_verify_mod(bs_smelter_ctx_t *ctx, bs::smelter::Module &mod,
+                                    uint32_t stage, uint32_t wc, uint32_t wg_total,
+                                    uint32_t opt_level, bool strict_verify, uint32_t compile_flags,
+                                    const char *ssa_tag, const char *fin_tag, const char *op) {
+  uint32_t entries = 0u;
+  for (uint32_t i = 0u; i < mod.funcs.size(); i++) {
+    if (mod.funcs[i].is_decl) continue;
+    uint32_t fn_stage = (entries == 0u) ? stage : smelter_stage_from_mir(mod.funcs[i].stage);
+    entries++;
+    int rc = smelter_optimize_and_verify_fn(ctx, mod, bs::smelter::FuncId{i}, fn_stage, wc, wg_total,
+                                            opt_level, strict_verify, compile_flags, ssa_tag, fin_tag, op);
+    if (rc != BS_SMELTER_OK) return rc;
+  }
+  if (entries == 0u) {
+    smelter_note_reject(ctx, stage, wc, "emit_empty", 0u, __LINE__, nullptr, op);
+    return BS_SMELTER_ERR_INVALID;
+  }
+  return BS_SMELTER_OK;
 }
 
 int smelter_emit_mod_bytes(bs_smelter_ctx_t *ctx, const bs::smelter::Module &mod,
@@ -482,19 +518,22 @@ int bs_smelter_mod_emit_metallib(bs_smelter_ctx_t *ctx, bs_smelter_mod_t *mod,
   smelter_apply_target(mod->mod, ctx->deps.target_air_ver, &amin, &mmaj, &mmin);
 
   uint32_t entries = 0u;
+  uint32_t emit_stage = BS_SMELTER_STAGE_VS;
   for (uint32_t i = 0u; i < mod->mod.funcs.size(); i++) {
     if (mod->mod.funcs[i].is_decl) continue;
+    uint32_t fn_stage = smelter_stage_from_mir(mod->mod.funcs[i].stage);
+    if (entries == 0u) emit_stage = fn_stage;
     entries++;
-    int vrc = smelter_verify_fn(ctx, mod->mod, bs::smelter::FuncId{i}, BS_SMELTER_STAGE_VS, 0u, "verify", __LINE__, __func__);
+    int vrc = smelter_verify_fn(ctx, mod->mod, bs::smelter::FuncId{i}, fn_stage, 0u, "verify", __LINE__, __func__);
     if (vrc != BS_SMELTER_OK) return vrc;
   }
   if (entries == 0u) {
-    smelter_note_reject(ctx, BS_SMELTER_STAGE_VS, 0u, "emit_empty", 0u, __LINE__, nullptr, __func__);
+    smelter_note_reject(ctx, emit_stage, 0u, "emit_empty", 0u, __LINE__, nullptr, __func__);
     return BS_SMELTER_ERR_INVALID;
   }
 
   uint32_t written = 0u;
-  int erc = smelter_emit_mod_bytes(ctx, mod->mod, BS_SMELTER_STAGE_VS, 0u, out_air, out_cap, &written, __func__);
+  int erc = smelter_emit_mod_bytes(ctx, mod->mod, emit_stage, 0u, out_air, out_cap, &written, __func__);
   if (erc != BS_SMELTER_OK) return erc;
   if (out_art) {
     out_art->byte_len        = written;
@@ -600,6 +639,8 @@ int bs_smelter_mod_compile_gfx_pair(bs_smelter_ctx_t *ctx,
     smelter_note_reject(ctx, vs_stage, vwc, "link_gfx_pair", 0u, __LINE__, nullptr, __func__);
     return BS_SMELTER_ERR_VERIFY;
   }
+  smelter_legalize_agx_fn(vs_mod->mod, vs_fn);
+  smelter_legalize_agx_fn(fs_mod->mod, fs_fn);
   smelter_maybe_promote_early_z(fs_mod->mod, fs_fn, cflags);
   rc = smelter_verify_fn(ctx, vs_mod->mod, vs_fn, vs_stage, vwc, "link_verify_vs", __LINE__, __func__);
   if (rc != BS_SMELTER_OK) return rc;

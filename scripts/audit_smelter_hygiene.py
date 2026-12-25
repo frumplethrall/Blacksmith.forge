@@ -47,9 +47,8 @@ NEW_ELSEIF_LIMIT = 4
 # Shrink-only legacy function line ceilings (> 80L). Auto-fails on growth OR slack.
 LEGACY_FN_CAPS = {
     ("bs_smelter_bitcode.cpp", "BcEmitter::emit_globals_and_funcs"): 100,
-    ("bs_smelter_cfg_clean.cpp", "clean_and_canonicalize_cfg"): 215,
     ("bs_smelter_dom_ssa.cpp", "build_dom_tree"): 84,
-    ("bs_smelter_dom_ssa.cpp", "promote_allocas_to_ssa"): 239,
+    ("bs_smelter_dom_ssa.cpp", "promote_allocas_to_ssa"): 204,
     ("bs_smelter_opt_scalar.cpp", "run_scalar_opt"): 98,
     ("bs_smelter_opt_scalar.cpp", "try_fold_or_simplify"): 131,
 }

@@ -449,6 +449,7 @@ ValueId try_fold_or_simplify(Module &mod, const Inst &ins,
 
 struct GvnKey {
   uint8_t  op;
+  uint8_t  no_fast_math;
   uint32_t type_id;
   uint32_t pred;
   uint32_t callee_id;
@@ -458,8 +459,8 @@ struct GvnKey {
   uint32_t idx[4];
 
   bool operator==(const GvnKey &o) const {
-    if (op != o.op || type_id != o.type_id || pred != o.pred || callee_id != o.callee_id ||
-        n_args != o.n_args || n_idx != o.n_idx) return false;
+    if (op != o.op || no_fast_math != o.no_fast_math || type_id != o.type_id ||
+        pred != o.pred || callee_id != o.callee_id || n_args != o.n_args || n_idx != o.n_idx) return false;
     for (uint32_t i = 0u; i < n_args; i++) if (args[i] != o.args[i]) return false;
     for (uint32_t i = 0u; i < n_idx; i++)  if (idx[i]  != o.idx[i])  return false;
     return true;
@@ -469,7 +470,7 @@ struct GvnKey {
 struct GvnHash {
   size_t operator()(const GvnKey &k) const {
     uint64_t h = BS_HASH_FNV64_SEED;
-    h = bs_hash_fnv64_u64(h, k.op);
+    h = bs_hash_fnv64_u64(h, (static_cast<uint64_t>(k.op) << 1) | k.no_fast_math);
     h = bs_hash_fnv64_u64(h, k.type_id);
     h = bs_hash_fnv64_u64(h, k.pred);
     h = bs_hash_fnv64_u64(h, k.callee_id);
@@ -536,7 +537,7 @@ bool is_side_effecting(const Module &mod, const Inst &ins) {
   }
 }
 
-void sweep_dce(Module &mod, FuncId entry, ScalarOptStats *stats) {
+bool sweep_dce(Module &mod, FuncId entry, ScalarOptStats *stats) {
   Function &fn = mod.funcs[entry.id];
   bs_mem::Vec<uint8_t> live(mod.values.size(), 0u);
   bs_mem::Vec<ValueId> wl;
@@ -568,18 +569,21 @@ void sweep_dce(Module &mod, FuncId entry, ScalarOptStats *stats) {
     for (ValueId a : ins->args) mark(a);
     for (const PhiIncoming &in : ins->phi_in) mark(in.val);
   }
+  bool removed = false;
   for (BasicBlock &bb : fn.blocks) {
     bs_mem::Vec<Inst> kept;
     kept.reserve(bb.insts.size());
     for (Inst &ins : bb.insts) {
       if (is_side_effecting(mod, ins) || (ins.result.valid() && ins.result.id < live.size() && live[ins.result.id])) {
         kept.push_back(std::move(ins));
-      } else if (stats) {
-        stats->dce_removed++;
+      } else {
+        removed = true;
+        if (stats) stats->dce_removed++;
       }
     }
     bb.insts = std::move(kept);
   }
+  return removed;
 }
 
 bool run_gvn_pass(Module &mod, FuncId entry, bs_mem::Vec<ValueId> &remap, ScalarOptStats *stats) {
@@ -607,6 +611,7 @@ bool run_gvn_pass(Module &mod, FuncId entry, bs_mem::Vec<ValueId> &remap, Scalar
         if (!is_gvn_pure(mod, ins)) continue;
         GvnKey k{};
         k.op = static_cast<uint8_t>(ins.op);
+        k.no_fast_math = ins.no_fast_math ? 1u : 0u;
         k.type_id = ins.type.id;
         k.pred = ins.pred;
         k.callee_id = (ins.op == Op::Call) ? ins.callee.id : 0u;
@@ -656,6 +661,7 @@ bool run_gvn_pass(Module &mod, FuncId entry, bs_mem::Vec<ValueId> &remap, Scalar
 }  // namespace
 
 void run_scalar_opt(Module &mod, FuncId entry, ScalarOptStats *stats) {
+  if (!entry.valid() || entry.id >= mod.funcs.size()) return;
   for (int iter = 0; iter < 5; iter++) {
     bool changed = false;
     bool cfg_changed = false;
@@ -701,7 +707,8 @@ void run_scalar_opt(Module &mod, FuncId entry, ScalarOptStats *stats) {
           }
         }
         if (ins.result.valid()) {
-          ValueId simp = try_fold_or_simplify(mod, ins, def_map, fn.float_ctrl_mask != 0u);
+          const bool strict_fp = (fn.float_ctrl_mask != 0u) || fn_preserves_position_invariance(fn);
+          ValueId simp = try_fold_or_simplify(mod, ins, def_map, strict_fp);
           if (simp.valid() && simp != ins.result) {
             if (mod.values.size() > remap.size()) {
               uint32_t old_sz = static_cast<uint32_t>(remap.size());
@@ -740,9 +747,7 @@ void run_scalar_opt(Module &mod, FuncId entry, ScalarOptStats *stats) {
     if (run_gvn_pass(mod, entry, remap, stats)) changed = true;
 
     /* Pass C: Dead Code Elimination. */
-    uint32_t dce_before = stats ? stats->dce_removed : 0u;
-    sweep_dce(mod, entry, stats);
-    if (stats && stats->dce_removed > dce_before) changed = true;
+    if (sweep_dce(mod, entry, stats)) changed = true;
 
     /* Re-run byte-array SROA once constant folding exposes constant GEP offsets (e.g. add(0, off)). */
     if (iter == 0 && sroa_byte_allocas(mod, entry)) {

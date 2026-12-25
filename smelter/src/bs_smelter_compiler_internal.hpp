@@ -25,7 +25,7 @@ struct ScopedBsLock {
 struct bs_smelter_air_stats {
   bs_mem_t *own_mem = nullptr;
   struct Bucket {
-    const char *reason;
+    char        reason[32];
     uint32_t    code;
     uint32_t    line;
     uint32_t    stage;

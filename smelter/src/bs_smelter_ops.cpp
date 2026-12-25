@@ -438,10 +438,10 @@ ValueId Builder::coerce_float(ValueId val, TypeId dst_ty) {
     se = type_at(mod_, st->elem);
     de = type_at(mod_, dt->elem);
   }
-  if (!se || !de || se->kind != TypeKind::Float || de->kind != TypeKind::Float) return val;
-  if (se->bits_or_count == de->bits_or_count) return val;
-  if (se->bits_or_count > de->bits_or_count) return cast(Op::FPTrunc, val, dst_ty);
-  return cast(Op::FPExt, val, dst_ty);
+  const bool s_fp = (se && (se->kind == TypeKind::Half || se->kind == TypeKind::Float));
+  const bool d_fp = (de && (de->kind == TypeKind::Half || de->kind == TypeKind::Float));
+  if (!s_fp || !d_fp || se->kind == de->kind) return val;
+  return (se->kind == TypeKind::Float) ? cast(Op::FPTrunc, val, dst_ty) : cast(Op::FPExt, val, dst_ty);
 }
 
 ValueId Builder::coerce_to_i32(ValueId val, bool is_signed) {
@@ -564,7 +564,9 @@ ValueId Builder::alloca_entry(TypeId elem_ty, uint32_t align) {
   ins.result = ValueId{vid};
   auto &entry_insts = mod_.funcs[fn_.id].blocks[0].insts;
   size_t pos = 0u;
-  while (pos < entry_insts.size() && (entry_insts[pos].op == Op::Phi || entry_insts[pos].op == Op::Alloca)) {
+  while (pos < entry_insts.size() &&
+         (entry_insts[pos].op == Op::Phi || entry_insts[pos].op == Op::Alloca ||
+          entry_insts[pos].op == Op::Call)) {
     pos++;
   }
   entry_insts.insert(entry_insts.begin() + static_cast<ptrdiff_t>(pos), std::move(ins));
@@ -614,7 +616,9 @@ ValueId Builder::call_entry(FuncId callee, const bs_mem::Vec<ValueId> &args, boo
   }
   auto &entry_insts = mod_.funcs[fn_.id].blocks[0].insts;
   size_t pos = 0u;
-  while (pos < entry_insts.size() && (entry_insts[pos].op == Op::Phi || entry_insts[pos].op == Op::Alloca)) {
+  while (pos < entry_insts.size() &&
+         (entry_insts[pos].op == Op::Phi || entry_insts[pos].op == Op::Alloca ||
+          entry_insts[pos].op == Op::Call)) {
     pos++;
   }
   entry_insts.insert(entry_insts.begin() + static_cast<ptrdiff_t>(pos), std::move(ins));
@@ -800,6 +804,7 @@ uint32_t classify_air_intrinsic(bs_mem::StrView name) {
     "air.sinh.", "air.cosh.", "air.tanh.", "air.asinh.", "air.acosh.", "air.atanh.",
     "air.exp.", "air.exp2.", "air.log.", "air.log2.", "air.pow.", "air.powr.", "air.sqrt.", "air.rsqrt.",
     "air.ldexp.", "air.popcount.", "air.clz.", "air.ctz.", "air.bitreverse.", "air.reverse_bits.", "air.pack.", "air.unpack.",
+    "air.abs.", "air.smin.", "air.umin.", "air.smax.", "air.umax.", "air.mul24.",
   };
   static constexpr const char *kPureExact[] = {
     "air.get_read_sampler", "air.get_sample_position.v2f32", "air.get_null_intersection_function_table",
@@ -1442,8 +1447,20 @@ ValueId Builder::atomic_cmpxchg_i32(ValueId ptr_i32, uint32_t addrspace, ValueId
       nm, mod_.ty_i32(),
       {mod_.value_type(ptr_i32), mod_.ty_ptr(mod_.ty_i32(), 0u), mod_.ty_i32(),
        mod_.ty_i32(), mod_.ty_i32(), mod_.ty_i32(), mod_.ty_i32(), mod_.ty_i1()});
-  call(fn, {ptr_i32, slot, desired_i32, mod_.c_i32(0), mod_.c_i32(0), mod_.c_i32((int32_t)scope), mod_.c_i32(0), mod_.c_i1(true)}, false);
-  return load(slot, 4u);
+  BlockId loop_bb = new_block();
+  BlockId done_bb = new_block();
+  br(loop_bb);
+  set_block(loop_bb);
+  ValueId ret = call(fn, {ptr_i32, slot, desired_i32, mod_.c_i32(0), mod_.c_i32(0),
+                          mod_.c_i32((int32_t)scope), mod_.c_i32(0), mod_.c_i1(true)}, false);
+  ValueId cur = load(slot, 4u);
+  /* Weak CAS can fail spuriously while leaving *slot == expected; retry until success or mismatch. */
+  ValueId failed = icmp(ICmpPred::Ne, ret, expected_i32);
+  ValueId spurious = icmp(ICmpPred::Eq, cur, expected_i32);
+  ValueId retry = binop(Op::And, failed, spurious);
+  cond_br(retry, loop_bb, done_bb);
+  set_block(done_bb);
+  return cur;
 }
 
 ValueId Builder::simd_is_first() {
@@ -1599,7 +1616,9 @@ ValueId Builder::interp_frag_in(ValueId interp_ptr, TypeId val_ty, uint8_t mode,
   if (!interp_ptr.valid() || !val_ty.valid() || val_ty.id >= mod_.types.size() || mode > 3u) return {};
   const Type &t = mod_.types[val_ty.id];
   const bool is_vec = (t.kind == TypeKind::Vector);
-  const Type &et = is_vec ? mod_.types[t.elem.id] : t;
+  const Type *etp = is_vec ? type_at(mod_, t.elem) : &t;
+  if (!etp) return {};
+  const Type &et = *etp;
   const char *es = (et.kind == TypeKind::Half) ? "f16" : (et.kind == TypeKind::Float) ? "f32" : nullptr;
   if (!es) return {};
   bs_mem::Str suf = is_vec ? (bs_mem::Str("v") + bs_mem::to_str(t.bits_or_count) + es) : bs_mem::Str(es);
@@ -1623,14 +1642,15 @@ bool fn_preserves_position_invariance(const Function &fn) {
 
 ValueId extract_vec_elem(Module &mod, Builder &b, ValueId vec, int32_t comp, ValueId dyn_comp) {
   if (!vec.valid()) return vec;
+  const Type *vtp = type_at(mod, mod.value_type(vec));
+  if (!vtp) return vec;
+  const Type &vt = *vtp;
   if (comp >= 0) {
-    const Type &vt = mod.types[mod.value_type(vec).id];
     if (vt.kind != TypeKind::Vector) return vec;
     if (static_cast<uint32_t>(comp) >= vt.bits_or_count) return mod.c_zero(vt.elem);
     return b.extract_elt(vec, static_cast<uint32_t>(comp));
   }
   if (dyn_comp.valid()) {
-    const Type &vt = mod.types[mod.value_type(vec).id];
     const uint32_t vc = (vt.kind == TypeKind::Vector) ? vt.bits_or_count : 1u;
     if (vt.kind != TypeKind::Vector || vc <= 1u) return vec;
     const ValueId iv = b.coerce_to_i32(dyn_comp);

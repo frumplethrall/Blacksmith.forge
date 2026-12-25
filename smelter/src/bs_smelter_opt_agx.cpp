@@ -206,17 +206,32 @@ bool get_agx_const_i32(const Module &mod, ValueId v, int64_t &out) {
   return false;
 }
 
-/* Traces a texture SSA handle back to either a discrete kernel Param or a fixed-offset ArgBuf load. */
+uint32_t agx_type_byte_size(const Module &mod, TypeId ty, int depth = 0) {
+  if (depth > 8 || !ty.valid() || ty.id >= mod.types.size()) return 0u;
+  const Type &t = mod.types[ty.id];
+  if (t.kind == TypeKind::Int) return (t.bits_or_count + 7u) / 8u;
+  if (t.kind == TypeKind::Half) return 2u;
+  if (t.kind == TypeKind::Float) return 4u;
+  if (t.kind == TypeKind::Pointer) return 8u;
+  if (t.kind == TypeKind::Vector || t.kind == TypeKind::Array) {
+    uint32_t eb = agx_type_byte_size(mod, t.elem, depth + 1);
+    return (eb > 0u && t.bits_or_count > 0u) ? (eb * t.bits_or_count) : 0u;
+  }
+  return 0u;
+}
+
+/* Traces a texture handle back to either a discrete param or a constant-offset ArgBuf load. */
 bool trace_tex_origin(const Module &mod, const bs_mem::Map<uint32_t, const Inst *> &def_map,
-                      ValueId v, uint64_t &out_key, uint32_t &out_root_param) {
+                      ValueId tex_val, uint64_t &out_key, uint32_t &out_root_param) {
+  out_key = 0ull;
   out_root_param = UINT32_MAX;
-  if (!v.valid() || v.id >= mod.values.size()) return false;
-  if (mod.values[v.id].kind == ValueKind::Param) {
-    out_root_param = v.id;
-    out_key = (1ull << 62) | static_cast<uint64_t>(v.id);
+  if (!tex_val.valid() || tex_val.id >= mod.values.size()) return false;
+  if (mod.values[tex_val.id].kind == ValueKind::Param) {
+    out_root_param = tex_val.id;
+    out_key = (1ull << 62) | tex_val.id;
     return true;
   }
-  auto it = def_map.find(v.id);
+  auto it = def_map.find(tex_val.id);
   if (it == def_map.end() || it->second->op != Op::Load || it->second->args.empty()) return false;
   ValueId ptr = it->second->args[0];
   int64_t total_off = 0;
@@ -236,8 +251,16 @@ bool trace_tex_origin(const Module &mod, const bs_mem::Map<uint32_t, const Inst 
       ptr = pins->args[0];
     } else if (pins->op == Op::Gep && pins->args.size() >= 2u) {
       int64_t d = 0;
-      if (pins->args.size() != 2u || !get_agx_const_i32(mod, pins->args[1], d)) is_const_off = false;
-      else total_off += d;
+      TypeId base_ty = mod.value_type(pins->args[0]);
+      uint32_t esz = (base_ty.valid() && base_ty.id < mod.types.size() &&
+                      mod.types[base_ty.id].kind == TypeKind::Pointer)
+                         ? agx_type_byte_size(mod, mod.types[base_ty.id].elem)
+                         : 0u;
+      if (pins->args.size() != 2u || esz == 0u || !get_agx_const_i32(mod, pins->args[1], d)) {
+        is_const_off = false;
+      } else {
+        total_off += d * static_cast<int64_t>(esz);
+      }
       ptr = pins->args[0];
     } else {
       return false;
@@ -266,8 +289,11 @@ bool is_sync_or_atomic_intrinsic(const bs_mem::Str &nm) {
 }
 
 uint8_t inst_reach_bit(const Module &mod, const Inst &ins) {
+  if (ins.op == Op::IndirectCall) return static_cast<uint8_t>(kReachSync | kReachRead);
   if (ins.op != Op::Call || !ins.callee.valid() || ins.callee.id >= mod.funcs.size()) return 0u;
-  const bs_mem::Str &nm = mod.funcs[ins.callee.id].name;
+  const Function &callee = mod.funcs[ins.callee.id];
+  if (!callee.is_decl) return static_cast<uint8_t>(kReachSync | kReachRead);
+  const bs_mem::Str &nm = callee.name;
   if (is_sync_or_atomic_intrinsic(nm)) return kReachSync;
   if (is_tex_read_intrinsic(nm)) return kReachRead;
   return 0u;
@@ -385,19 +411,33 @@ void elide_write_only_tex_fences(Module &mod, FuncId entry, AgxOptStats *stats) 
   }
 }
 
-uint32_t agx_rt_query_root(const bs_mem::Map<uint32_t, const Inst *> &def_map, ValueId v) {
+uint32_t agx_rt_query_root(const bs_mem::Map<uint32_t, const Inst *> &def_map, ValueId v,
+                           bool *out_truncated = nullptr) {
+  if (out_truncated) *out_truncated = false;
   ValueId cur = v;
-  for (int depth = 0; depth < 8 && cur.valid(); depth++) {
+  for (int depth = 0; depth < 32 && cur.valid(); depth++) {
     auto it = def_map.find(cur.id);
-    if (it == def_map.end()) break;
+    if (it == def_map.end()) return cur.id;
     const Inst &ins = *it->second;
     if ((ins.op == Op::BitCast || ins.op == Op::Gep) && !ins.args.empty()) {
       cur = ins.args[0];
       continue;
     }
-    break;
+    return cur.id;
   }
-  return cur.valid() ? cur.id : UINT32_MAX;
+  if (cur.valid()) {
+    auto it = def_map.find(cur.id);
+    if (it != def_map.end() && (it->second->op == Op::BitCast || it->second->op == Op::Gep)) {
+      if (out_truncated) *out_truncated = true;
+      return UINT32_MAX;
+    }
+    return cur.id;
+  }
+  return UINT32_MAX;
+}
+
+void agx_mark_all_rt_aabb(bs_mem::Map<uint32_t, uint8_t> &q_aabb) {
+  for (auto &kv : q_aabb) kv.second = 1u;
 }
 
 bool agx_is_aabb_query_intrinsic(const bs_mem::Str &nm) {
@@ -412,13 +452,17 @@ void agx_scan_rt_query_uses(const Module &mod, const Function &fn,
   for (const BasicBlock &bb : fn.blocks) {
     for (const Inst &ins : bb.insts) {
       for (const PhiIncoming &in : ins.phi_in) {
-        auto it = q_aabb.find(agx_rt_query_root(def_map, in.val));
+        bool trunc = false;
+        auto it = q_aabb.find(agx_rt_query_root(def_map, in.val, &trunc));
+        if (trunc) { agx_mark_all_rt_aabb(q_aabb); return; }
         if (it != q_aabb.end()) it->second = 1u;
       }
       if (ins.op == Op::BitCast) continue;
       if (ins.op == Op::Gep) {
         if (!ins.args.empty()) {
-          auto it = q_aabb.find(agx_rt_query_root(def_map, ins.args[0]));
+          bool trunc = false;
+          auto it = q_aabb.find(agx_rt_query_root(def_map, ins.args[0], &trunc));
+          if (trunc) { agx_mark_all_rt_aabb(q_aabb); return; }
           if (it != q_aabb.end()) {
             for (size_t ai = 1u; ai < ins.args.size(); ai++) {
               int64_t idx = 0;
@@ -433,14 +477,22 @@ void agx_scan_rt_query_uses(const Module &mod, const Function &fn,
         const bool is_air = sv_starts(nm, "air.");
         const bool is_aabb = is_air && agx_is_aabb_query_intrinsic(nm);
         for (size_t ai = 0u; ai < ins.args.size(); ai++) {
-          auto it = q_aabb.find(agx_rt_query_root(def_map, ins.args[ai]));
-          if (it == q_aabb.end()) continue;
+          bool trunc = false;
+          uint32_t root = agx_rt_query_root(def_map, ins.args[ai], &trunc);
+          if (trunc) { agx_mark_all_rt_aabb(q_aabb); return; }
+          auto it = q_aabb.find(root);
+          if (it == q_aabb.end()) {
+            if (is_aabb && ai == 0u) { agx_mark_all_rt_aabb(q_aabb); return; }
+            continue;
+          }
           if (!is_air || ai != 0u || is_aabb) it->second = 1u;
         }
         continue;
       }
       for (ValueId a : ins.args) {
-        auto it = q_aabb.find(agx_rt_query_root(def_map, a));
+        bool trunc = false;
+        auto it = q_aabb.find(agx_rt_query_root(def_map, a, &trunc));
+        if (trunc) { agx_mark_all_rt_aabb(q_aabb); return; }
         if (it != q_aabb.end()) it->second = 1u;
       }
     }
@@ -496,17 +548,6 @@ struct AgxByteAllocaPlan {
   bs_mem::Map<uint32_t, uint32_t>  i8_ptr_owner;
   bs_mem::Map<uint32_t, uint32_t>  typed_ptr_owner;
 };
-
-uint32_t agx_type_byte_size(const Module &mod, TypeId ty) {
-  if (!ty.valid() || ty.id >= mod.types.size()) return 0u;
-  const Type &t = mod.types[ty.id];
-  if (t.kind == TypeKind::Int)     return (t.bits_or_count + 7u) / 8u;
-  if (t.kind == TypeKind::Half)    return 2u;
-  if (t.kind == TypeKind::Float)   return 4u;
-  if (t.kind == TypeKind::Pointer) return 8u;
-  if (t.kind == TypeKind::Vector)  return t.bits_or_count * agx_type_byte_size(mod, t.elem);
-  return 0u;
-}
 
 /* Apple AGX backend ICEs on >=256-word (>=1024B) typed i32* allocas with 256+ distinct
  * word slices (proven on graphicsfuzz maze-flatten), while <=255-word [N x i8] allocas
@@ -1061,6 +1102,7 @@ uint32_t strip_fragment_discards(Module &mod, FuncId entry) {
 }
 
 void run_agx_opt(Module &mod, FuncId entry, uint32_t wg_total_threads, AgxOptStats *stats) {
+  if (!entry.valid() || entry.id >= mod.funcs.size()) return;
   Function &fn = mod.funcs[entry.id];
   if (fn.stage == Stage::Kernel && wg_total_threads > 0u && wg_total_threads <= 1024u) {
     fn.max_wg_size = wg_total_threads;

@@ -106,7 +106,7 @@ struct Verifier {
   bool tables_ok();
   bool flow_graph_ok();
   void find_dominators();
-  void number_values();
+  bool number_values();
 
   bool operand_ok(ValueId v, int32_t user_at, uint32_t user_block);
   bool phi_ok(const Inst &ins, uint32_t block);
@@ -149,6 +149,12 @@ bool Verifier::is_bool_vector(TypeId t, uint32_t lanes) const {
 bool Verifier::types_table_ok() {
   for (size_t i = 0; i < mod.types.size(); i++) {
     const Type &type = mod.types[i];
+    if (type.kind == TypeKind::Int && (type.bits_or_count == 0u || type.bits_or_count > 64u)) {
+      return fail(VerifyErrCode::TypeOrder, "an integer type has an invalid bit width");
+    }
+    if (type.kind == TypeKind::Vector && type.bits_or_count == 0u) {
+      return fail(VerifyErrCode::TypeOrder, "a vector type has zero lanes");
+    }
     const bool has_elem = type.kind == TypeKind::Vector || type.kind == TypeKind::Array ||
                           type.kind == TypeKind::Pointer || type.kind == TypeKind::Function;
     if (has_elem && !(type.elem.valid() && type.elem.id < i)) {
@@ -165,12 +171,28 @@ bool Verifier::constants_table_ok() {
   for (size_t i = 0; i < mod.constants.size(); i++) {
     const Constant &constant = mod.constants[i];
     if (!type_in_range(constant.type)) return fail(VerifyErrCode::ConstType, "a constant's type isn't in the module");
-    const TypeKind ctk = shape(constant.type).kind;
+    const Type &ct = shape(constant.type);
+    const TypeKind ctk = ct.kind;
     if (ctk == TypeKind::Void || ctk == TypeKind::Function) {
       return fail(VerifyErrCode::ConstType, "a constant has a non-value type");
     }
     for (uint32_t element : constant.elems) {
       if (element >= i) return fail(VerifyErrCode::ConstOrder, "a constant refers to a constant that isn't before it in the module");
+    }
+    if (constant.kind == ConstKind::Aggregate) {
+      if (ctk == TypeKind::Vector || ctk == TypeKind::Array) {
+        if (constant.elems.size() != ct.bits_or_count) return fail(VerifyErrCode::ConstType, "an aggregate constant element count doesn't match its type");
+        for (uint32_t element : constant.elems) {
+          if (mod.constants[element].type != ct.elem) return fail(VerifyErrCode::ConstType, "an aggregate constant element has the wrong type");
+        }
+      } else if (ctk == TypeKind::Struct) {
+        if (constant.elems.size() != ct.fields.size()) return fail(VerifyErrCode::ConstType, "a struct constant field count doesn't match its type");
+        for (size_t fi = 0; fi < ct.fields.size(); fi++) {
+          if (mod.constants[constant.elems[fi]].type != ct.fields[fi]) return fail(VerifyErrCode::ConstType, "a struct constant field has the wrong type");
+        }
+      } else {
+        return fail(VerifyErrCode::ConstType, "an aggregate constant must have vector, array, or struct type");
+      }
     }
   }
   return true;
@@ -259,23 +281,34 @@ void Verifier::find_dominators() {
   }
 }
 
-void Verifier::number_values() {
+bool Verifier::number_values() {
   defined_at.assign(mod.values.size(), kNotHere);
   block_of.assign(mod.values.size(), 0u);
   for (size_t i = 0; i < mod.values.size(); i++) {
     if (mod.values[i].kind == ValueKind::Constant) defined_at[i] = kAlways;
   }
   for (ValueId p : fn.param_values) {
-    if (p.id < defined_at.size()) defined_at[p.id] = kAlways;
+    if (p.id >= defined_at.size() || defined_at[p.id] != kNotHere) {
+      return fail(VerifyErrCode::ParamMismatch, "a parameter value ID collides with an existing value");
+    }
+    defined_at[p.id] = kAlways;
   }
   int32_t next = 0;
   for (uint32_t b = 0; b < fn.blocks.size(); b++) {
-    for (const Inst &ins : fn.blocks[b].insts) {
-      if (!ins.result.valid() || ins.result.id >= defined_at.size()) continue;
+    for (size_t i = 0; i < fn.blocks[b].insts.size(); i++) {
+      const Inst &ins = fn.blocks[b].insts[i];
+      if (!ins.result.valid()) continue;
+      if (ins.result.id >= defined_at.size() || defined_at[ins.result.id] != kNotHere) {
+        cur_block = b;
+        cur_inst = static_cast<uint32_t>(i);
+        cur_op = static_cast<uint32_t>(ins.op);
+        return fail(VerifyErrCode::ResultType, "duplicate or colliding instruction result value ID");
+      }
       defined_at[ins.result.id] = next++;
       block_of[ins.result.id] = b;
     }
   }
+  return true;
 }
 
 // ------------------------------------------------------------ operands
@@ -295,11 +328,16 @@ bool Verifier::operand_ok(ValueId v, int32_t user_at, uint32_t user_block) {
 
 // A phi has one incoming value for each block that branches to its block, each defined by the end of that block.
 bool Verifier::phi_ok(const Inst &ins, uint32_t block) {
+  if (!ins.args.empty()) return fail(VerifyErrCode::ArgCount, "a phi must not carry operand args");
   if (ins.phi_in.empty()) return fail(VerifyErrCode::PhiEmpty, "a phi with no incoming values");
-  for (const PhiIncoming &in : ins.phi_in) {
+  for (size_t i = 0; i < ins.phi_in.size(); i++) {
+    const PhiIncoming &in = ins.phi_in[i];
     if (!in.val.valid() || in.val.id >= mod.values.size()) return fail(VerifyErrCode::BadOperand, "an operand names no value");
     if (defined_at[in.val.id] == kNotHere) return fail(VerifyErrCode::ForeignValue, "an operand is another function's value");
     if (in.block.id >= fn.blocks.size()) return fail(VerifyErrCode::PhiBadBlock, "a phi names a block that isn't there");
+    for (size_t j = 0; j < i; j++) {
+      if (ins.phi_in[j].block == in.block) return fail(VerifyErrCode::PhiBadBlock, "a phi lists a predecessor block more than once");
+    }
     if (type_of(in.val) != ins.type) return fail(VerifyErrCode::PhiType, "a phi's incoming value has another type");
     bool branches_here = false;
     for (uint32_t pred : preds[block]) branches_here = branches_here || pred == in.block.id;
@@ -335,6 +373,8 @@ bool Verifier::operands_ok(const Inst &ins, int32_t user_at, uint32_t block) {
 bool Verifier::result_ok(const Inst &ins) {
   if (!type_in_range(ins.type)) return fail(VerifyErrCode::ResultType, "an instruction's type isn't in the module");
   const bool produces = shape(ins.type).kind != TypeKind::Void;
+  const bool void_only = ins.op == Op::Store || is_terminator(ins.op);
+  if (void_only && produces) return fail(VerifyErrCode::ResultType, "a void-only instruction cannot produce a value");
   if (produces != ins.result.valid()) return fail(VerifyErrCode::ResultType, "an instruction's result doesn't match its type");
   if (!produces) return true;
   const bool matches = ins.result.id < mod.values.size() && type_of(ins.result) == ins.type;
@@ -458,7 +498,13 @@ bool Verifier::member_ok(const Inst &ins) {
 
 bool Verifier::memory_ok(const Inst &ins) {
   if (ins.op == Op::LoadFc) {
-    return ins.pred < mod.func_constants.size() || fail(VerifyErrCode::MemOp, "a function constant that isn't declared");
+    if (ins.pred >= mod.func_constants.size()) return fail(VerifyErrCode::MemOp, "a function constant that isn't declared");
+    const FcType ft = mod.func_constants[ins.pred].type;
+    const Type &rt = shape(ins.type);
+    const bool ok = (ft == FcType::Bool) ? (rt.kind == TypeKind::Int && rt.bits_or_count == 8u)
+                  : (ft == FcType::Float) ? (rt.kind == TypeKind::Float)
+                  : (rt.kind == TypeKind::Int && rt.bits_or_count == 32u);
+    return ok || fail(VerifyErrCode::MemOp, "a function constant load type doesn't match its declaration");
   }
   if (ins.op == Op::Alloca) {
     const Type &rt = shape(ins.type);
@@ -466,8 +512,10 @@ bool Verifier::memory_ok(const Inst &ins) {
   }
   if (ins.op == Op::AddrOfTg) {
     const Type &rt = shape(ins.type);
-    return (ins.pred < mod.tg_globals.size() && rt.kind == TypeKind::Pointer && rt.bits_or_count == 3u) ||
-           fail(VerifyErrCode::MemOp, "threadgroup global address isn't declared or typed as addrspace(3)");
+    const bool ok = ins.pred < mod.tg_globals.size() && rt.kind == TypeKind::Pointer &&
+                    rt.bits_or_count == 3u && type_in_range(rt.elem) &&
+                    shape(rt.elem).kind == TypeKind::Int && shape(rt.elem).bits_or_count == 8u;
+    return ok || fail(VerifyErrCode::MemOp, "threadgroup global address isn't declared or typed as addrspace(3) i8*");
   }
   if (ins.args.empty()) return fail(VerifyErrCode::MemOp, "a memory instruction without a pointer");
   const Type &ptr = shape_of(ins.args[0]);
@@ -479,6 +527,7 @@ bool Verifier::memory_ok(const Inst &ins) {
     return fail(VerifyErrCode::MemOp, "a store of another type than its pointer's");
   }
   if (ins.op != Op::Gep) return true;
+  if (ins.args.size() < 2u) return fail(VerifyErrCode::MemOp, "a gep needs at least one index");
   for (size_t i = 1; i < ins.args.size(); i++) {
     if (shape_of(ins.args[i]).kind != TypeKind::Int) return fail(VerifyErrCode::MemOp, "a gep index that isn't an integer");
   }
@@ -588,7 +637,7 @@ bool verify_entry_report(const Module &mod, FuncId entry, VerifyReport *rep) {
   ok = v.tables_ok() && v.flow_graph_ok();
   if (ok) {
     v.find_dominators();
-    v.number_values();
+    ok = v.number_values();
   }
   int32_t next_result = 0;
   for (uint32_t block = 0; ok && block < v.fn.blocks.size(); block++) {

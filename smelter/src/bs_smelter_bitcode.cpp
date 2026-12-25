@@ -471,8 +471,8 @@ void BcEmitter::emit_paramattr_blocks() {
       if (!pm.writable) {
         pg.push_back(0u);
         pg.push_back(21u /*readonly*/);
+        push_attr_str_kv(pg, "air-buffer-no-alias", nullptr);
       }
-      push_attr_str_kv(pg, "air-buffer-no-alias", nullptr);
       bw.emit_record(4u, 3u, pg.data(), pg.size());
       entry_groups.push_back(next_gid++);
     } else if (pm.kind == ParamKind::Sampler ||
@@ -544,7 +544,7 @@ void BcEmitter::emit_globals_and_funcs() {
   fc_global_vid.resize(num_fc);
   for (uint32_t i = 0; i < num_fc; i++) {
     const FunctionConstant &fc = mod.func_constants[i];
-    const char *tag = fc.type == FcType::Bool ? "b" : fc.type == FcType::Float ? "f" : "j";
+    const char *tag = (fc.type == FcType::Bool) ? "b" : (fc.type == FcType::Float) ? "f" : (fc.type == FcType::Int) ? "i" : "j";
     const bs_mem::Str sym =
         "_Z" + bs_mem::to_str(fc.name.size()) + fc.name + ".MTL_FC_INIT_" +
         bs_mem::to_str(fc.index) + "_" + tag;
@@ -1119,9 +1119,13 @@ bool emit_op_addr_of_tg(BcEmitter &em, const Inst &ins, const BcInstEmitCtx &c) 
   return true;
 }
 bool emit_op_call(BcEmitter &em, const Inst &ins, const BcInstEmitCtx &c) {
-  uint32_t cvid = em.entry_vid;
+  uint32_t cvid = UINT32_MAX;
   for (size_t i = 0; i < em.active_decls.size(); i++) {
     if (em.active_decls[i] == ins.callee) { cvid = em.decl_vid[i]; break; }
+  }
+  if (cvid == UINT32_MAX) {
+    if (ins.callee == em.entry_id) cvid = em.entry_vid;
+    else { em.broken = true; return false; }
   }
   const Function &cf = em.mod.funcs[ins.callee.id];
   const uint32_t pattr = cf.is_decl ? classify_air_intrinsic(cf.name) : 0u;

@@ -253,19 +253,67 @@ void emit_sroa_store(Module &mod, bs_mem::Vec<Inst> &out, const Inst &orig,
   }
 }
 
+void ensure_remap_size(bs_mem::Vec<ValueId> &remap, size_t n) {
+  const uint32_t old_n = static_cast<uint32_t>(remap.size());
+  if (n <= old_n) return;
+  remap.resize(n);
+  for (uint32_t v = old_n; v < n; v++) remap[v] = ValueId{v};
+}
+
+void eliminate_trivial_phis(Module &mod, Function &fn, bs_mem::Vec<ValueId> &remap) {
+  bool phi_changed = true;
+  while (phi_changed) {
+    phi_changed = false;
+    for (BasicBlock &bb : fn.blocks) {
+      bs_mem::Vec<Inst> kept;
+      kept.reserve(bb.insts.size());
+      for (Inst &ins : bb.insts) {
+        if (ins.op == Op::Phi) {
+          ValueId uniq;
+          bool trivial = true;
+          for (PhiIncoming &in : ins.phi_in) {
+            in.val = resolve_remap(remap, in.val);
+            if (in.val == ins.result) continue;
+            if (!uniq.valid()) uniq = in.val;
+            else if (uniq != in.val) { trivial = false; break; }
+          }
+          if (trivial) {
+            ValueId repl = uniq.valid() ? uniq : mod.c_zero(ins.type);
+            ensure_remap_size(remap, mod.values.size());
+            if (ins.result.valid() && ins.result.id < remap.size()) remap[ins.result.id] = repl;
+            phi_changed = true;
+            continue;
+          }
+        }
+        kept.push_back(std::move(ins));
+      }
+      bb.insts = std::move(kept);
+    }
+    if (phi_changed) {
+      for (BasicBlock &bb : fn.blocks) {
+        for (Inst &ins : bb.insts) {
+          for (ValueId &a : ins.args) a = resolve_remap(remap, a);
+          for (PhiIncoming &in : ins.phi_in) in.val = resolve_remap(remap, in.val);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 bool sroa_byte_allocas(Module &mod, FuncId entry) {
+  if (!entry.valid() || entry.id >= mod.funcs.size()) return false;
   Function &fn = mod.funcs[entry.id];
   if (fn.blocks.empty()) return false;
   bs_mem::Vec<ByteAllocaInfo> cands;
   bs_mem::Map<uint32_t, PtrOrigin> ptr_map;
   for (const Inst &ins : fn.blocks[0].insts) {
-    if (ins.op != Op::Alloca || !ins.result.valid() || !ins.type.valid()) continue;
+    if (ins.op != Op::Alloca || !ins.result.valid() || !ins.type.valid() || ins.type.id >= mod.types.size()) continue;
     const Type &pt = mod.types[ins.type.id];
-    if (pt.kind != TypeKind::Pointer || !pt.elem.valid()) continue;
+    if (pt.kind != TypeKind::Pointer || !pt.elem.valid() || pt.elem.id >= mod.types.size()) continue;
     const Type &at = mod.types[pt.elem.id];
-    if (at.kind != TypeKind::Array || !at.elem.valid()) continue;
+    if (at.kind != TypeKind::Array || !at.elem.valid() || at.elem.id >= mod.types.size()) continue;
     const Type &et = mod.types[at.elem.id];
     if (et.kind != TypeKind::Int || et.bits_or_count != 8u) continue;
     if (at.bits_or_count == 0u || at.bits_or_count > 1024u || (at.bits_or_count & 3u) != 0u) continue;
@@ -416,6 +464,7 @@ DomTree build_dom_tree(const Function &fn) {
 }
 
 void promote_allocas_to_ssa(Module &mod, FuncId entry) {
+  if (!entry.valid() || entry.id >= mod.funcs.size()) return;
   prune_unreachable_blocks(mod, entry);
   sroa_byte_allocas(mod, entry);
   Function &fn = mod.funcs[entry.id];
@@ -426,7 +475,7 @@ void promote_allocas_to_ssa(Module &mod, FuncId entry) {
   bs_mem::Vec<TypeId>  cand_ty;
   bs_mem::Map<uint32_t, uint32_t> val_to_cand;
   for (const Inst &ins : fn.blocks[0].insts) {
-    if (ins.op == Op::Alloca && ins.result.valid() && ins.type.valid()) {
+    if (ins.op == Op::Alloca && ins.result.valid() && ins.type.valid() && ins.type.id < mod.types.size()) {
       const Type &pt = mod.types[ins.type.id];
       if (pt.kind == TypeKind::Pointer && pt.elem.valid()) {
         uint32_t idx = static_cast<uint32_t>(cand_val.size());
@@ -529,11 +578,9 @@ void promote_allocas_to_ssa(Module &mod, FuncId entry) {
   }
 
   /* Step 5: Preorder dominator-tree DFS rename (non-recursive stack avoids host stack limits). */
-  remap.resize(mod.values.size());
-  for (uint32_t v = 0u; v < mod.values.size(); v++) remap[v] = ValueId{v};
-
   bs_mem::Vec<bs_mem::Vec<ValueId>> def_stack(num_p);
   for (uint32_t k = 0u; k < num_p; k++) def_stack[k].push_back(mod.c_zero(promo_ty[k]));
+  ensure_remap_size(remap, mod.values.size());
 
   bs_mem::Vec<bs_mem::Vec<uint8_t>> dead_inst(nblocks);
   for (uint32_t b = 0u; b < nblocks; b++) dead_inst[b].assign(fn.blocks[b].insts.size(), 0u);
@@ -618,41 +665,7 @@ void promote_allocas_to_ssa(Module &mod, FuncId entry) {
   } /* !cand_val.empty() */
 
   /* Step 6: Iteratively eliminate trivial Phis (all non-self inputs equal -> replace with value). */
-  bool phi_changed = true;
-  while (phi_changed) {
-    phi_changed = false;
-    for (BasicBlock &bb : fn.blocks) {
-      bs_mem::Vec<Inst> kept;
-      kept.reserve(bb.insts.size());
-      for (Inst &ins : bb.insts) {
-        if (ins.op == Op::Phi) {
-          ValueId uniq;
-          bool trivial = true;
-          for (PhiIncoming &in : ins.phi_in) {
-            in.val = resolve_remap(remap, in.val);
-            if (in.val == ins.result) continue;
-            if (!uniq.valid()) uniq = in.val;
-            else if (uniq != in.val) { trivial = false; break; }
-          }
-          if (trivial) {
-            remap[ins.result.id] = uniq.valid() ? uniq : mod.c_zero(ins.type);
-            phi_changed = true;
-            continue;
-          }
-        }
-        kept.push_back(std::move(ins));
-      }
-      bb.insts = std::move(kept);
-    }
-    if (phi_changed) {
-      for (BasicBlock &bb : fn.blocks) {
-        for (Inst &ins : bb.insts) {
-          for (ValueId &a : ins.args) a = resolve_remap(remap, a);
-          for (PhiIncoming &in : ins.phi_in) in.val = resolve_remap(remap, in.val);
-        }
-      }
-    }
-  }
+  eliminate_trivial_phis(mod, fn, remap);
 }
 
 }  // namespace bs::mir

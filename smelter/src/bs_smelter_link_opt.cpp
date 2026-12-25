@@ -23,7 +23,16 @@ bool is_int_scalar_or_vec(const Module &mod, TypeId ty) {
 int parse_user_loc(const bs_mem::Str &sem) {
   const char *pfx = "user(locn";
   if (sem.rfind(pfx, 0) != 0) return -1;
-  return std::atoi(sem.c_str() + 9);
+  const char *p = sem.c_str() + 9;
+  if (*p < '0' || *p > '9') return -1;
+  uint32_t v = 0u;
+  while (*p >= '0' && *p <= '9') {
+    uint32_t d = static_cast<uint32_t>(*p++ - '0');
+    if (v > (0x7FFFFFFFu - d) / 10u) return -1;
+    v = v * 10u + d;
+  }
+  if (*p != ')' || p[1] != '\0') return -1;
+  return static_cast<int>(v);
 }
 
 /* Replicate a TypeId from src_mod inside dst_mod (scalar or vector). */
@@ -80,7 +89,9 @@ ValueId emit_coerce_elem(Module &mod, bs_mem::Vec<Inst> &insts, ValueId x, TypeI
     return push_link_inst(mod, insts, std::move(c));
   };
   if ((xts.kind == TypeKind::Float && dts.kind == TypeKind::Int && dts.bits_or_count == 32u) ||
-      (xts.kind == TypeKind::Int && xts.bits_or_count == 32u && dts.kind == TypeKind::Float))
+      (xts.kind == TypeKind::Int && xts.bits_or_count == 32u && dts.kind == TypeKind::Float) ||
+      (xts.kind == TypeKind::Half && dts.kind == TypeKind::Int && dts.bits_or_count == 16u) ||
+      (xts.kind == TypeKind::Int && xts.bits_or_count == 16u && dts.kind == TypeKind::Half))
     return emit_op(Op::BitCast);
   if (xts.kind == TypeKind::Half && dts.kind == TypeKind::Float) return emit_op(Op::FPExt);
   if (xts.kind == TypeKind::Float && dts.kind == TypeKind::Half) return emit_op(Op::FPTrunc);
@@ -236,21 +247,24 @@ bool is_val_used_in_fn(const Function &fn, ValueId target) {
   return false;
 }
 
-void synth_missing_interp_uses(Function &fn, ValueId pv, ValueId def_v) {
-  bs_mem::Vec<ValueId> dead_res;
+void synth_missing_interp_uses(Module &mod, Function &fn, ValueId pv) {
+  bs_mem::Vec<std::pair<ValueId, TypeId>> dead_res;
   for (BasicBlock &bb : fn.blocks) {
     bs_mem::Vec<Inst> kept;
     kept.reserve(bb.insts.size());
     for (Inst &ins : bb.insts) {
       if (ins.op == Op::Call && !ins.args.empty() && ins.args[0] == pv) {
-        if (ins.result.valid()) dead_res.push_back(ins.result);
+        if (ins.result.valid()) dead_res.push_back({ins.result, ins.type});
         continue;
       }
       kept.push_back(std::move(ins));
     }
     bb.insts = std::move(kept);
   }
-  for (ValueId r : dead_res) replace_value_uses(fn, r, def_v);
+  for (const auto &dr : dead_res) {
+    ValueId def_v = (dr.second == mod.ty_f4()) ? mod.c_f4(0.0f, 0.0f, 0.0f, 1.0f) : mod.c_zero(dr.second);
+    replace_value_uses(fn, dr.first, def_v);
+  }
 }
 
 struct FsNeed {
@@ -288,14 +302,12 @@ bool link_fs_params(Module &fs_mod, FuncId fs_fn,
       }
       TypeId eff_pt = (pm.interp_fn && pm.interp_val_ty.valid()) ? pm.interp_val_ty : pt;
       if (!prod_sems.count(pm.semantic)) {
-        ValueId def_v = (eff_pt == fs_mod.ty_f4()) ? fs_mod.c_f4(0.0f, 0.0f, 0.0f, 1.0f)
-                                                   : fs_mod.c_zero(eff_pt);
-        if (pm.interp_fn && pm.interp_val_ty.valid()) {
-          synth_missing_interp_uses(fs_mod.funcs[fs_fn.id], pv, def_v);
-        } else if (!pm.interp_fn) {
-          replace_value_uses(fs_mod.funcs[fs_fn.id], pv, def_v);
+        if (pm.interp_fn) {
+          synth_missing_interp_uses(fs_mod, fs_mod.funcs[fs_fn.id], pv);
         } else {
-          goto keep_param;
+          ValueId def_v = (eff_pt == fs_mod.ty_f4()) ? fs_mod.c_f4(0.0f, 0.0f, 0.0f, 1.0f)
+                                                     : fs_mod.c_zero(eff_pt);
+          replace_value_uses(fs_mod.funcs[fs_fn.id], pv, def_v);
         }
         changed = true;
         res.fs_synth_ins++;
@@ -310,7 +322,6 @@ bool link_fs_params(Module &fs_mod, FuncId fs_fn,
       fs_needed[pm.semantic] = FsNeed{eff_pt, pm.type_name};
       res.has_user_varyings = true;
     }
-keep_param:
     kept_ptypes.push_back(pt);
     kept_pvals.push_back(pv);
     kept_pmetas.push_back(std::move(pm));
@@ -356,7 +367,7 @@ bool link_vs_outputs(Module &vs_mod, FuncId vs_fn,
         om.type_name = nit->second.type_name;
         vs_changed = true;
         res.vs_coerced_outs++;
-      } else if (om.type_name != nit->second.type_name) {
+      } else if (want_ty.valid() && om.type_name != nit->second.type_name) {
         om.type_name = nit->second.type_name;
         vs_changed = true;
       }
