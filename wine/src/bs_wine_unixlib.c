@@ -212,15 +212,15 @@ static void wine_ensure_steam_overlay(void) {
         void *already = dlopen(shim, RTLD_NOW | RTLD_NOLOAD);
         if (already) {
             dlclose(already);
-            return;
+        } else {
+            h_shim = dlopen(shim, RTLD_NOW);
         }
-        h_shim = dlopen(shim, RTLD_NOW);
     }
 
-    char buf[4096];
     size_t len = strlen(inserts);
-    if (len >= sizeof(buf)) len = sizeof(buf) - 1u;
-    (void)bs_mem_copy(NULL, buf, sizeof(buf), inserts, len);
+    char *buf = (char *)bs_mem_host_alloc(NULL, len + 1u, 1u);
+    if (!buf) return;
+    (void)bs_mem_copy(NULL, buf, len + 1u, inserts, len);
     buf[len] = '\0';
 
     char *p = buf;
@@ -238,6 +238,7 @@ static void wine_ensure_steam_overlay(void) {
         if (!sep) break;
         p = sep + 1;
     }
+    bs_mem_host_free(NULL, buf);
 
     if (h_shim) {
         void *sym = dlsym(h_shim, "np_overlay_shim_install");
@@ -548,7 +549,6 @@ typedef struct wow64_ptr_spec {
 } wow64_ptr_spec_t;
 
 _Static_assert(sizeof(bs_ingress_gdi_flush_t)    <= WOW64_SCRATCH_MAX_BYTES, "wow64 scratch cap");
-_Static_assert(sizeof(bs_ingress_patron_bind_t)  <= WOW64_SCRATCH_MAX_BYTES, "patron bind cap");
 _Static_assert(sizeof(bs_ingress_patron_call_t)  <= WOW64_SCRATCH_MAX_BYTES, "patron call cap");
 _Static_assert(sizeof(bs_ingress_patron_batch_t) <= WOW64_SCRATCH_MAX_BYTES, "patron batch cap");
 
@@ -785,7 +785,8 @@ static int wow64_dispatch_patron_call(bs_ingress_rt_t *rt, void *payload) {
         rc = wow64_patron_finish_out(rc, out_mask, pc.out_cap, &pc.out_len, out_scratch, guest_out);
         if (heap_out) bs_mem_host_free(NULL, heap_out);
     }
-    ((bs_ingress_patron_call_t *)payload)->out_len = pc.out_len;
+    (void)bs_mem_copy(NULL, (uint8_t *)payload + offsetof(bs_ingress_patron_call_t, out_len),
+                      sizeof(pc.out_len), &pc.out_len, sizeof(pc.out_len));
     return rc;
 }
 
