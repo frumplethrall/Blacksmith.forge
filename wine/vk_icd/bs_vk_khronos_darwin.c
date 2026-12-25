@@ -183,7 +183,8 @@ static int br_op_patron_call(const bs_vk_borrowed_backend_v1_t *b, void *args) {
 
 static int br_op_core_wait_idle(const bs_vk_borrowed_backend_v1_t *b, void *args) {
     const bs_ingress_wait_idle_t *a = (const bs_ingress_wait_idle_t *)args;
-    if (b->wait_idle) b->wait_idle(b->ctx, a ? a->timeout_ms : 5000u);
+    if (!b->wait_idle) return BS_INGRESS_ERR_INVALID;
+    b->wait_idle(b->ctx, a ? a->timeout_ms : 5000u);
     return BS_INGRESS_OK;
 }
 

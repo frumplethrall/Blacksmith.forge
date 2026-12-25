@@ -133,7 +133,7 @@ int bs_vk_wsi_extmem_dup_nt(uint64_t nt_handle, const void *sec_attr, uint32_t a
     if (out_dup) *out_dup = 0ull;
     return 0;
 }
-int bs_vk_wsi_extmem_same_nt(uint64_t a, uint64_t b) { return (a != 0ull && a == b) ? 1 : 0; }
+int bs_vk_wsi_extmem_same_nt(uint64_t a, uint64_t b) { (void)a; (void)b; return 0; }
 void bs_vk_wsi_extmem_close_nt(uint64_t nt_handle) { (void)nt_handle; }
 void bs_vk_wsi_extmem_free(bs_vk_wsi_extmem_t *em, uint32_t res_handle) { (void)em; (void)res_handle; }
 

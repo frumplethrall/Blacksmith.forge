@@ -53,8 +53,12 @@ void bs_vk_rmutex_init(bs_vk_rmutex_t *m) {
     pthread_mutexattr_t attr;
     if (pthread_mutexattr_init(&attr) == 0) {
         (void)pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-        (void)pthread_mutex_init((pthread_mutex_t *)(void *)m, &attr);
+        if (pthread_mutex_init((pthread_mutex_t *)(void *)m, &attr) != 0) {
+            (void)pthread_mutex_init((pthread_mutex_t *)(void *)m, NULL);
+        }
         (void)pthread_mutexattr_destroy(&attr);
+    } else {
+        (void)pthread_mutex_init((pthread_mutex_t *)(void *)m, NULL);
     }
 }
 
