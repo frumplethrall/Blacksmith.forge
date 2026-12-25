@@ -802,7 +802,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory mem, 
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
     }
-    uint64_t limit = m->aligned_size ? m->aligned_size : m->byte_size;
+    uint64_t limit = m->byte_size ? m->byte_size : m->aligned_size;
+    if (m->aligned_size && m->aligned_size < limit) limit = m->aligned_size;
     if ((uint64_t)offset >= limit ||
         (size != VK_WHOLE_SIZE && (uint64_t)size > limit - (uint64_t)offset)) {
         *ppData = NULL;
