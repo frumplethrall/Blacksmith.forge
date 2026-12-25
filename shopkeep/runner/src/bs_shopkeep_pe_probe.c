@@ -345,3 +345,89 @@ const char *bs_shopkeep_pe_arch_str(bs_pe_arch_t arch) {
     uint32_t idx = ((uint32_t)arch < 5u) ? (uint32_t)arch : 0u;
     return kPeArchNames[idx];
 }
+
+#define BS_PE_RT_ICON        3u
+#define BS_PE_RT_GROUP_ICON  14u
+#define BS_PE_MAX_RSRC_ENTS  512u
+#define BS_PE_MAX_ICON_ENTS  64u
+#define BS_PE_MAX_ICON_BLOB  (4u * 1024u * 1024u)
+#define BS_PE_MAX_ICO_BYTES  (8u * 1024u * 1024u)
+
+typedef struct pe_icon_slot {
+    uint8_t  w, h, cc, is_png;
+    uint16_t planes, bpp;
+    uint32_t area, blob_sz;
+    int64_t  blob_off;
+} pe_icon_slot_t;
+
+static void pe_wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+}
+
+static void pe_wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16u) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24u) & 0xFFu);
+}
+
+static int pe_rsrc_find_id(bs_os_file_t *f, int64_t file_size, int64_t rsrc_off,
+                           uint32_t dir_rel, uint32_t want_id, uint32_t *out_sub) {
+    int64_t base = rsrc_off + (int64_t)dir_rel;
+    if (base < 0 || base + 16 > file_size) return 0;
+    uint8_t dhdr[16];
+    if (pe_read_at(f, base, dhdr, sizeof(dhdr)) != sizeof(dhdr)) return 0;
+    uint32_t total = (uint32_t)pe_rd16(dhdr + 12u) + (uint32_t)pe_rd16(dhdr + 14u);
+    if (total > BS_PE_MAX_RSRC_ENTS) total = BS_PE_MAX_RSRC_ENTS;
+    for (uint32_t i = 0u; i < total; i++) {
+        int64_t eoff = base + 16 + (int64_t)i * 8;
+        if (eoff + 8 > file_size) break;
+        uint8_t ent[8];
+        if (pe_read_at(f, eoff, ent, sizeof(ent)) != sizeof(ent)) break;
+        uint32_t nid = pe_rd32(ent);
+        if ((nid & 0x80000000u) == 0u && nid == want_id) {
+            *out_sub = pe_rd32(ent + 4u);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pe_rsrc_first_leaf(bs_os_file_t *f, const pe_parsed_hdr_t *h, int64_t rsrc_off,
+                              uint32_t sub, uint32_t depth, int64_t *out_off, uint32_t *out_sz) {
+    if (depth >= 4u) return 0;
+    if ((sub & 0x80000000u) != 0u) {
+        int64_t base = rsrc_off + (int64_t)(sub & 0x7FFFFFFFu);
+        if (base < 0 || base + 16 > h->file_size) return 0;
+        uint8_t dhdr[16];
+        if (pe_read_at(f, base, dhdr, sizeof(dhdr)) != sizeof(dhdr)) return 0;
+        uint32_t total = (uint32_t)pe_rd16(dhdr + 12u) + (uint32_t)pe_rd16(dhdr + 14u);
+        if (total > BS_PE_MAX_RSRC_ENTS) total = BS_PE_MAX_RSRC_ENTS;
+        for (uint32_t i = 0u; i < total; i++) {
+            int64_t eoff = base + 16 + (int64_t)i * 8;
+            if (eoff + 8 > h->file_size) break;
+            uint8_t ent[8];
+            if (pe_read_at(f, eoff, ent, sizeof(ent)) != sizeof(ent)) break;
+            if (pe_rsrc_first_leaf(f, h, rsrc_off, pe_rd32(ent + 4u),
+                                   depth + 1u, out_off, out_sz)) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    int64_t loff = rsrc_off + (int64_t)sub;
+    if (loff < 0 || loff + 8 > h->file_size) return 0;
+    uint8_t leaf[8];
+    if (pe_read_at(f, loff, leaf, sizeof(leaf)) != sizeof(leaf)) return 0;
+    uint32_t data_rva = pe_rd32(leaf), data_sz = pe_rd32(leaf + 4u);
+    int64_t foff = 0;
+    if (data_sz == 0u || data_sz > BS_PE_MAX_ICON_BLOB ||
+        !pe_rva_to_off(data_rva, h->secs, h->nsec, &foff) ||
+        foff < 0 || foff + (int64_t)data_sz > h->file_size) {
+        return 0;
+    }
+    *out_off = foff;
+    *out_sz  = data_sz;
+    return 1;
+}
