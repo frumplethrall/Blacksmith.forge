@@ -140,47 +140,15 @@ public func bs_win_post_app_stop() {
     }
 }
 
-private func loadBestAppIconImage(atPath path: String) -> NSImage? {
-    guard let src = NSImage(contentsOfFile: path) else { return nil }
-    var bestRep: NSBitmapImageRep?
-    var bestArea = 0
-    var bestBpp = 0
-    for rep in src.representations {
-        guard let bmp = rep as? NSBitmapImageRep else { continue }
-        let area = bmp.pixelsWide * bmp.pixelsHigh
-        if area > bestArea || (area == bestArea && bmp.bitsPerPixel > bestBpp) {
-            bestArea = area
-            bestBpp = bmp.bitsPerPixel
-            bestRep = bmp
-        }
-    }
-    if let bestRep, bestRep.pixelsWide > 0, bestRep.pixelsHigh > 0 {
-        let img = NSImage(size: NSSize(width: CGFloat(bestRep.pixelsWide),
-                                       height: CGFloat(bestRep.pixelsHigh)))
-        img.addRepresentation(bestRep)
-        return img
-    }
-    return src.representations.isEmpty ? nil : src
-}
-
-private func resolveDefaultGameIconPath() -> String? {
-    if let env = bs_os_getenv("BLACKSMITH_GAME_ICON_PATH"), env[0] != 0 {
-        return String(cString: env)
-    }
-    if let bid = Bundle.main.bundleIdentifier, bid.hasPrefix("com.blacksmith.game.") {
-        if let icns = Bundle.main.path(forResource: "AppIcon", ofType: "icns") { return icns }
-        if let ico = Bundle.main.path(forResource: "AppIcon", ofType: "ico") { return ico }
-    }
-    return nil
-}
-
 private func applyAppIconOnMain(_ path: String, force: Bool) -> Bool {
     let app = NSApplication.shared
     let assocKey = UnsafeRawPointer(bitPattern: 0x4253_4943)!
     if !force && objc_getAssociatedObject(app, assocKey) != nil {
         return true
     }
-    guard let img = loadBestAppIconImage(atPath: path) else { return false }
+    guard let img = NSImage(contentsOfFile: path), img.size.width > 0.0, img.size.height > 0.0 else {
+        return false
+    }
     app.applicationIconImage = img
     app.dockTile.display()
     objc_setAssociatedObject(app, assocKey, path as NSString, .OBJC_ASSOCIATION_COPY_NONATOMIC)
@@ -191,8 +159,8 @@ private func applyAppIconOnMain(_ path: String, force: Bool) -> Bool {
 public func bs_win_activate_regular_app() {
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
-    if let path = resolveDefaultGameIconPath() {
-        _ = applyAppIconOnMain(path, force: false)
+    if let env = bs_os_getenv("BLACKSMITH_GAME_ICON_PATH"), env[0] != 0 {
+        _ = applyAppIconOnMain(String(cString: env), force: false)
     }
 }
 
