@@ -549,3 +549,18 @@ VKAPI_ATTR void VKAPI_CALL vkDebugReportMessageEXT(
     }
     VK_TRACE("vkDebugReportMessageEXT flags=0x%x [%s] %s", (unsigned)flags, pfx, msg);
 }
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t *pPropertyCount,
+                                                                  VkLayerProperties *pProperties) {
+    (void)pProperties;
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    *pPropertyCount = 0u;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceLayerProperties(VkPhysicalDevice p, uint32_t *n,
+                                                                VkLayerProperties *props) {
+    (void)p; (void)props;
+    if (n) *n = 0u;
+    return VK_SUCCESS;
+}
