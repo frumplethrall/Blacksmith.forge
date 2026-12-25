@@ -21,13 +21,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BS_DRV_MAX_HWNDS 64u
+#define BS_DRV_MAX_HWNDS 256u
 
 typedef struct bs_drv_hwnd_slot {
     uint32_t in_use;
+    uint32_t gen;
     HWND     hwnd;
     uint32_t surface_id;
     uint32_t surface_refs;
+    uint32_t destroyed;
+    uint32_t has_pos;
     uint32_t width;
     uint32_t height;
     uint32_t surf_w;
@@ -43,6 +46,7 @@ struct bs_window_surface {
     struct window_surface header;
     uint32_t              surface_id;
     uint32_t              is_overlay;
+    uint32_t              slot_gen;
 };
 
 typedef struct bs_drv_bridge_state {
@@ -57,6 +61,7 @@ typedef struct bs_drv_bridge_state {
     FILE                             *trace_fp;
     int                               win_mode_cached;
     uint32_t                          win_mode;
+    uint32_t                          next_gen;
     bs_drv_hwnd_slot_t                slots[BS_DRV_MAX_HWNDS];
 } bs_drv_bridge_state_t;
 
@@ -210,7 +215,19 @@ static int ingress_call(uint32_t op, void *args) {
 static bs_drv_hwnd_slot_t *find_hwnd_locked(HWND hwnd) {
     if (!hwnd) return NULL;
     for (uint32_t i = 0u; i < BS_DRV_MAX_HWNDS; i++) {
-        if (g_bridge.slots[i].in_use && g_bridge.slots[i].hwnd == hwnd) {
+        if (g_bridge.slots[i].in_use && !g_bridge.slots[i].destroyed &&
+            g_bridge.slots[i].hwnd == hwnd) {
+            return &g_bridge.slots[i];
+        }
+    }
+    return NULL;
+}
+
+static bs_drv_hwnd_slot_t *find_hwnd_by_gen_locked(HWND hwnd, uint32_t gen) {
+    if (!hwnd || gen == 0u) return NULL;
+    for (uint32_t i = 0u; i < BS_DRV_MAX_HWNDS; i++) {
+        if (g_bridge.slots[i].in_use && g_bridge.slots[i].hwnd == hwnd &&
+            g_bridge.slots[i].gen == gen) {
             return &g_bridge.slots[i];
         }
     }
@@ -220,15 +237,23 @@ static bs_drv_hwnd_slot_t *find_hwnd_locked(HWND hwnd) {
 static bs_drv_hwnd_slot_t *find_or_alloc_hwnd_locked(HWND hwnd) {
     bs_drv_hwnd_slot_t *s = find_hwnd_locked(hwnd);
     if (s) return s;
+    bs_drv_hwnd_slot_t *reclaim = NULL;
     for (uint32_t i = 0u; i < BS_DRV_MAX_HWNDS; i++) {
-        if (!g_bridge.slots[i].in_use) {
-            (void)bs_mem_zero(NULL, &g_bridge.slots[i], sizeof(g_bridge.slots[i]));
-            g_bridge.slots[i].in_use = 1u;
-            g_bridge.slots[i].hwnd   = hwnd;
-            return &g_bridge.slots[i];
+        if (!g_bridge.slots[i].in_use) { s = &g_bridge.slots[i]; break; }
+        if (!reclaim && !g_bridge.slots[i].destroyed &&
+            g_bridge.slots[i].surface_id == 0u && g_bridge.slots[i].surface_refs == 0u) {
+            reclaim = &g_bridge.slots[i];
         }
     }
-    return NULL;
+    if (!s) s = reclaim;
+    if (!s) return NULL;
+    (void)bs_mem_zero(NULL, s, sizeof(*s));
+    uint32_t gen = ++g_bridge.next_gen;
+    if (gen == 0u) gen = ++g_bridge.next_gen;
+    s->in_use = 1u;
+    s->gen    = gen;
+    s->hwnd   = hwnd;
+    return s;
 }
 
 static void utf16_to_utf8(LPCWSTR src, char *dst, size_t dst_cap) {
@@ -344,20 +369,27 @@ static BOOL bs_surface_flush(struct window_surface *window_surface, const RECT *
 static void bs_surface_destroy(struct window_surface *window_surface) {
     if (!window_surface) return;
     struct bs_window_surface *ws = (struct bs_window_surface *)window_surface;
+    if (ws->surface_id == 0u) return;
     uint32_t destroy_sid = 0u;
     uint32_t destroy_ovl = 0u;
 
     pthread_mutex_lock(&g_bridge.lock);
-    bs_drv_hwnd_slot_t *s = find_hwnd_locked(window_surface->hwnd);
+    bs_drv_hwnd_slot_t *s = ws->slot_gen
+                                ? find_hwnd_by_gen_locked(window_surface->hwnd, ws->slot_gen)
+                                : find_hwnd_locked(window_surface->hwnd);
     if (s && s->surface_id == ws->surface_id) {
         if (s->surface_refs > 0u) s->surface_refs--;
         if (s->surface_refs == 0u) {
             destroy_sid = s->surface_id;
             destroy_ovl = s->is_overlay;
-            s->surface_id = 0u;
-            s->is_overlay = 0u;
-            s->surf_w = 0u;
-            s->surf_h = 0u;
+            if (s->destroyed) {
+                (void)bs_mem_zero(NULL, s, sizeof(*s));
+            } else {
+                s->surface_id = 0u;
+                s->is_overlay = 0u;
+                s->surf_w = 0u;
+                s->surf_h = 0u;
+            }
         }
     }
     pthread_mutex_unlock(&g_bridge.lock);
@@ -617,7 +649,8 @@ int bs_drv_gdi_has_active_surfaces(void) {
     int count = 0;
     pthread_mutex_lock(&g_bridge.lock);
     for (uint32_t i = 0u; i < BS_DRV_MAX_HWNDS; i++) {
-        if (g_bridge.slots[i].in_use && g_bridge.slots[i].surface_id != 0u) {
+        if (g_bridge.slots[i].in_use && !g_bridge.slots[i].destroyed &&
+            g_bridge.slots[i].surface_id != 0u) {
             count = 1;
             break;
         }
