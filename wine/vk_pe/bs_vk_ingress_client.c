@@ -101,9 +101,14 @@ struct bs_vk_client {
     bs_chunk_slot_t       chunks[BS_CLI_MAX_CHUNKS];
 };
 
-static uint32_t align_up_u32(uint32_t v, uint32_t a) {
-    if (a <= 1u) return v;
-    return (v + (a - 1u)) & ~(a - 1u);
+static int align_up_u32_checked(uint32_t v, uint32_t a, uint32_t *out) {
+    if (!out) return 0;
+    if (a <= 1u) { *out = v; return 1; }
+    if ((a & (a - 1u)) != 0u) return 0;
+    uint32_t mask = a - 1u;
+    if (v > UINT32_MAX - mask) return 0;
+    *out = (v + mask) & ~mask;
+    return 1;
 }
 
 static int cli_fl_init(cli_freelist_t *fl, uint32_t base, uint32_t size) {
@@ -175,14 +180,15 @@ static void cli_fl_coalesce(cli_freelist_t *fl, uint32_t idx) {
 
 static int cli_fl_alloc(cli_freelist_t *fl, uint32_t bytes, uint32_t align,
                         uint32_t *out_pool_off, uint32_t *out_node_idx) {
-    uint32_t asz = align_up_u32(bytes, align);
-    if (asz > fl->size) return 0;
+    uint32_t asz = 0u;
+    if (bytes == 0u || !align_up_u32_checked(bytes, align, &asz) || asz > fl->size) return 0;
     for (uint32_t i = 0u; i < fl->high_water; i++) {
         bs_fl_node_t *n = &fl->nodes[i];
         if (n->state != 1u || n->length < asz) continue;
-        uint32_t aligned_off = align_up_u32(n->offset, align);
+        uint32_t aligned_off = 0u;
+        if (!align_up_u32_checked(n->offset, align, &aligned_off)) continue;
         uint32_t pad = aligned_off - n->offset;
-        if (pad + asz > n->length) continue;
+        if (pad > n->length || asz > n->length - pad) continue;
 
         uint32_t rem = n->length - (pad + asz);
         if (rem >= 64u) {
@@ -414,9 +420,10 @@ static bs_vk_client_t *cli_init_from_transport(void *t_ctx, const bs_vk_transpor
 
     /* Partition UMA pool: 10% persistent, 10% OOO sync-pinned scratch,
      * 40% GPU staging ring, 40% fixed-size command chunks. */
-    uint32_t pers_sz = align_up_u32((cli->uma_bytes / 100u) * 10u, 4096u);
-    uint32_t sync_sz = align_up_u32((cli->uma_bytes / 100u) * 10u, 4096u);
-    uint32_t stg_sz  = align_up_u32((cli->uma_bytes / 100u) * 40u, 4096u);
+    uint32_t pers_sz = 0u, sync_sz = 0u, stg_sz = 0u;
+    (void)align_up_u32_checked((cli->uma_bytes / 100u) * 10u, 4096u, &pers_sz);
+    (void)align_up_u32_checked((cli->uma_bytes / 100u) * 10u, 4096u, &sync_sz);
+    (void)align_up_u32_checked((cli->uma_bytes / 100u) * 40u, 4096u, &stg_sz);
     uint32_t used_sz = pers_sz + sync_sz + stg_sz;
     uint32_t rem_sz  = (cli->uma_bytes > used_sz) ? (cli->uma_bytes - used_sz) : 0u;
 
@@ -765,11 +772,20 @@ static void *cli_alloc_staging_ring_locked(bs_vk_client_t *cli, uint32_t bytes, 
                                            uint32_t align, uint64_t retire_frame,
                                            bs_vk_bulk_ref_t *out_ref, uint64_t *out_pin,
                                            uint32_t *out_fail_reason) {
-    uint32_t tail_a   = align_up_u32(cli->stg_tail, align);
-    uint32_t wrap_pad = (tail_a + asz > cli->stg_size) ? (cli->stg_size - cli->stg_tail) : (tail_a - cli->stg_tail);
-    uint32_t off      = (tail_a + asz > cli->stg_size) ? 0u : tail_a;
-    uint32_t need     = wrap_pad + asz;
-    if (cli->stg_used + need > cli->stg_size) {
+    uint32_t tail_a = 0u;
+    if (!align_up_u32_checked(cli->stg_tail, align, &tail_a)) {
+        *out_fail_reason = 2u;
+        return NULL;
+    }
+    int      wrap     = (tail_a > cli->stg_size || asz > cli->stg_size - tail_a);
+    uint32_t wrap_pad = wrap ? (cli->stg_size - cli->stg_tail) : (tail_a - cli->stg_tail);
+    uint32_t off      = wrap ? 0u : tail_a;
+    if (wrap_pad > cli->stg_size || asz > cli->stg_size - wrap_pad) {
+        *out_fail_reason = 2u;
+        return NULL;
+    }
+    uint32_t need = wrap_pad + asz;
+    if (need > cli->stg_size - cli->stg_used) {
         *out_fail_reason = 2u; /* ring bytes full */
         return NULL;
     }
@@ -824,7 +840,11 @@ static void *cli_alloc_staging_impl(bs_vk_client_t *cli, uint32_t bytes, uint32_
     if (out_pin) *out_pin = 0ull;
     if (!cli || !cli->uma_base || bytes == 0u || !out_ref) return NULL;
     if (align < 16u) align = 16u;
-    uint32_t asz = align_up_u32(bytes, 16u);
+    uint32_t asz = 0u;
+    if ((align & (align - 1u)) != 0u || !align_up_u32_checked(bytes, 16u, &asz)) {
+        cli_emit_staging_oom(cli, bytes, 1u);
+        return NULL;
+    }
     if (asz > cli->stg_size && (!out_pin || retire_frame != 0ull || asz > cli->sync_fl.size)) {
         cli_emit_staging_oom(cli, bytes, 1u);
         return NULL;
@@ -921,6 +941,7 @@ void *bs_vk_client_alloc_persistent(bs_vk_client_t *cli, uint32_t bytes, uint32_
                                     bs_vk_bulk_ref_t *out_ref) {
     if (!cli || !cli->uma_base || bytes == 0u || !out_ref) return NULL;
     if (align < 16u) align = 16u;
+    if ((align & (align - 1u)) != 0u) return NULL;
 
     bs_vk_rmutex_lock(&cli->uma_mtx);
     for (int pass = 0; pass < 2; pass++) {
@@ -983,9 +1004,14 @@ void bs_vk_client_retire_chunk(bs_vk_client_t *cli, const bs_vk_uma_chunk_t *chu
                                uint64_t retire_frame) {
     if (!cli || !chunk || chunk->chunk_id >= cli->chunk_count) return;
     bs_vk_rmutex_lock(&cli->uma_mtx);
-    if (cli->chunks[chunk->chunk_id].state != 2u) cli->retired_chunks++;
-    cli->chunks[chunk->chunk_id].state        = 2u;
-    cli->chunks[chunk->chunk_id].retire_frame = retire_frame;
+    bs_chunk_slot_t *slot = &cli->chunks[chunk->chunk_id];
+    if (slot->state == 1u) {
+        cli->retired_chunks++;
+        slot->state        = 2u;
+        slot->retire_frame = retire_frame;
+    } else if (slot->state == 2u && retire_frame > slot->retire_frame) {
+        slot->retire_frame = retire_frame;
+    }
     bs_vk_rmutex_unlock(&cli->uma_mtx);
 }
 
