@@ -1348,8 +1348,7 @@ private final class WindowBox: @unchecked Sendable {
     func setBaseTitle(_ title: String) { onMainDeferredIfAlive { $0.view?.baseTitle = title; $0.view?.updateWindowTitle() } }
 
     func setupOnMain(width: UInt32, height: UInt32, targetDisplay: UInt32, title: String, disableRawMouse: Bool) -> Bool {
-        _ = NSApplication.shared
-        NSApp.setActivationPolicy(.regular)
+        bs_win_activate_regular_app()
 
         let frame = computeInitialFrame(width: width, height: height, targetDisplay: targetDisplay)
         let initTitle = "\(title) [Click to capture | Ctrl+Cmd+F fullscreen]"
@@ -1626,7 +1625,7 @@ private final class WindowBox: @unchecked Sendable {
         guard shouldSchedule else { return }
         onMainDeferredIfAlive { box in
             guard let w = box.window else { return }
-            NSApp.setActivationPolicy(.regular)
+            bs_win_activate_regular_app()
             NSApp.activate(ignoringOtherApps: true); w.makeKeyAndOrderFront(nil)
         }
         bs_win_run_main_loop_entry { [weak self] in

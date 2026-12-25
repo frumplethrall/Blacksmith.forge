@@ -245,8 +245,7 @@ private final class SurfaceWindowBox: @unchecked Sendable {
     func onResignKey() { view?.clearButtonMask() }
 
     func setupOnMain(x: Int32, y: Int32, w: UInt32, h: UInt32, visible: Bool, title: String) -> Bool {
-        _ = NSApplication.shared
-        NSApp.setActivationPolicy(.regular)
+        bs_win_activate_regular_app()
 
         var contentRect = swDesktopToAppKitContent(x: x, y: y, w: w, h: h)
         if x == 0 && y == 0, let sc = NSScreen.screens.first ?? NSScreen.main {
@@ -437,7 +436,7 @@ private final class SurfaceWindowBox: @unchecked Sendable {
             let frame = win.frameRect(forContentRect: content)
             win.setFrame(frame, display: true)
             if visible {
-                NSApp.setActivationPolicy(.regular)
+                bs_win_activate_regular_app()
                 NSApp.activate(ignoringOtherApps: true)
                 win.makeKeyAndOrderFront(nil)
             } else {
@@ -628,8 +627,7 @@ private final class SurfaceAppLoopBox: @unchecked Sendable {
             if runNow { self.pending = false }
             bs_lock_unlock(self.lk)
             guard runNow else { return }
-            _ = NSApplication.shared
-            NSApp.setActivationPolicy(.regular)
+            bs_win_activate_regular_app()
             NSApp.activate(ignoringOtherApps: true)
             if !NSApp.isRunning {
                 self.ownsAppLoop = true
