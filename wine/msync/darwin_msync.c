@@ -14,8 +14,6 @@
 #include <os/os_sync_wait_on_address.h>
 #include <stdatomic.h>
 #include <stddef.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -66,7 +64,7 @@ typedef struct darwin_msync_node {
 _Static_assert(sizeof(darwin_msync_node_t) == 16, "node must be 16 bytes");
 
 typedef struct darwin_msync_header {
-    _Alignas(4096) uint32_t magic;
+    _Alignas(4096) _Atomic uint32_t magic;
     uint32_t         version;
     uint32_t         slot_cap;
     uint32_t         waiter_cap;
@@ -107,6 +105,24 @@ uint64_t darwin_msync_spurious_wakes(const darwin_msync_t *ctx) {
 
 static uint64_t now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static uint64_t compute_deadline_ns(uint64_t timeout_ns, int *out_has_deadline) {
+    if (timeout_ns == DMSYNC_TIMEOUT_INFINITE) {
+        *out_has_deadline = 0;
+        return 0ull;
+    }
+    if (timeout_ns == 0u) {
+        *out_has_deadline = 1;
+        return 0ull;
+    }
+    uint64_t now = now_ns();
+    if (timeout_ns >= UINT64_MAX - now) {
+        *out_has_deadline = 0;
+        return 0ull;
+    }
+    *out_has_deadline = 1;
+    return now + timeout_ns;
 }
 
 static void cpu_yield(void) {
@@ -332,7 +348,7 @@ darwin_msync_t *darwin_msync_create_from_fd(int fd) {
     shm->hdr.node_bump   = 1u;
     atomic_store_explicit(&shm->hdr.alloc_lock, 0u, memory_order_release);
     atomic_store_explicit(&shm->hdr.pool_lock,  0u, memory_order_release);
-    shm->hdr.magic       = DMSYNC_MAGIC;
+    atomic_store_explicit(&shm->hdr.magic, DMSYNC_MAGIC, memory_order_release);
 
     darwin_msync_t *ctx = (darwin_msync_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*ctx));
     if (!ctx) {
@@ -353,8 +369,11 @@ darwin_msync_t *darwin_msync_attach_fd(int fd) {
     if (mem == MAP_FAILED) return NULL;
 
     darwin_msync_shm_t *shm = (darwin_msync_shm_t *)mem;
-    if (shm->hdr.magic != DMSYNC_MAGIC || shm->hdr.version != DMSYNC_VERSION ||
-        shm->hdr.slot_cap != DMSYNC_SLOT_CAP) {
+    if (atomic_load_explicit(&shm->hdr.magic, memory_order_acquire) != DMSYNC_MAGIC ||
+        shm->hdr.version != DMSYNC_VERSION ||
+        shm->hdr.slot_cap != DMSYNC_SLOT_CAP ||
+        shm->hdr.waiter_cap != DMSYNC_WAITER_CAP ||
+        shm->hdr.node_cap != DMSYNC_NODE_CAP) {
         munmap(mem, sz);
         return NULL;
     }
@@ -727,8 +746,11 @@ int darwin_msync_abandon_mutex(darwin_msync_t *ctx, uint32_t slot, uint32_t dead
     uint32_t target_seq  = 0u;
     int      did_abandon = 0;
 
+    int rc = DMSYNC_OK;
     mlock_acquire(&s->lock);
-    if (s->type == DMSYNC_TYPE_MUTEX && s->val > 0u && s->aux == dead_tid) {
+    if (s->type != DMSYNC_TYPE_MUTEX) {
+        rc = DMSYNC_INVALID;
+    } else if (s->val > 0u && s->aux == dead_tid) {
         s->val      = 0u;
         s->aux      = 0u;
         s->flags   |= 1u; /* abandoned */
@@ -746,7 +768,7 @@ int darwin_msync_abandon_mutex(darwin_msync_t *ctx, uint32_t slot, uint32_t dead
         }
         if (has_mw) wake_all_multi_waiters(ctx->shm, s, target_seq);
     }
-    return DMSYNC_OK;
+    return rc;
 }
 
 /* ============================================================================
@@ -830,11 +852,11 @@ static int wait_single_fast(darwin_msync_t *ctx, uint32_t caller_tid, uint32_t s
     darwin_msync_slot_t *s = get_slot(ctx, slot);
     if (!s) return DMSYNC_INVALID;
 
-    int has_deadline = (timeout_ns != DMSYNC_TIMEOUT_INFINITE);
-    uint64_t deadline = (has_deadline && timeout_ns > 0u) ? (now_ns() + timeout_ns) : 0ull;
+    int has_deadline = 0;
+    uint64_t deadline = compute_deadline_ns(timeout_ns, &has_deadline);
 
     mlock_acquire(&s->lock);
-    if (s->type == DMSYNC_TYPE_NONE) {
+    if (s->type == DMSYNC_TYPE_NONE || (s->type == DMSYNC_TYPE_MUTEX && caller_tid == 0u)) {
         mlock_release(&s->lock);
         return DMSYNC_INVALID;
     }
@@ -902,14 +924,14 @@ static int wait_any_multi(darwin_msync_t *ctx, uint32_t caller_tid,
         all_slots[count] = alert_slot;
     }
 
-    int has_deadline = (timeout_ns != DMSYNC_TIMEOUT_INFINITE);
-    uint64_t deadline = (has_deadline && timeout_ns > 0u) ? (now_ns() + timeout_ns) : 0ull;
+    int has_deadline = 0;
+    uint64_t deadline = compute_deadline_ns(timeout_ns, &has_deadline);
 
     /* Fast poll pass before touching the multi-waiter pool */
     for (uint32_t i = 0u; i < total; i++) {
         darwin_msync_slot_t *s = &shm->slots[all_slots[i]];
         mlock_acquire(&s->lock);
-        if (s->type == DMSYNC_TYPE_NONE) {
+        if (s->type == DMSYNC_TYPE_NONE || (s->type == DMSYNC_TYPE_MUTEX && caller_tid == 0u)) {
             mlock_release(&s->lock);
             return DMSYNC_INVALID;
         }
@@ -1076,7 +1098,7 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
     for (uint32_t i = 0u; i < count; i++) {
         darwin_msync_slot_t *s = &shm->slots[sorted[i]];
         mlock_acquire(&s->lock);
-        if (s->type == DMSYNC_TYPE_NONE) {
+        if (s->type == DMSYNC_TYPE_NONE || (s->type == DMSYNC_TYPE_MUTEX && caller_tid == 0u)) {
             mlock_release(&s->lock);
             return DMSYNC_INVALID;
         }
@@ -1095,8 +1117,8 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
         mlock_release(&as->lock);
     }
 
-    int has_deadline = (timeout_ns != DMSYNC_TIMEOUT_INFINITE);
-    uint64_t deadline = (has_deadline && timeout_ns > 0u) ? (now_ns() + timeout_ns) : 0ull;
+    int has_deadline = 0;
+    uint64_t deadline = compute_deadline_ns(timeout_ns, &has_deadline);
 
     for (;;) {
         /* Check alert slot first if alertable */
