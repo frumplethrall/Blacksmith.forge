@@ -309,6 +309,48 @@ static int read_1bpp_mask(HDC hdc, HBITMAP hbm_mask, uint32_t w, uint32_t rows,
     return 1;
 }
 
+static int drv_decode_color_cursor(HDC hdc, const ICONINFO *ii, uint32_t w, uint32_t h,
+                                   uint8_t *rgba_out, uint8_t *mask_bits, size_t mask_cap) {
+    BITMAPINFO bi;
+    (void)bs_mem_zero(NULL, &bi, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth       = (LONG)w;
+    bi.bmiHeader.biHeight      = -(LONG)h;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    size_t byte_len = (size_t)w * (size_t)h * 4u;
+    uint8_t *bgra = (uint8_t *)bs_mem_host_calloc(NULL, 1u, byte_len);
+    if (!bgra) return 0;
+    int ok = (NtGdiGetDIBitsInternal(hdc, ii->hbmColor, 0, h, bgra, &bi, DIB_RGB_COLORS, 0, 0) > 0);
+    if (!ok) { bs_mem_host_free(NULL, bgra); return 0; }
+
+    int has_alpha = 0;
+    uint32_t npix = w * h;
+    for (uint32_t i = 0u; i < npix; i++) {
+        if (bgra[i * 4u + 3u] != 0u) { has_alpha = 1; break; }
+    }
+    uint32_t mstride = 0u;
+    int has_mask = (!has_alpha && ii->hbmMask)
+                       ? read_1bpp_mask(hdc, ii->hbmMask, w, h, mask_bits, mask_cap, &mstride) : 0;
+    for (uint32_t y = 0u; y < h; y++) {
+        const uint8_t *mrow = has_mask ? (mask_bits + (size_t)y * (size_t)mstride) : NULL;
+        for (uint32_t x = 0u; x < w; x++) {
+            uint32_t idx = (y * w + x) * 4u;
+            uint8_t r = bgra[idx + 2u], g = bgra[idx + 1u], b = bgra[idx + 0u], a = bgra[idx + 3u];
+            if (!has_alpha) {
+                uint32_t and_bit = mrow ? ((mrow[x >> 3u] & (0x80u >> (x & 7u))) ? 1u : 0u) : 1u;
+                a = (and_bit == 0u || (r | g | b) != 0u) ? 255u : 0u;
+            }
+            rgba_out[idx + 0u] = r; rgba_out[idx + 1u] = g;
+            rgba_out[idx + 2u] = b; rgba_out[idx + 3u] = a;
+        }
+    }
+    bs_mem_host_free(NULL, bgra);
+    return 1;
+}
+
 void bs_drv_set_cursor(HWND hwnd, HCURSOR handle) {
     (void)hwnd;
 
@@ -350,52 +392,7 @@ void bs_drv_set_cursor(HWND hwnd, HCURSOR handle) {
             int decoded = 0;
 
             if (ii.hbmColor) {
-                BITMAPINFO bi;
-                (void)bs_mem_zero(NULL, &bi, sizeof(bi));
-                bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
-                bi.bmiHeader.biWidth       = (LONG)w;
-                bi.bmiHeader.biHeight      = -(LONG)h;
-                bi.bmiHeader.biPlanes      = 1;
-                bi.bmiHeader.biBitCount    = 32;
-                bi.bmiHeader.biCompression = BI_RGB;
-
-                uint8_t bgra[BS_DRV_CURSOR_MAX_PIXELS * 4u];
-                (void)bs_mem_zero(NULL, bgra, (uint64_t)w * (uint64_t)h * 4u);
-                if (NtGdiGetDIBitsInternal(hdc, ii.hbmColor, 0, h, bgra, &bi, DIB_RGB_COLORS, 0, 0) > 0) {
-                    int has_alpha = 0;
-                    uint32_t npix = w * h;
-                    for (uint32_t i = 0u; i < npix; i++) {
-                        if (bgra[i * 4u + 3u] != 0u) { has_alpha = 1; break; }
-                    }
-                    uint32_t mstride = 0u;
-                    int has_mask = 0;
-                    if (!has_alpha && ii.hbmMask) {
-                        has_mask = read_1bpp_mask(hdc, ii.hbmMask, w, h, mask_bits, sizeof(mask_bits), &mstride);
-                    }
-                    for (uint32_t y = 0u; y < h; y++) {
-                        const uint8_t *mrow = has_mask ? (mask_bits + (size_t)y * (size_t)mstride) : NULL;
-                        for (uint32_t x = 0u; x < w; x++) {
-                            uint32_t idx = (y * w + x) * 4u;
-                            uint8_t r = bgra[idx + 2u];
-                            uint8_t g = bgra[idx + 1u];
-                            uint8_t b = bgra[idx + 0u];
-                            uint8_t a = bgra[idx + 3u];
-                            if (!has_alpha) {
-                                if (mrow) {
-                                    uint32_t and_bit = (mrow[x >> 3u] & (0x80u >> (x & 7u))) ? 1u : 0u;
-                                    a = (and_bit == 0u || (r | g | b) != 0u) ? 255u : 0u;
-                                } else {
-                                    a = ((r | g | b) != 0u) ? 255u : 0u;
-                                }
-                            }
-                            rgba_out[idx + 0u] = r;
-                            rgba_out[idx + 1u] = g;
-                            rgba_out[idx + 2u] = b;
-                            rgba_out[idx + 3u] = a;
-                        }
-                    }
-                    decoded = 1;
-                }
+                decoded = drv_decode_color_cursor(hdc, &ii, w, h, rgba_out, mask_bits, sizeof(mask_bits));
             } else if (ii.hbmMask) {
                 uint32_t mstride = 0u;
                 if (read_1bpp_mask(hdc, ii.hbmMask, w, h * 2u, mask_bits, sizeof(mask_bits), &mstride)) {
