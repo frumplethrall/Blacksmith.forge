@@ -97,10 +97,7 @@ static void sh_ptr_q_clear(sh_ptr_q_t *q, sh_item_free_fn_t free_fn) {
 static void sh_ptr_q_destroy(sh_ptr_q_t *q, sh_item_free_fn_t free_fn) {
     sh_ptr_q_clear(q, free_fn);
     bs_mem_host_free(NULL, q->items);
-    q->items = NULL;
-    q->cap   = 0u;
-    q->head  = 0u;
-    q->count = 0u;
+    *q = (sh_ptr_q_t){ 0 };
 }
 
 static int sh_ptr_vec_push(sh_ptr_vec_t *v, void *item) {
@@ -131,9 +128,7 @@ static void sh_ptr_vec_clear(sh_ptr_vec_t *v, sh_item_free_fn_t free_fn) {
 static void sh_ptr_vec_destroy(sh_ptr_vec_t *v, sh_item_free_fn_t free_fn) {
     sh_ptr_vec_clear(v, free_fn);
     bs_mem_host_free(NULL, v->items);
-    v->items = NULL;
-    v->cap   = 0u;
-    v->count = 0u;
+    *v = (sh_ptr_vec_t){ 0 };
 }
 
 /* ============================================================================
@@ -776,24 +771,40 @@ static void sh_boost_compute_pso(core_shader_pool_t *pool, bs_cpso_id cid) {
     }
 }
 
-static void sh_wait_compiled_handle(bs_core_shader_t *sh, const char *label, uint64_t raw_id,
-                                    uint32_t diag_gen,
-                                    int (*is_ready_fn)(const bs_core_shader_t *, uint64_t),
-                                    int (*is_failed_fn)(const bs_core_shader_t *, uint64_t)) {
+static int sh_wait_pair_step(bs_core_shader_t *sh, uint64_t *io_raw, uint32_t *io_slot,
+                             uint32_t *io_gen, uint64_t *io_alt,
+                             int (*is_ready_fn)(const bs_core_shader_t *, uint64_t),
+                             int (*is_failed_fn)(const bs_core_shader_t *, uint64_t)) {
+    if ((*io_raw != 0ull && is_ready_fn(sh, *io_raw)) || (*io_alt != 0ull && is_ready_fn(sh, *io_alt))) return 1;
+    if (*io_alt != 0ull && is_failed_fn(sh, *io_alt)) {
+        *io_alt = 0ull;
+        if (*io_raw != 0ull && !is_failed_fn(sh, *io_raw)) sh_boost_render_pso(sh->pool, (bs_pso_id){ *io_raw });
+    }
+    if (*io_raw != 0ull && is_failed_fn(sh, *io_raw)) {
+        if (*io_alt == 0ull) return 1;
+        *io_raw = *io_alt; *io_alt = 0ull;
+        *io_slot = CORE_SH_ID_SLOT(*io_raw); *io_gen = CORE_SH_ID_PSO_GEN(*io_raw);
+    }
+    return (*io_raw == 0ull && *io_alt == 0ull) ? 1 : 0;
+}
+
+static void sh_wait_compiled_handles(bs_core_shader_t *sh, const char *label, uint64_t raw_id,
+                                     uint32_t diag_gen, uint64_t alt_raw,
+                                     int (*is_ready_fn)(const bs_core_shader_t *, uint64_t),
+                                     int (*is_failed_fn)(const bs_core_shader_t *, uint64_t)) {
     if (!sh || !sh->pool || !sh->pool->compiled_ring) return;
-    if (is_failed_fn(sh, raw_id)) return;
+    uint32_t slot = CORE_SH_ID_SLOT(raw_id), gen = diag_gen;
+    if (sh_wait_pair_step(sh, &raw_id, &slot, &gen, &alt_raw, is_ready_fn, is_failed_fn)) return;
     core_shader_pool_t *pool = sh->pool;
     core_shader_ring_t *ring = pool->compiled_ring;
     double t0_ms = core_sync_mono_ms(), idle_t0_ms = 0.0;
     uint32_t log_stage = 0u;
-    uint32_t slot = CORE_SH_ID_SLOT(raw_id), gen = diag_gen;
-    while (!is_ready_fn(sh, raw_id) && !is_failed_fn(sh, raw_id) &&
-           !__atomic_load_n(&sh->stop_requested, __ATOMIC_ACQUIRE)) {
+    while (!__atomic_load_n(&sh->stop_requested, __ATOMIC_ACQUIRE) &&
+           !sh_wait_pair_step(sh, &raw_id, &slot, &gen, &alt_raw, is_ready_fn, is_failed_fn)) {
         uint64_t seq = core_shader_ring_progress_seq(ring);
-        if (is_failed_fn(sh, raw_id)) break;
         if (core_shader_pool_vt_drain_compiled(sh) == 0u) {
             sh_pool_drop_orphans(pool);
-            if (is_failed_fn(sh, raw_id)) break;
+            if (sh_wait_pair_step(sh, &raw_id, &slot, &gen, &alt_raw, is_ready_fn, is_failed_fn)) break;
             uint32_t inf = __atomic_load_n(&pool->compile_inflight, __ATOMIC_ACQUIRE);
             double now_ms = core_sync_mono_ms();
             if (inf == 0u) {
@@ -834,26 +845,18 @@ static void sh_wait_compiled_handle(bs_core_shader_t *sh, const char *label, uin
     }
 }
 
-static int sh_wait_pso_ready(const bs_core_shader_t *sh, uint64_t raw) {
-    return core_shader_slots_vt_is_pso_ready(sh, (bs_pso_id){ raw });
-}
-static int sh_wait_pso_failed(const bs_core_shader_t *sh, uint64_t raw) {
-    return core_shader_slots_is_pso_failed(sh->slots, (bs_pso_id){ raw });
-}
-static int sh_wait_cpso_ready(const bs_core_shader_t *sh, uint64_t raw) {
-    return core_shader_slots_vt_is_cpso_ready(sh, (bs_cpso_id){ raw });
-}
-static int sh_wait_cpso_failed(const bs_core_shader_t *sh, uint64_t raw) {
-    return core_shader_slots_is_cpso_failed(sh->slots, (bs_cpso_id){ raw });
-}
+static int sh_wait_pso_ready(const bs_core_shader_t *sh, uint64_t r)   { return core_shader_slots_vt_is_pso_ready(sh, (bs_pso_id){ r }); }
+static int sh_wait_pso_failed(const bs_core_shader_t *sh, uint64_t r)  { return core_shader_slots_is_pso_failed(sh->slots, (bs_pso_id){ r }); }
+static int sh_wait_cpso_ready(const bs_core_shader_t *sh, uint64_t r)  { return core_shader_slots_vt_is_cpso_ready(sh, (bs_cpso_id){ r }); }
+static int sh_wait_cpso_failed(const bs_core_shader_t *sh, uint64_t r) { return core_shader_slots_is_cpso_failed(sh->slots, (bs_cpso_id){ r }); }
 
 id<MTLRenderPipelineState> NS_RETURNS_RETAINED core_shader_wait_pso(bs_core_shader_t *sh, bs_pso_id pid) {
     if (!sh || !sh->slots || !BS_PSO_ID_IS_VALID(pid) || core_shader_slots_is_pso_failed(sh->slots, pid)) {
         return nil;
     }
     sh_boost_render_pso(sh->pool, pid);
-    sh_wait_compiled_handle(sh, __func__, pid.raw, CORE_SH_ID_PSO_GEN(pid.raw),
-                            sh_wait_pso_ready, sh_wait_pso_failed);
+    sh_wait_compiled_handles(sh, __func__, pid.raw, CORE_SH_ID_PSO_GEN(pid.raw), 0ull,
+                             sh_wait_pso_ready, sh_wait_pso_failed);
     return core_shader_copy_pso(sh, pid);
 }
 
@@ -862,8 +865,8 @@ id<MTLComputePipelineState> NS_RETURNS_RETAINED core_shader_wait_cpso(bs_core_sh
         return nil;
     }
     sh_boost_compute_pso(sh->pool, cid);
-    sh_wait_compiled_handle(sh, __func__, cid.raw, CORE_SH_ID_GEN(cid.raw),
-                            sh_wait_cpso_ready, sh_wait_cpso_failed);
+    sh_wait_compiled_handles(sh, __func__, cid.raw, CORE_SH_ID_GEN(cid.raw), 0ull,
+                             sh_wait_cpso_ready, sh_wait_cpso_failed);
     return core_shader_copy_cpso(sh, cid);
 }
 
