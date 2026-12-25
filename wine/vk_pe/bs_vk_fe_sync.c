@@ -607,12 +607,27 @@ static VkResult vk_sync_dispatch_submit_now(VkDevice dev, uint64_t sn,
     if (err != VK_SUCCESS) return err;
     if (sc > 0u && sigs) {
         uint64_t target_fn = 0ull;
-        (void)bs_vk_fe_sync_commit_submit(dev, 1u, 0ull, &target_fn);
+        uint64_t committed = bs_vk_fe_sync_commit_submit(dev, 1u, 0ull, &target_fn);
+        if (committed == 0ull && target_fn == 0ull) return VK_ERROR_DEVICE_LOST;
         for (uint32_t i = 0u; i < sc; i++) {
             vk_sem_enqueue_gpu_signal(dev, sigs[i].sem, sigs[i].val, target_fn);
         }
     }
     return VK_SUCCESS;
+}
+
+static int vk_sigs_unblock_earlier_locked(const vk_sync_dev_state_t *st, uint32_t limit,
+                                          const vk_pend_sem_op_t *sigs, uint32_t sc) {
+    if (!st || !sigs || sc == 0u) return 0;
+    for (uint32_t j = 0u; j < limit; j++) {
+        const vk_pend_submit_t *p = &st->pend_subs[j];
+        for (uint32_t w = 0u; w < p->wait_cnt; w++) {
+            for (uint32_t s = 0u; s < sc; s++) {
+                if (sigs[s].sem == p->waits[w].sem && sigs[s].val >= p->waits[w].val) return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static int vk_submit_waits_ready_locked(const vk_pend_sem_op_t *waits, uint32_t wc, uint64_t dw) {
@@ -651,6 +666,7 @@ static int vk_sync_pop_ready_locked(vk_sync_dev_state_t *st, uint64_t dw, vk_pen
                 if (st->pend_subs[j].sn == e->wait_batch_sn) { ready = 0; break; }
             }
         } else {
+            if (i > 0u && !vk_sigs_unblock_earlier_locked(st, i, e->sigs, e->sig_cnt)) continue;
             ready = vk_submit_waits_ready_locked(e->waits, e->wait_cnt, dw);
         }
         if (ready) {
@@ -728,23 +744,32 @@ static VkResult vk_submit_one_nonblocking(VkDevice dev, vk_sync_dev_state_t *st,
     if (wc > 0u && !waits) return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (wc > 0u) (void)vk_submit_extract_tl_ops(sub, 1, waits, wc);
 
+    vk_pend_sem_op_t *sigs = (sc <= 16u) ? s_stack
+        : (vk_pend_sem_op_t *)bs_mem_host_alloc(NULL, (uint64_t)sc * sizeof(vk_pend_sem_op_t), 16u);
+    if (sc > 0u && !sigs) {
+        if (waits && waits != w_stack) bs_mem_host_free(NULL, waits);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (sc > 0u) (void)vk_submit_extract_tl_ops(sub, 0, sigs, sc);
+
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(dev);
     uint64_t dw = (wc > 0u && cli) ? bs_vk_client_done_frame(cli) : 0ull;
     int ready = 1;
-    if (wc > 0u && st) {
+    if (st) {
         bs_vk_mutex_lock(&st->sem_lock);
-        ready = vk_submit_waits_ready_locked(waits, wc, dw);
+        if (st->pend_sub_cnt > 0u && !vk_sigs_unblock_earlier_locked(st, st->pend_sub_cnt, sigs, sc)) {
+            ready = 0;
+        } else if (wc > 0u) {
+            ready = vk_submit_waits_ready_locked(waits, wc, dw);
+        }
         bs_vk_mutex_unlock(&st->sem_lock);
     }
     if (waits && waits != w_stack) bs_mem_host_free(NULL, waits);
     if (!ready && st) {
+        if (sigs && sigs != s_stack) bs_mem_host_free(NULL, sigs);
         *io_deferred = 1;
         return vk_submit_defer_one(st, sn, sub, wc, sc, fo);
     }
-    vk_pend_sem_op_t *sigs = (sc <= 16u) ? s_stack
-        : (vk_pend_sem_op_t *)bs_mem_host_alloc(NULL, (uint64_t)sc * sizeof(vk_pend_sem_op_t), 16u);
-    if (sc > 0u && !sigs) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (sc > 0u) (void)vk_submit_extract_tl_ops(sub, 0, sigs, sc);
     VkResult err = vk_sync_dispatch_submit_now(dev, sn, sub->commandBufferCount, sub->pCommandBuffers,
                                                sigs, sc, fo);
     if (sigs && sigs != s_stack) bs_mem_host_free(NULL, sigs);
