@@ -634,7 +634,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyPrivateDataSlot(VkDevice device, VkPrivateDa
 VKAPI_ATTR VkResult VKAPI_CALL vkSetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle,
                                                 VkPrivateDataSlot privateDataSlot, uint64_t data) {
     vk_priv_dev_state_t *st = vk_priv_state(device);
-    if (!st) return VK_SUCCESS;
+    if (!st) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint64_t slot = (uint64_t)(uintptr_t)privateDataSlot;
     bs_vk_mutex_lock(&st->lock);
     uint32_t idx = 0u;
