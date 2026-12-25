@@ -283,31 +283,29 @@ VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(VkDevice d, const VkBu
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(VkDevice d, const VkBufferViewCreateInfo *ci,
                                                   const VkAllocationCallbacks *a, VkBufferView *v) {
     (void)a;
-    if (!v || !ci) return VK_SUCCESS;
+    if (v) *v = VK_NULL_HANDLE;
+    if (!v || !ci) return VK_ERROR_INITIALIZATION_FAILED;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(d);
-    if (!cli) return VK_ERROR_INITIALIZATION_FAILED;
     vk_buf_obj_t *buf = (vk_buf_obj_t *)(uintptr_t)ci->buffer;
+    if (!cli || !buf) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t vid = bs_vk_fe_alloc_id(d, VK_ALLOC_ID_TEX);
     if (vid == 0u) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     uint32_t off = (uint32_t)ci->offset;
     uint32_t rng = (ci->range == VK_WHOLE_SIZE || ci->range == 0u)
-                     ? ((buf && buf->byte_size > off) ? (buf->byte_size - off) : 4u)
+                     ? ((buf->byte_size > off) ? (buf->byte_size - off) : 4u)
                      : (uint32_t)ci->range;
-    if (buf) {
-        vk_create_bufview_pkt_t pkt;
-        bs_mem_zero(NULL, &pkt, sizeof(pkt));
-        pkt.tex_slot     = vid;
-        pkt.tex_gen      = 1u;
-        pkt.buf_slot     = buf->handle.slot;
-        pkt.buf_gen      = buf->handle.gen;
-        pkt.byte_offset  = off;
-        pkt.pixel_format = (uint32_t)ci->format;
-        pkt.reserved     = rng;
-        if (bs_vk_client_send_pkt(cli, VK_KIND_CREATE_BUFVIEW, &pkt, (uint32_t)sizeof(pkt)) != BS_VK_CLI_OK) {
-            bs_vk_client_send_destroy_res(cli, 1u, vid, 1u);
-            *v = VK_NULL_HANDLE;
-            return VK_ERROR_DEVICE_LOST;
-        }
+    vk_create_bufview_pkt_t pkt;
+    bs_mem_zero(NULL, &pkt, sizeof(pkt));
+    pkt.tex_slot     = vid;
+    pkt.tex_gen      = 1u;
+    pkt.buf_slot     = buf->handle.slot;
+    pkt.buf_gen      = buf->handle.gen;
+    pkt.byte_offset  = off;
+    pkt.pixel_format = (uint32_t)ci->format;
+    pkt.reserved     = rng;
+    if (bs_vk_client_send_pkt(cli, VK_KIND_CREATE_BUFVIEW, &pkt, (uint32_t)sizeof(pkt)) != BS_VK_CLI_OK) {
+        bs_vk_client_send_destroy_res(cli, 1u, vid, 1u);
+        return VK_ERROR_DEVICE_LOST;
     }
     *v = (VkBufferView)(uintptr_t)vid;
     return VK_SUCCESS;
@@ -338,8 +336,8 @@ static void vk_res_reclaim_vm_retired(VkDevice device, int drain_all) {
     vk_res_dev_state_t *ds = vk_res_dev(device);
     bs_vk_client_t *cli    = bs_vk_fe_dev_cli(device);
     if (!ds || !cli) return;
-    if (drain_all) bs_vk_client_wait_idle(cli, 5000u);
-    uint64_t done_fn = drain_all ? UINT64_MAX : bs_vk_client_done_frame(cli);
+    int drained = (drain_all && bs_vk_client_wait_idle(cli, 5000u) == BS_VK_CLI_OK) ? 1 : 0;
+    uint64_t done_fn = drained ? UINT64_MAX : bs_vk_client_done_frame(cli);
 
     vk_vm_retire_entry_t batch[32];
     for (;;) {
@@ -348,7 +346,7 @@ static void vk_res_reclaim_vm_retired(VkDevice device, int drain_all) {
         uint32_t keep = 0u;
         for (uint32_t i = 0u; i < ds->vm_ret_cnt; i++) {
             vk_vm_retire_entry_t e = ds->vm_ret[i];
-            if ((drain_all || e.retire_frame <= done_fn) && bn < 32u) {
+            if ((drained || e.retire_frame <= done_fn) && bn < 32u) {
                 batch[bn++] = e;
                 ds->vm_ret_bytes = (ds->vm_ret_bytes > e.byte_size)
                                        ? (ds->vm_ret_bytes - e.byte_size) : 0ull;
@@ -400,8 +398,9 @@ static void vk_res_enqueue_vm_retire(VkDevice device, void *ptr, uint64_t byte_s
     bs_vk_mutex_unlock(&ds->vm_ret_mtx);
 
     if (!queued) {
-        bs_vk_client_wait_idle(cli, 5000u);
-        bs_mem_host_vm_free(NULL, ptr, byte_size);
+        if (bs_vk_client_wait_idle(cli, 5000u) == BS_VK_CLI_OK) {
+            bs_mem_host_vm_free(NULL, ptr, byte_size);
+        }
     }
 }
 
@@ -441,8 +440,7 @@ static int vk_mem_init_shared_uma(VkDevice device, vk_mem_obj_t *m) {
     void *ptr = bs_vk_client_map_mem_uma(cli, m->mem_id, &actual_sz);
     if (!ptr) {
         vk_mem_send_destroy(cli, m->mem_id, m->mem_gen);
-        if (guest_vm) {
-            bs_vk_client_wait_idle(cli, 5000u);
+        if (guest_vm && bs_vk_client_wait_idle(cli, 5000u) == BS_VK_CLI_OK) {
             bs_mem_host_vm_free(NULL, guest_vm, guest_vm_sz);
         }
         return 0;
@@ -526,6 +524,8 @@ static vk_extmem_rec_t *vk_extmem_find_locked(vk_res_inst_state_t *is, uint32_t 
     return NULL;
 }
 
+static void vk_mem_release_ext_rec(VkDevice d, vk_extmem_rec_t *rec);
+
 static VkResult vk_mem_alloc_import_win32(VkDevice device, const bs_vk_wsi_win32_mem_pnext_t *w32,
                                           VkDeviceMemory *pMem) {
     vk_res_inst_state_t *is = vk_res_inst(device);
@@ -542,9 +542,7 @@ static VkResult vk_mem_alloc_import_win32(VkDevice device, const bs_vk_wsi_win32
 
     vk_mem_obj_t *m = (vk_mem_obj_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*m));
     if (!m) {
-        bs_vk_mutex_lock(&is->ext_mtx);
-        if (rec->refcount > 0u) rec->refcount--;
-        bs_vk_mutex_unlock(&is->ext_mtx);
+        vk_mem_release_ext_rec(device, rec);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     m->dev           = device;
