@@ -30,12 +30,12 @@ typedef struct bs_wine_dispatch_args {
 /* Sealed Unix-side in-process ingress entry point exported by bs_forge_ingress.so
  * for native Wine Unix drivers (e.g. wineblacksmith.so via dlsym). Lazily starts
  * the shared bs_ingress_rt_t if not yet running, or reuses the live runtime. */
-typedef int (*bs_wine_unix_dispatch_fn_t)(uint32_t op, void *args, uint32_t default_windowed);
-typedef uint32_t (*bs_wine_hw_input_sink_fn_t)(const void *cmds, uint32_t count);
-typedef void (*bs_wine_set_hw_input_sink_fn_t)(bs_wine_hw_input_sink_fn_t sink);
-typedef void (*bs_wine_cmd_wake_fn_t)(void);
-typedef void (*bs_wine_set_cmd_wake_cb_fn_t)(bs_wine_cmd_wake_fn_t cb);
-typedef int  (*bs_wine_has_dedicated_waiter_fn_t)(void);
+typedef bs_ingress_unix_dispatch_fn_t      bs_wine_unix_dispatch_fn_t;
+typedef bs_ingress_hw_input_sink_fn_t      bs_wine_hw_input_sink_fn_t;
+typedef bs_ingress_set_hw_input_sink_fn_t  bs_wine_set_hw_input_sink_fn_t;
+typedef bs_ingress_cmd_wake_fn_t           bs_wine_cmd_wake_fn_t;
+typedef bs_ingress_set_cmd_wake_cb_fn_t    bs_wine_set_cmd_wake_cb_fn_t;
+typedef bs_ingress_has_dedicated_waiter_fn_t bs_wine_has_dedicated_waiter_fn_t;
 
 int  bs_wine_unixlib_ensure_and_dispatch(uint32_t op, void *args, uint32_t default_windowed);
 void bs_wine_unixlib_set_hw_input_sink(bs_wine_hw_input_sink_fn_t sink);
