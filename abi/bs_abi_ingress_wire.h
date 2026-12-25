@@ -242,6 +242,30 @@ _Static_assert(sizeof(bs_ingress_gdi_create_t) == 288u, "bs_ingress_gdi_create_t
 _Static_assert(sizeof(bs_ingress_gdi_resize_t) == 16u, "bs_ingress_gdi_resize_t ABI size");
 _Static_assert(sizeof(bs_ingress_gdi_flush_t) == 48u, "bs_ingress_gdi_flush_t ABI size");
 
+typedef struct bs_ingress_gdi_title {
+    uint32_t surface_id;
+    uint32_t reserved;
+    char     title[256];
+} bs_ingress_gdi_title_t;
+
+typedef struct bs_ingress_gdi_frame {
+    uint32_t surface_id;
+    int32_t  x;
+    int32_t  y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t visible;
+} bs_ingress_gdi_frame_t;
+
+typedef struct bs_ingress_gdi_destroy {
+    uint32_t surface_id;
+    uint32_t reserved;
+} bs_ingress_gdi_destroy_t;
+
+_Static_assert(sizeof(bs_ingress_gdi_title_t) == 264u, "bs_ingress_gdi_title_t ABI size");
+_Static_assert(sizeof(bs_ingress_gdi_frame_t) == 24u, "bs_ingress_gdi_frame_t ABI size");
+_Static_assert(sizeof(bs_ingress_gdi_destroy_t) == 8u, "bs_ingress_gdi_destroy_t ABI size");
+
 typedef struct bs_ingress_uma_info {
     uint64_t out_base_ptr;
     uint32_t out_byte_size;

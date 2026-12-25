@@ -82,26 +82,6 @@ typedef struct bs_ingress_gdi_blit {
     uint32_t const_alpha;    /* 0..255 */
 } bs_ingress_gdi_blit_t;
 
-typedef struct bs_ingress_gdi_title {
-    uint32_t surface_id;
-    uint32_t reserved;
-    char     title[256];
-} bs_ingress_gdi_title_t;
-
-typedef struct bs_ingress_gdi_frame {
-    uint32_t surface_id;
-    int32_t  x;
-    int32_t  y;
-    uint32_t width;
-    uint32_t height;
-    uint32_t visible;
-} bs_ingress_gdi_frame_t;
-
-typedef struct bs_ingress_gdi_destroy {
-    uint32_t surface_id;
-    uint32_t reserved;
-} bs_ingress_gdi_destroy_t;
-
 typedef struct bs_ingress_gdi_info {
     uint32_t surface_id;
     uint32_t out_hwnd;
