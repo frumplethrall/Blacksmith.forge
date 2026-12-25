@@ -1497,39 +1497,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkTransitionImageLayout(VkDevice device, uint32_t
 }
 
 /* Real Vulkan 1.4 Push Descriptors (VK_KHR_push_descriptor) */
-static void vk_push_desc_measure(uint32_t wc, const VkWriteDescriptorSet *writes,
-                                 uint32_t *out_writes, uint32_t *out_iub) {
-    uint32_t tw = 0u, ti = 0u;
-    for (uint32_t i = 0u; i < wc; i++) {
-        const VkWriteDescriptorSet *w = &writes[i];
-        if (w->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
-            const VkWriteDescriptorSetInlineUniformBlock *wiub =
-                (const VkWriteDescriptorSetInlineUniformBlock *)bs_vk_fe_find_pnext_const(
-                    w->pNext, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
-            if (wiub && wiub->pData && wiub->dataSize > 0u) {
-                tw++;
-                ti += (wiub->dataSize + 7u) & ~7u;
-            }
-        } else {
-            tw += (w->descriptorCount ? w->descriptorCount : 1u);
-        }
-    }
-    *out_writes = tw;
-    *out_iub    = ti;
-}
-
-static void vk_cmd_push_desc_raw(VkCommandBuffer cb, uint32_t bp_or_stage,
-                                 VkPipelineLayout layout, uint32_t set,
-                                 uint32_t descriptorWriteCount,
-                                 const VkWriteDescriptorSet *pDescriptorWrites) {
-    if (!cb || !pDescriptorWrites || descriptorWriteCount == 0u) return;
-    uint32_t total_writes = 0u, total_iub = 0u;
-    vk_push_desc_measure(descriptorWriteCount, pDescriptorWrites, &total_writes, &total_iub);
-    if (total_writes == 0u) return;
+static void vk_push_desc_emit_batch(VkCommandBuffer cb, uint32_t bp_or_stage,
+                                    VkPipelineLayout layout, uint32_t set,
+                                    const VkWriteDescriptorSet *writes, uint32_t wc,
+                                    uint32_t elem_off, uint32_t total_writes, uint32_t total_iub) {
     uint32_t pkt_sz = ((uint32_t)sizeof(vk_cmd_push_desc_host_t) +
                        total_writes * (uint32_t)sizeof(vk_ds_write_ent_t) +
                        total_iub + 7u) & ~7u;
-    if (pkt_sz > 65500u) return;
     vk_cmd_push_desc_host_t *pc =
         (vk_cmd_push_desc_host_t *)bs_vk_fe_cmd_alloc_pkt(cb, VK_CMD_PUSH_DESC_HOST, pkt_sz);
     if (!pc) return;
@@ -1541,8 +1515,8 @@ static void vk_cmd_push_desc_raw(VkCommandBuffer cb, uint32_t bp_or_stage,
     vk_ds_write_ent_t *ents = (vk_ds_write_ent_t *)(pc + 1);
     uint8_t *iub_dst        = (uint8_t *)(ents + total_writes);
     uint32_t wi = 0u, iub_cur = 0u;
-    for (uint32_t i = 0u; i < descriptorWriteCount; i++) {
-        const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
+    for (uint32_t i = 0u; i < wc; i++) {
+        const VkWriteDescriptorSet *w = &writes[i];
         if (w->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
             const VkWriteDescriptorSetInlineUniformBlock *wiub =
                 (const VkWriteDescriptorSetInlineUniformBlock *)bs_vk_fe_find_pnext_const(
@@ -1561,11 +1535,52 @@ static void vk_cmd_push_desc_raw(VkCommandBuffer cb, uint32_t bp_or_stage,
             }
             continue;
         }
-        uint32_t cnt = w->descriptorCount ? w->descriptorCount : 1u;
-        for (uint32_t j = 0u; j < cnt && wi < total_writes; j++) {
+        uint32_t j0 = (wc == 1u) ? elem_off : 0u;
+        for (uint32_t j = j0; j < w->descriptorCount && wi < total_writes; j++) {
             bs_vk_fe_ds_pack_write_entry(&ents[wi++], w, 0u, j);
         }
     }
+}
+
+static void vk_cmd_push_desc_raw(VkCommandBuffer cb, uint32_t bp_or_stage,
+                                 VkPipelineLayout layout, uint32_t set,
+                                 uint32_t descriptorWriteCount,
+                                 const VkWriteDescriptorSet *pDescriptorWrites) {
+    if (!cb || !pDescriptorWrites || descriptorWriteCount == 0u) return;
+    const uint64_t kMaxPkt = 65500ull;
+    const uint32_t kMaxElems = (uint32_t)((kMaxPkt - sizeof(vk_cmd_push_desc_host_t)) / sizeof(vk_ds_write_ent_t));
+    uint32_t start = 0u, bw = 0u, biub = 0u;
+    for (uint32_t i = 0u; i < descriptorWriteCount; i++) {
+        const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
+        uint32_t aw = 0u, aiub = 0u;
+        if (w->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            const VkWriteDescriptorSetInlineUniformBlock *wiub =
+                (const VkWriteDescriptorSetInlineUniformBlock *)bs_vk_fe_find_pnext_const(
+                    w->pNext, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
+            if (!wiub || !wiub->pData || wiub->dataSize == 0u || wiub->dataSize > 65000u) continue;
+            aw = 1u; aiub = (wiub->dataSize + 7u) & ~7u;
+        } else {
+            aw = w->descriptorCount;
+            if (aw == 0u) continue;
+        }
+        if (aw > kMaxElems) {
+            if (bw > 0u) { vk_push_desc_emit_batch(cb, bp_or_stage, layout, set, &pDescriptorWrites[start], i - start, 0u, bw, biub); bw = 0u; biub = 0u; }
+            for (uint32_t eo = 0u; eo < aw; eo += kMaxElems) {
+                uint32_t ec = (aw - eo < kMaxElems) ? (aw - eo) : kMaxElems;
+                vk_push_desc_emit_batch(cb, bp_or_stage, layout, set, w, 1u, eo, ec, 0u);
+            }
+            start = i + 1u;
+            continue;
+        }
+        uint64_t need = (uint64_t)sizeof(vk_cmd_push_desc_host_t) +
+                        ((uint64_t)bw + (uint64_t)aw) * sizeof(vk_ds_write_ent_t) + (uint64_t)biub + (uint64_t)aiub;
+        if (need + 7ull > kMaxPkt && bw > 0u) {
+            vk_push_desc_emit_batch(cb, bp_or_stage, layout, set, &pDescriptorWrites[start], i - start, 0u, bw, biub);
+            start = i; bw = 0u; biub = 0u;
+        }
+        bw += aw; biub += aiub;
+    }
+    if (bw > 0u) vk_push_desc_emit_batch(cb, bp_or_stage, layout, set, &pDescriptorWrites[start], descriptorWriteCount - start, 0u, bw, biub);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSet(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
