@@ -13,7 +13,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
-#include <string.h>
 
 #include "bs_wine_abi.h"
 #include "bs_bellows_mem_ops.h"
