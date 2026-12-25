@@ -920,6 +920,56 @@ static int wait_single_fast(darwin_msync_t *ctx, uint32_t caller_tid, uint32_t s
     }
 }
 
+typedef struct {
+    const uint32_t *slots;
+    const uint32_t *pgen;
+    const uint32_t *gen;
+    uint32_t tid;
+    uint32_t count;
+    uint32_t total;
+    uint32_t alert_slot;
+} wait_any_view_t;
+
+static int wait_any_register_nodes(darwin_msync_shm_t *shm, const wait_any_view_t *v,
+                                   uint32_t w, uint32_t *nodes, uint32_t *out_reg_cnt,
+                                   int *out_rc, uint32_t *out_idx) {
+    uint32_t reg_cnt = 0u;
+    int won = 0;
+    for (uint32_t i = 0u; i < v->total; i++) {
+        uint32_t sid = v->slots[i];
+        int dup = 0;
+        for (uint32_t p = 0u; p < i; p++) {
+            if (v->slots[p] == sid) { dup = 1; break; }
+        }
+        if (dup) continue;
+        uint32_t nd = alloc_node(shm);
+        if (nd == 0u) { *out_rc = DMSYNC_FULL; won = 1; break; }
+        darwin_msync_slot_t *s = &shm->slots[sid];
+        mlock_acquire(&s->lock);
+        if (s->type == DMSYNC_TYPE_NONE || s->gen != v->gen[i]) {
+            mlock_release(&s->lock);
+            free_node(shm, nd);
+            *out_rc = DMSYNC_INVALID;
+            won = 1;
+            break;
+        }
+        if (slot_is_signaled_locked(s, v->tid, v->pgen[i])) {
+            int is_alert = (v->alert_slot && i == v->count);
+            *out_rc = is_alert ? DMSYNC_ALERTED : slot_acquire_locked(s, v->tid);
+            if (!is_alert) *out_idx = i;
+            mlock_release(&s->lock);
+            free_node(shm, nd);
+            won = 1;
+            break;
+        }
+        attach_node_locked(shm, s, sid, w, nd);
+        mlock_release(&s->lock);
+        nodes[reg_cnt++] = nd;
+    }
+    *out_reg_cnt = reg_cnt;
+    return won;
+}
+
 /* Multi-object / alertable WaitAny using zero-spin shared waiter registration. */
 static int wait_any_multi(darwin_msync_t *ctx, uint32_t caller_tid,
                           uint32_t count, const uint32_t *slots, uint32_t alert_slot,
@@ -975,54 +1025,16 @@ static int wait_any_multi(darwin_msync_t *ctx, uint32_t caller_tid,
     uint32_t final_idx = 0u;
     uint32_t efaults = 0u;
 
+    const wait_any_view_t view = {
+        all_slots, start_pgen, start_gen, caller_tid, count, total, alert_slot
+    };
+
     for (;;) {
         atomic_store_explicit(&shm->waiters[w].woke, 0u, memory_order_release);
 
         /* Register waiter on each unique slot and re-check under slot->lock (zero lost wakeups) */
         uint32_t reg_cnt = 0u;
-        int won = 0;
-        for (uint32_t i = 0u; i < total; i++) {
-            uint32_t sid = all_slots[i];
-            int dup = 0;
-            for (uint32_t p = 0u; p < i; p++) {
-                if (all_slots[p] == sid) { dup = 1; break; }
-            }
-            if (dup) continue;
-
-            uint32_t nd = alloc_node(shm);
-            if (nd == 0u) {
-                final_rc = DMSYNC_FULL;
-                won = 1;
-                break;
-            }
-            darwin_msync_slot_t *s = &shm->slots[sid];
-            mlock_acquire(&s->lock);
-            if (s->type == DMSYNC_TYPE_NONE || s->gen != start_gen[i]) {
-                mlock_release(&s->lock);
-                free_node(shm, nd);
-                final_rc = DMSYNC_INVALID;
-                won = 1;
-                break;
-            }
-            if (slot_is_signaled_locked(s, caller_tid, start_pgen[i])) {
-                if (alert_slot && i == count) {
-                    mlock_release(&s->lock);
-                    free_node(shm, nd);
-                    final_rc = DMSYNC_ALERTED;
-                    won = 1;
-                    break;
-                }
-                final_rc = slot_acquire_locked(s, caller_tid);
-                final_idx = i;
-                mlock_release(&s->lock);
-                free_node(shm, nd);
-                won = 1;
-                break;
-            }
-            attach_node_locked(shm, s, sid, w, nd);
-            mlock_release(&s->lock);
-            nodes[reg_cnt++] = nd;
-        }
+        int won = wait_any_register_nodes(shm, &view, w, nodes, &reg_cnt, &final_rc, &final_idx);
 
         if (won) {
             for (uint32_t r = 0u; r < reg_cnt; r++) {
