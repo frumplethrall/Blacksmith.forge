@@ -188,8 +188,9 @@ static void *vk_inst_alloc_staging_sync(vk_inst_obj_t *inst, uint32_t bytes, uin
 }
 
 static uint64_t vk_ask_sync_commit_ex(vk_dev_obj_t *dev, uint32_t mode, uint32_t arg1,
-                                      uint64_t aux_u64, uint64_t *out_wait_fn) {
+                                      uint64_t aux_u64, uint64_t *out_wait_fn, int *out_ok) {
     if (out_wait_fn) *out_wait_fn = 0ull;
+    if (out_ok) *out_ok = 0;
     if (!dev || !dev->inst) return 0ull;
     vk_ans_sync_pkt_t ans;
     if (!vk_inst_ask_query(dev->inst, VK_ASK_SYNC_COMMIT, mode, arg1, aux_u64,
@@ -198,11 +199,12 @@ static uint64_t vk_ask_sync_commit_ex(vk_dev_obj_t *dev, uint32_t mode, uint32_t
     }
     vk_note_forge_seq(dev->inst, ans.committed_fn);
     if (out_wait_fn) *out_wait_fn = ans.wait_fn;
+    if (out_ok) *out_ok = 1;
     return ans.committed_fn;
 }
 
 static uint64_t vk_ask_sync_commit(vk_dev_obj_t *dev, uint32_t mode, uint32_t arg1, uint64_t *out_wait_fn) {
-    return vk_ask_sync_commit_ex(dev, mode, arg1, 0ull, out_wait_fn);
+    return vk_ask_sync_commit_ex(dev, mode, arg1, 0ull, out_wait_fn, NULL);
 }
 
 static void vk_sync_drain_ex(vk_dev_obj_t *dev, uint32_t force_advance) {
@@ -1660,8 +1662,8 @@ uint64_t bs_vk_fe_dev_next_present_n(VkDevice device) { vk_dev_obj_t *dev = (vk_
 uint64_t bs_vk_fe_dev_present_n(VkDevice device) { vk_dev_obj_t *dev = (vk_dev_obj_t *)device; return dev ? dev->present_n : 0ull; }
 uint64_t bs_vk_fe_dev_live_retire_epoch(VkDevice device, uint64_t lead) { vk_dev_obj_t *dev = (vk_dev_obj_t *)device; return (dev && dev->inst) ? vk_live_retire_epoch(dev->inst, lead) : lead; }
 void bs_vk_fe_sync_drain(VkDevice device) { vk_dev_obj_t *dev = (vk_dev_obj_t *)device; if (dev) vk_sync_drain(dev); }
-uint64_t bs_vk_fe_sync_commit_present(VkDevice device, uint32_t in_flight, uint64_t *out_wait_fn) { return vk_ask_sync_commit_ex((vk_dev_obj_t *)device, 0u, in_flight, 0ull, out_wait_fn); }
-uint64_t bs_vk_fe_sync_commit_submit(VkDevice device, uint32_t force_advance, uint64_t min_seq, uint64_t *out_wait_fn) { return vk_ask_sync_commit_ex((vk_dev_obj_t *)device, 2u, force_advance, min_seq, out_wait_fn); }
+uint64_t bs_vk_fe_sync_commit_present(VkDevice device, uint32_t in_flight, uint64_t *out_wait_fn) { return vk_ask_sync_commit_ex((vk_dev_obj_t *)device, 0u, in_flight, 0ull, out_wait_fn, NULL); }
+int bs_vk_fe_sync_commit_submit(VkDevice device, uint32_t force_advance, uint64_t min_seq, uint64_t *out_wait_fn) { int ok = 0; (void)vk_ask_sync_commit_ex((vk_dev_obj_t *)device, 2u, force_advance, min_seq, out_wait_fn, &ok); return ok; }
 uint64_t bs_vk_fe_dev_last_forge_seq(VkDevice device) { vk_dev_obj_t *dev = (vk_dev_obj_t *)device; return (dev && dev->inst && dev->inst->cli) ? bs_vk_client_last_forge_seq(dev->inst->cli) : 0ull; }
 void bs_vk_fe_dev_note_forge_seq(VkDevice device, uint64_t seq) { vk_dev_obj_t *dev = (vk_dev_obj_t *)device; if (dev && dev->inst) vk_note_forge_seq(dev->inst, seq); }
 

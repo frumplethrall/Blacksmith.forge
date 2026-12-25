@@ -138,7 +138,7 @@ uint64_t         bs_vk_fe_dev_present_n(VkDevice dev);
 uint64_t         bs_vk_fe_dev_live_retire_epoch(VkDevice dev, uint64_t lead);
 void             bs_vk_fe_sync_drain(VkDevice dev);
 uint64_t         bs_vk_fe_sync_commit_present(VkDevice dev, uint32_t in_flight, uint64_t *out_wait_fn);
-uint64_t         bs_vk_fe_sync_commit_submit(VkDevice dev, uint32_t force_advance,
+int              bs_vk_fe_sync_commit_submit(VkDevice dev, uint32_t force_advance,
                                              uint64_t min_seq, uint64_t *out_wait_fn);
 uint64_t         bs_vk_fe_dev_last_forge_seq(VkDevice dev);
 void             bs_vk_fe_dev_note_forge_seq(VkDevice dev, uint64_t seq);

@@ -607,8 +607,7 @@ static VkResult vk_sync_dispatch_submit_now(VkDevice dev, uint64_t sn,
     if (err != VK_SUCCESS) return err;
     if (sc > 0u && sigs) {
         uint64_t target_fn = 0ull;
-        uint64_t committed = bs_vk_fe_sync_commit_submit(dev, 1u, 0ull, &target_fn);
-        if (committed == 0ull && target_fn == 0ull) return VK_ERROR_DEVICE_LOST;
+        if (!bs_vk_fe_sync_commit_submit(dev, 1u, 0ull, &target_fn)) return VK_ERROR_DEVICE_LOST;
         for (uint32_t i = 0u; i < sc; i++) {
             vk_sem_enqueue_gpu_signal(dev, sigs[i].sem, sigs[i].val, target_fn);
         }
