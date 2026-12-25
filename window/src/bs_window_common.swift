@@ -716,8 +716,9 @@ public func bs_win_patron_hotkeys_copy_validated(
     _ src: UnsafePointer<bs_window_patron_hotkey_table_t>?
 ) {
     guard let dst else { return }
-    if let src, src.pointee.size == UInt32(MemoryLayout<bs_window_patron_hotkey_table_t>.size) {
-        dst.pointee = src.pointee
+    let sz = UInt64(MemoryLayout<bs_window_patron_hotkey_table_t>.size)
+    if let src, src.pointee.size == UInt32(sz) {
+        _ = bs_mem_copy(nil, dst, sz, src, sz)
         if dst.pointee.count > UInt32(BS_PATRON_HOTKEY_TABLE_MAX) {
             dst.pointee.count = UInt32(BS_PATRON_HOTKEY_TABLE_MAX)
         }
@@ -739,23 +740,31 @@ public func bs_win_patron_hotkeys_match(
         BS_WINDOW_MOD_OPT.rawValue | BS_WINDOW_MOD_SHIFT.rawValue
     )
     let normMods = mods & modMask
-    var tbl = table.pointee
-    let n = Int(min(tbl.count, UInt32(BS_PATRON_HOTKEY_TABLE_MAX)))
+    let n = Int(min(table.pointee.count, UInt32(BS_PATRON_HOTKEY_TABLE_MAX)))
     if n == 0 { return 0 }
-    return withUnsafeBytes(of: &tbl.entries) { raw -> Int32 in
-        let items = raw.bindMemory(to: bs_patron_hotkey_entry_t.self)
-        let cnt = min(items.count, n)
-        for i in 0..<cnt {
-            let e = items[i]
-            if e.bind.keycode == UInt16(BS_WINDOW_KEYCODE_UNBOUND) { continue }
-            if e.bind.keycode == keycode && (e.bind.modifiers & modMask) == normMods {
-                bs_mem_zero(nil, outEv, UInt64(MemoryLayout<bs_patron_hotkey_event_t>.size))
-                outEv.pointee.size = UInt32(MemoryLayout<bs_patron_hotkey_event_t>.size)
-                outEv.pointee.patron_stem = e.patron_stem
-                outEv.pointee.action_id = e.action_id
-                return 1
-            }
+    guard let entriesOff = MemoryLayout<bs_window_patron_hotkey_table_t>.offset(of: \.entries) else { return 0 }
+    let entriesPtr = UnsafeRawPointer(table).advanced(by: entriesOff)
+        .assumingMemoryBound(to: bs_patron_hotkey_entry_t.self)
+    let stemOff = MemoryLayout<bs_patron_hotkey_entry_t>.offset(of: \.patron_stem) ?? 0
+    let actOff = MemoryLayout<bs_patron_hotkey_entry_t>.offset(of: \.action_id) ?? 0
+    let evStemOff = MemoryLayout<bs_patron_hotkey_event_t>.offset(of: \.patron_stem) ?? 0
+    let evActOff = MemoryLayout<bs_patron_hotkey_event_t>.offset(of: \.action_id) ?? 0
+    for i in 0..<n {
+        let ep = entriesPtr.advanced(by: i)
+        let b = ep.pointee.bind
+        if b.keycode == UInt16(BS_WINDOW_KEYCODE_UNBOUND) { continue }
+        if b.keycode == keycode && (b.modifiers & modMask) == normMods {
+            let evSz = UInt64(MemoryLayout<bs_patron_hotkey_event_t>.size)
+            bs_mem_zero(nil, outEv, evSz)
+            outEv.pointee.size = UInt32(evSz)
+            let rawE = UnsafeRawPointer(ep)
+            let rawEv = UnsafeMutableRawPointer(outEv)
+            _ = bs_mem_copy(nil, rawEv.advanced(by: evStemOff), UInt64(BS_PATRON_HOTKEY_STEM_MAX),
+                            rawE.advanced(by: stemOff), UInt64(BS_PATRON_HOTKEY_STEM_MAX))
+            _ = bs_mem_copy(nil, rawEv.advanced(by: evActOff), UInt64(BS_PATRON_HOTKEY_ACTION_MAX),
+                            rawE.advanced(by: actOff), UInt64(BS_PATRON_HOTKEY_ACTION_MAX))
+            return 1
         }
-        return 0
     }
+    return 0
 }
