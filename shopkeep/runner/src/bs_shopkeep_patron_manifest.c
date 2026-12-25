@@ -9,6 +9,7 @@
 
 #include "bs_bellows_mem_ops.h"
 #include "bs_bellows_os.h"
+#include "bs_shopkeep_hotkeys.h"
 #include "bs_shopkeep_policy.h"
 
 #include <stddef.h>
@@ -754,6 +755,90 @@ int bs_shopkeep_patron_inspect_test(const char *entry_path, bs_patron_test_spec_
     }
     bs_mem_host_free(NULL, buf);
     out->has_test = (out->kind[0] || out->capability[0]) ? 1u : 0u;
+    return BS_PATRON_MANIFEST_OK;
+}
+
+static int pm_is_safe_hotkey_action_id(const char *s) {
+    if (!s || !s[0]) return 0;
+    size_t len = 0u;
+    for (const char *p = s; *p; p++, len++) {
+        char c = *p;
+        int ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        if (!ok || len + 1u >= BS_PATRON_HOTKEY_ACTION_MAX) return 0;
+    }
+    return 1;
+}
+
+static void pm_parse_hotkey_line(bs_patron_hotkey_spec_t *out, const char *line, size_t len) {
+    len = pm_strip_comment_len(line, len);
+    char trimmed[320];
+    pm_trim_slice(line, len, trimmed, sizeof(trimmed));
+    char *eq = strchr(trimmed, '=');
+    if (!eq) return;
+
+    char key[32], lkey[32], val[256];
+    pm_trim_slice(trimmed, (size_t)(eq - trimmed), key, sizeof(key));
+    pm_trim_slice(eq + 1, strlen(eq + 1), val, sizeof(val));
+    pm_lower_copy(lkey, sizeof(lkey), key);
+    if (strcmp(lkey, "hotkey") != 0 || !val[0]) return;
+
+    char *p1 = strchr(val, '|');
+    if (!p1) return;
+    char *p2 = strchr(p1 + 1, '|');
+    if (!p2) return;
+
+    char act_raw[64], action_id[BS_PATRON_HOTKEY_ACTION_MAX];
+    char label[BS_PATRON_HOTKEY_LABEL_MAX], spec[64];
+    pm_trim_slice(val, (size_t)(p1 - val), act_raw, sizeof(act_raw));
+    pm_lower_copy(action_id, sizeof(action_id), act_raw);
+    pm_trim_slice(p1 + 1, (size_t)(p2 - (p1 + 1)), label, sizeof(label));
+    pm_trim_slice(p2 + 1, strlen(p2 + 1), spec, sizeof(spec));
+    if (!pm_is_safe_hotkey_action_id(action_id) || !label[0] || !spec[0]) return;
+
+    bs_window_hotkey_bind_t bind;
+    if (bs_shopkeep_hotkeys_parse_spec(spec, &bind) != BS_HOTKEYS_OK) return;
+
+    for (uint32_t i = 0u; i < out->count; i++) {
+        if (strcmp(out->items[i].action_id, action_id) == 0) {
+            pm_copy_str(out->items[i].label, sizeof(out->items[i].label), label);
+            out->items[i].default_bind = bind;
+            return;
+        }
+    }
+    if (out->count >= BS_PATRON_HOTKEY_MAX_PER) return;
+    bs_patron_hotkey_decl_t *dst = &out->items[out->count++];
+    pm_copy_str(dst->action_id, sizeof(dst->action_id), action_id);
+    pm_copy_str(dst->label, sizeof(dst->label), label);
+    dst->default_bind = bind;
+}
+
+int bs_shopkeep_patron_inspect_hotkeys(const char *entry_path, bs_patron_hotkey_spec_t *out) {
+    if (!entry_path || !entry_path[0] || !out) return BS_PATRON_MANIFEST_ERR_INVALID;
+    (void)bs_mem_zero(NULL, out, sizeof(*out));
+
+    char clean[1024], base[64];
+    if (!pm_clean_path_and_base(entry_path, clean, sizeof(clean), base, sizeof(base))) {
+        return BS_PATRON_MANIFEST_ERR_INVALID;
+    }
+    bs_os_stat_t st;
+    if (bs_os_stat(clean, &st) != 0) return BS_PATRON_MANIFEST_ERR_NOENT;
+    if (!st.is_dir || !pm_has_suffix_ci(base, ".patron")) return BS_PATRON_MANIFEST_OK;
+
+    char conf_path[1024];
+    int n = snprintf(conf_path, sizeof(conf_path), "%s/Contents/Resources/manifest.conf", clean);
+    if (n <= 0 || (size_t)n >= sizeof(conf_path)) return BS_PATRON_MANIFEST_OK;
+
+    size_t len = 0u;
+    char *buf = (char *)bs_os_read_file_alloc(NULL, conf_path, PM_CONF_MAX_BYTES, &len);
+    if (!buf) return BS_PATRON_MANIFEST_OK;
+
+    for (size_t pos = 0u; pos < len;) {
+        size_t start = pos;
+        while (pos < len && buf[pos] != '\n') pos++;
+        pm_parse_hotkey_line(out, buf + start, pos - start);
+        if (pos < len && buf[pos] == '\n') pos++;
+    }
+    bs_mem_host_free(NULL, buf);
     return BS_PATRON_MANIFEST_OK;
 }
 
