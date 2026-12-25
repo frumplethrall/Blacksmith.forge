@@ -224,6 +224,9 @@ void                 core_disp_cb_gate_retain(core_disp_cb_gate_t *gate);
 void                 core_disp_cb_gate_release(core_disp_cb_gate_t *gate);
 void                 core_disp_cb_gate_close(core_disp_cb_gate_t *gate);
 void                 core_disp_flip_init_layers(bs_core_display_t *d);
+void                 core_disp_flip_detach_layer(bs_core_display_t *d);
+int                  core_disp_flip_query_layer_extent(bs_core_display_t *d,
+                                                       uint32_t *out_w, uint32_t *out_h);
 void                 core_disp_flip_teardown(bs_core_display_t *d);
 void                 core_disp_inflight_dec(bs_core_display_t *d);
 void                 core_disp_drain_latest(core_disp_cb_gate_t *gate);

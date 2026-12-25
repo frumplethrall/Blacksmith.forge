@@ -813,7 +813,9 @@ void core_disp_flip_init_layers(bs_core_display_t *d) {
         }
         d->layer_w = (uint32_t)d->metal_layer.drawableSize.width;
         d->layer_h = (uint32_t)d->metal_layer.drawableSize.height;
-        d->present_dispatch_q = dispatch_queue_create("bs.core.mailbox_present", pattr);
+        if (!d->present_dispatch_q) {
+            d->present_dispatch_q = dispatch_queue_create("bs.core.mailbox_present", pattr);
+        }
         if (!d->present_mtl_queue) {
             d->present_mtl_queue = [d->device newCommandQueue];
         }
@@ -832,6 +834,67 @@ void core_disp_flip_init_layers(bs_core_display_t *d) {
             d->present_mtl_queue = [d->device newCommandQueue];
         }
     }
+}
+
+void core_disp_flip_detach_layer(bs_core_display_t *d) {
+    if (!d || !d->cb_gate) return;
+    disp_eject_latest(d);
+    dispatch_queue_t pq = NULL;
+    bs_lock_lock(&d->cb_gate->lock);
+    if (d->present_dispatch_q) { pq = d->present_dispatch_q; dispatch_retain(pq); }
+    bs_lock_unlock(&d->cb_gate->lock);
+    if (pq) {
+        dispatch_sync(pq, ^{});
+        disp_wait_inflight_zero(d, 500u);
+        dispatch_release(pq);
+    }
+    bs_lock_t *qlk = d->cfg.queue_lock ? d->cfg.queue_lock : &d->local_queue_lock;
+    bs_lock_lock(qlk);
+    bs_lock_lock(&d->cb_gate->lock);
+    CAMetalLayer *old_ml = d->metal_layer;
+    d->metal_layer       = nil;
+    d->cfg.metal_layer   = NULL;
+    d->layer_w           = 0u;
+    d->layer_h           = 0u;
+    bs_lock_unlock(&d->cb_gate->lock);
+    if (old_ml) {
+        if (d->queue && [old_ml respondsToSelector:@selector(residencySet)]) {
+            id<MTLResidencySet> lrs = old_ml.residencySet;
+            if (lrs) [d->queue removeResidencySet:lrs];
+        }
+        [old_ml release];
+    }
+    bs_lock_lock(&d->drawable_lock);
+    id<CAMetalDrawable> old_dr = d->cur_drawable;
+    d->cur_drawable = nil;
+    bs_lock_unlock(&d->drawable_lock);
+    [old_dr release];
+    bs_lock_unlock(qlk);
+}
+
+int core_disp_flip_query_layer_extent(bs_core_display_t *d, uint32_t *out_w, uint32_t *out_h) {
+    if (!d || !d->cb_gate || !out_w || !out_h) return 0;
+    *out_w = 0u;
+    *out_h = 0u;
+    CAMetalLayer *ml = nil;
+    bs_lock_lock(&d->cb_gate->lock);
+    if (!d->cb_gate->stopped && d->metal_layer) ml = [d->metal_layer retain];
+    bs_lock_unlock(&d->cb_gate->lock);
+    if (!ml) return 0;
+    CGSize ds = ml.drawableSize;
+    uint32_t w = (ds.width >= 1.0) ? (uint32_t)ds.width : 0u;
+    uint32_t h = (ds.height >= 1.0) ? (uint32_t)ds.height : 0u;
+    if (w == 0u || h == 0u) {
+        CGRect b = ml.bounds;
+        CGFloat sc = (ml.contentsScale > 0.0) ? ml.contentsScale : 1.0;
+        w = (b.size.width * sc >= 1.0) ? (uint32_t)(b.size.width * sc + 0.5) : 0u;
+        h = (b.size.height * sc >= 1.0) ? (uint32_t)(b.size.height * sc + 0.5) : 0u;
+    }
+    [ml release];
+    if (w == 0u || h == 0u) return 0;
+    *out_w = w;
+    *out_h = h;
+    return 1;
 }
 
 void core_disp_flip_teardown(bs_core_display_t *d) {
