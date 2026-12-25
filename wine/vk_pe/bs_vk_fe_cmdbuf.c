@@ -1092,8 +1092,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(VkCommandBuffer c, VkQueryPool qp, uint
 }
 
 static void vk_cmd_emit_ordered_buf_write(vk_cmdbuf_obj_t *cb, uint32_t bslot, uint32_t bgen, uint32_t bsz,
-                                          uint32_t off, const uint8_t *src, uint32_t len, int is_fill, uint32_t fill_u32) {
-    if (!cb || !cb->dev || len == 0u || off >= bsz) return;
+                                          uint32_t off, const uint8_t *src, uint32_t len) {
+    if (!cb || !cb->dev || !src || len == 0u || off >= bsz) return;
     if (off + len > bsz) len = bsz - off;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(cb->dev);
     const uint32_t kMaxChunk = (cli && bs_vk_client_uma_bytes(cli) >= 128u * 1024u * 1024u)
@@ -1104,12 +1104,7 @@ static void vk_cmd_emit_ordered_buf_write(vk_cmdbuf_obj_t *cb, uint32_t bslot, u
         bs_vk_bulk_ref_t ref;
         void *dst = bs_vk_fe_staging_alloc(cb->dev, chunk, 16u, 4ull, 0u, &ref);
         if (!dst) break;
-        if (is_fill) {
-            uint32_t *d32 = (uint32_t *)dst;
-            for (uint32_t i = 0u; i < chunk / 4u; i++) d32[i] = fill_u32;
-        } else {
-            bs_mem_copy(NULL, dst, chunk, src + pos, chunk);
-        }
+        bs_mem_copy(NULL, dst, chunk, src + pos, chunk);
         vk_cmd_update_buf_t *c = (vk_cmd_update_buf_t *)vk_cmd_alloc_pkt_zero(cb, VK_CMD_UPDATE_BUF, (uint32_t)sizeof(*c));
         if (!c) break;
         c->dst_slot = bslot; c->dst_gen = bgen;
@@ -1154,7 +1149,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer dst, 
     vk_cmdbuf_obj_t *cb = (vk_cmdbuf_obj_t *)cmd;
     uint32_t bslot = 0u, bgen = 0u, bsz = 0u;
     if (cb && pData && sz > 0u && bs_vk_fe_buf_resolve(dst, &bslot, &bgen, &bsz)) {
-        vk_cmd_emit_ordered_buf_write(cb, bslot, bgen, bsz, (uint32_t)off, (const uint8_t *)pData, (uint32_t)sz, 0, 0u);
+        vk_cmd_emit_ordered_buf_write(cb, bslot, bgen, bsz, (uint32_t)off, (const uint8_t *)pData, (uint32_t)sz);
     }
 }
 
