@@ -68,6 +68,7 @@ void         bs_window_get_patron_hotkeys(const bs_window_t *win, bs_window_patr
 void         bs_window_notify_present(bs_window_t *win, uint64_t flip_count);
 void         bs_window_set_fullscreen(bs_window_t *win, uint32_t enable);
 void         bs_window_set_title(bs_window_t *win, const char *utf8_title);
+int          bs_window_set_app_icon_path(const char *icon_path);
 void         bs_window_ensure_app_loop(bs_window_t *win);
 void         bs_window_run_loop(bs_window_t *win);
 void         bs_window_post_quit(bs_window_t *win);

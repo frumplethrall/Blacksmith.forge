@@ -40,6 +40,10 @@ void bs_win_run_main_sync(void (^block)(void));
 /* Stop [NSApp run] and post an NSEventTypeApplicationDefined wake event at queue head. */
 void bs_win_post_app_stop(void);
 
+/* Promote NSApp to .regular activation policy on Thread 0 and apply any configured
+ * game icon (BLACKSMITH_GAME_ICON_PATH or com.blacksmith.game.* bundle AppIcon.icns). */
+void bs_win_activate_regular_app(void);
+
 /* Convert an NSEvent window location to clamped (>= 0) top-left client coordinates. */
 void bs_win_client_pos_from_event(NSView *view, NSEvent *event, int32_t *ox, int32_t *oy);
 

@@ -380,6 +380,7 @@ _bs_surface_window_present_bgra
 _bs_surface_window_set_frame
 _bs_surface_window_set_title
 _bs_window_set_title
+_bs_window_set_app_icon_path
 _bs_waitword_wait
 _bs_waitword_wake_all
 _bs_waitword_wake_one
