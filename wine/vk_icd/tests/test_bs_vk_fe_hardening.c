@@ -172,8 +172,18 @@ int main(int argc, char **argv) {
     ctx.gdpa = (PFN_vkGetDeviceProcAddr)gipa(ctx.inst, "vkGetDeviceProcAddr");
     uint32_t pdn = 1u; p_epd(ctx.inst, &pdn, &ctx.pd);
     float qp = 1.0f;
+    static const char *const kDevExts[] = {
+        "VK_KHR_deferred_host_operations",
+        "VK_KHR_acceleration_structure",
+        "VK_KHR_pipeline_library",
+        "VK_KHR_ray_tracing_pipeline",
+    };
     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1u, .pQueuePriorities = &qp };
-    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1u, .pQueueCreateInfos = &qci };
+    VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1u, .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = 4u, .ppEnabledExtensionNames = kDevExts,
+    };
     CHECK(&fails, p_cd(ctx.pd, &dci, NULL, &ctx.dev) == VK_SUCCESS && ctx.dev != VK_NULL_HANDLE, "INIT_DEVICE");
     PFN_vkGetDeviceQueue p_gdq = (PFN_vkGetDeviceQueue)ctx.gdpa(ctx.dev, "vkGetDeviceQueue");
     PFN_vkDestroyDevice p_dd = (PFN_vkDestroyDevice)ctx.gdpa(ctx.dev, "vkDestroyDevice");
