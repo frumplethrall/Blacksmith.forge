@@ -201,6 +201,104 @@ static void test_sync_submit2_sparse(const fe_ctx_t *c, int *fails) {
     p_ds(c->dev, sp, NULL); p_ds(c->dev, s3, NULL); p_ds(c->dev, s2, NULL);
 }
 
+static VKAPI_ATTR VkBool32 VKAPI_CALL dbg_u_cb(VkDebugUtilsMessageSeverityFlagBitsEXT s,
+                                               VkDebugUtilsMessageTypeFlagsEXT t,
+                                               const VkDebugUtilsMessengerCallbackDataEXT *d, void *u) {
+    (void)s; (void)t; (void)d;
+    if (u) __atomic_add_fetch((uint32_t *)u, 1u, __ATOMIC_RELAXED);
+    return VK_FALSE;
+}
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL dbg_r_cb(VkDebugReportFlagsEXT f, VkDebugReportObjectTypeEXT ot,
+                                               uint64_t o, size_t l, int32_t c,
+                                               const char *p, const char *m, void *u) {
+    (void)f; (void)ot; (void)o; (void)l; (void)c; (void)p; (void)m;
+    if (u) __atomic_add_fetch((uint32_t *)u, 1u, __ATOMIC_RELAXED);
+    return VK_FALSE;
+}
+
+typedef struct dbg_spam_arg {
+    PFN_vkSubmitDebugUtilsMessageEXT submit;
+    VkInstance                       inst;
+    uint32_t                         stop;
+} dbg_spam_arg_t;
+
+static void *dbg_spam_thread(void *arg) {
+    dbg_spam_arg_t *a = (dbg_spam_arg_t *)arg;
+    VkDebugUtilsMessengerCallbackDataEXT d = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT, .pMessage = "race" };
+    while (!__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) {
+        a->submit(a->inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &d);
+    }
+    return NULL;
+}
+
+static void test_rp_pnext_debug_rt(const fe_ctx_t *c, int *fails) {
+    PFN_vkCreateRenderPass p_crp = (PFN_vkCreateRenderPass)c->gdpa(c->dev, "vkCreateRenderPass");
+    PFN_vkGetPhysicalDeviceProperties2 p_gp2 = (PFN_vkGetPhysicalDeviceProperties2)c->gipa(c->inst, "vkGetPhysicalDeviceProperties2");
+    PFN_vkCreateDebugUtilsMessengerEXT p_cdu = (PFN_vkCreateDebugUtilsMessengerEXT)c->gipa(c->inst, "vkCreateDebugUtilsMessengerEXT");
+    PFN_vkDestroyDebugUtilsMessengerEXT p_ddu = (PFN_vkDestroyDebugUtilsMessengerEXT)c->gipa(c->inst, "vkDestroyDebugUtilsMessengerEXT");
+    PFN_vkSubmitDebugUtilsMessageEXT p_sdu = (PFN_vkSubmitDebugUtilsMessageEXT)c->gipa(c->inst, "vkSubmitDebugUtilsMessageEXT");
+    PFN_vkCreateDebugReportCallbackEXT p_cdr = (PFN_vkCreateDebugReportCallbackEXT)c->gipa(c->inst, "vkCreateDebugReportCallbackEXT");
+    PFN_vkDestroyDebugReportCallbackEXT p_ddr = (PFN_vkDestroyDebugReportCallbackEXT)c->gipa(c->inst, "vkDestroyDebugReportCallbackEXT");
+    PFN_vkDebugReportMessageEXT p_drm = (PFN_vkDebugReportMessageEXT)c->gipa(c->inst, "vkDebugReportMessageEXT");
+    PFN_vkCreateBuffer p_cb = (PFN_vkCreateBuffer)c->gdpa(c->dev, "vkCreateBuffer");
+    PFN_vkDestroyBuffer p_db = (PFN_vkDestroyBuffer)c->gdpa(c->dev, "vkDestroyBuffer");
+    PFN_vkGetBufferMemoryRequirements p_gbmr = (PFN_vkGetBufferMemoryRequirements)c->gdpa(c->dev, "vkGetBufferMemoryRequirements");
+    PFN_vkAllocateMemory p_am = (PFN_vkAllocateMemory)c->gdpa(c->dev, "vkAllocateMemory");
+    PFN_vkFreeMemory p_fm = (PFN_vkFreeMemory)c->gdpa(c->dev, "vkFreeMemory");
+    PFN_vkBindBufferMemory p_bbm = (PFN_vkBindBufferMemory)c->gdpa(c->dev, "vkBindBufferMemory");
+    PFN_vkCreateAccelerationStructureKHR p_cas = (PFN_vkCreateAccelerationStructureKHR)c->gdpa(c->dev, "vkCreateAccelerationStructureKHR");
+    PFN_vkDestroyAccelerationStructureKHR p_das = (PFN_vkDestroyAccelerationStructureKHR)c->gdpa(c->dev, "vkDestroyAccelerationStructureKHR");
+    PFN_vkGetAccelerationStructureDeviceAddressKHR p_gaa = (PFN_vkGetAccelerationStructureDeviceAddressKHR)c->gdpa(c->dev, "vkGetAccelerationStructureDeviceAddressKHR");
+
+    VkRenderPass rp = (VkRenderPass)0x2222;
+    CHECK(fails, p_crp(c->dev, NULL, NULL, &rp) != VK_SUCCESS && rp == VK_NULL_HANDLE, "T13a_RP_NULL_CI_REJECT");
+
+    VkPhysicalDeviceMeshShaderPropertiesEXT ms; bs_mem_fill(NULL, &ms, 0xA5u, sizeof(ms));
+    ms.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT; ms.pNext = NULL;
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR as; bs_mem_fill(NULL, &as, 0xA5u, sizeof(as));
+    as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR; as.pNext = &ms;
+    VkPhysicalDeviceSampleLocationsPropertiesEXT sl; bs_mem_fill(NULL, &sl, 0xA5u, sizeof(sl));
+    sl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT; sl.pNext = &as;
+    VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sl };
+    p_gp2(c->pd, &p2);
+    CHECK(fails, sl.sampleLocationSubPixelBits != 0xA5A5A5A5u && as.maxGeometryCount != 0xA5A5A5A5A5A5A5A5ull &&
+          ms.maxTaskWorkGroupTotalCount != 0xA5A5A5A5u, "T13b_PNEXT_POISON_CLEARED");
+
+    uint32_t hits_u = 0u, hits_r = 0u;
+    VkDebugUtilsMessengerEXT dms[40]; VkDebugReportCallbackEXT drs[40];
+    VkDebugUtilsMessengerCreateInfoEXT duci = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, .pfnUserCallback = dbg_u_cb, .pUserData = &hits_u };
+    VkDebugReportCallbackCreateInfoEXT drci = { .sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT, .flags = VK_DEBUG_REPORT_INFORMATION_BIT_EXT, .pfnCallback = dbg_r_cb, .pUserData = &hits_r };
+    for (int i = 0; i < 40; i++) { p_cdu(c->inst, &duci, NULL, &dms[i]); p_cdr(c->inst, &drci, NULL, &drs[i]); }
+    VkDebugUtilsMessengerCallbackDataEXT dcd = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT, .pMessage = "ok" };
+    p_sdu(c->inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &dcd);
+    p_drm(c->inst, VK_DEBUG_REPORT_INFORMATION_BIT_EXT, VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT, 0ull, 0u, 0, "t", "ok");
+    dbg_spam_arg_t sa = { p_sdu, c->inst, 0u }; pthread_t tid;
+    int thr_ok = (pthread_create(&tid, NULL, dbg_spam_thread, &sa) == 0);
+    for (int i = 0; i < 40; i++) { p_ddu(c->inst, dms[i], NULL); p_ddr(c->inst, drs[i], NULL); }
+    __atomic_store_n(&sa.stop, 1u, __ATOMIC_RELEASE);
+    if (thr_ok) pthread_join(tid, NULL);
+    CHECK(fails, hits_u >= 40u && hits_r == 40u, "T13c_DEBUG_OVER_32_AND_RACE");
+
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 65536u, .usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
+    VkBuffer abuf = VK_NULL_HANDLE; p_cb(c->dev, &bci, NULL, &abuf);
+    VkMemoryRequirements mr; p_gbmr(c->dev, abuf, &mr);
+    VkMemoryAllocateFlagsInfo mafi = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &mafi, .allocationSize = mr.size ? mr.size : 65536u };
+    VkDeviceMemory amem = VK_NULL_HANDLE; p_am(c->dev, &mai, NULL, &amem); p_bbm(c->dev, abuf, amem, 0u);
+    VkAccelerationStructureCreateInfoKHR asci = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, .buffer = abuf, .size = 4096u, .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR };
+    VkAccelerationStructureKHR as1 = VK_NULL_HANDLE, as2 = VK_NULL_HANDLE;
+    p_cas(c->dev, &asci, NULL, &as1);
+    VkAccelerationStructureDeviceAddressInfoKHR ai1 = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, .accelerationStructure = as1 };
+    VkDeviceAddress a1 = p_gaa ? p_gaa(c->dev, &ai1) : 0ull;
+    p_das(c->dev, as1, NULL);
+    p_cas(c->dev, &asci, NULL, &as2);
+    VkAccelerationStructureDeviceAddressInfoKHR ai2 = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, .accelerationStructure = as2 };
+    VkDeviceAddress a2 = p_gaa ? p_gaa(c->dev, &ai2) : 0ull;
+    p_das(c->dev, as2, NULL); p_db(c->dev, abuf, NULL); p_fm(c->dev, amem, NULL);
+    CHECK(fails, as1 != VK_NULL_HANDLE && as2 != VK_NULL_HANDLE && a1 != 0ull && a2 != 0ull, "T14_RT_AS_REUSE_ADDR");
+}
+
 int main(int argc, char **argv) {
     int fails = 0;
     const char *path = (argc > 1) ? argv[1] : "build/blacksmith_vk_icd.bsmith";
@@ -238,6 +336,7 @@ int main(int argc, char **argv) {
     test_res_desc_pipe(&ctx, &fails);
     test_rt_cmd_sync_v14(&ctx, &fails);
     test_sync_submit2_sparse(&ctx, &fails);
+    test_rp_pnext_debug_rt(&ctx, &fails);
     p_dd(ctx.dev, NULL); p_di(ctx.inst, NULL);
     printf("BS_VK_FE_HARDENING_SUMMARY: fails=%d\n", fails);
     return fails ? 1 : 0;
