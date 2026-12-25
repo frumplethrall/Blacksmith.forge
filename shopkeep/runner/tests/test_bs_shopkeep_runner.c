@@ -9,6 +9,7 @@
  *   T5: bs_shopkeep_shelf    (multi-framework coexistence/displacement + SHA-256 verify)
  */
 #include "bs_shopkeep_cap_check.h"
+#include "bs_bellows_hash.h"
 #include "bs_shopkeep_patron_manifest.h"
 #include "bs_shopkeep_pe_probe.h"
 #include "bs_shopkeep_policy.h"
@@ -895,6 +896,7 @@ static void test_t9_patron_wine_spec(const char *tmp_dir) {
                     "schema = 1\nstem = demo_wine\nexec = demo_wine\n"
                     "wine_dlls = Demo_Api.DLL, ../evil.dll, bad_no_ext, helper.dll\n"
                     "wine_cap_dll = driver.d3d11 : d3d11.dll, ../bad.dll\n"
+                    "wine_fallback_cap_dll = driver.dxgi : dxgi.dll\n"
                     "wine_aux_dll = dxgi.dll : driver.d3d10, driver.d3d11, driver.d3d12\n"
                     "wine_dll_alias = nvngx_dlss.dll : _nvngx.dll\n"
                     "wine_dll_alias = ../bad.dll : _nvngx.dll\n"
@@ -914,8 +916,11 @@ static void test_t9_patron_wine_spec(const char *tmp_dir) {
           strcmp(ws.override_mode, "native,builtin") == 0 &&
           strcmp(ws.if_present, "game_marker.dat") == 0 &&
           ws.has_arm64ec == 1u && ws.has_x64 == 0u && ws.has_i386 == 1u && ws.copy_file == 1u &&
-          ws.cap_dll_count == 1u && strcmp(ws.cap_dlls[0].cap_name, "driver.d3d11") == 0 &&
+          ws.cap_dll_count == 2u && strcmp(ws.cap_dlls[0].cap_name, "driver.d3d11") == 0 &&
           ws.cap_dlls[0].dll_count == 1u && strcmp(ws.cap_dlls[0].dlls[0], "d3d11.dll") == 0 &&
+          strcmp(ws.cap_dlls[1].cap_name, "driver.dxgi") == 0 &&
+          ws.cap_dlls[1].dll_count == 1u && strcmp(ws.cap_dlls[1].dlls[0], "dxgi.dll") == 0 &&
+          ws.cap_fallback_mask == (1u << 1u) &&
           ws.aux_dll_count == 1u && strcmp(ws.aux_dlls[0].dll_name, "dxgi.dll") == 0 &&
           ws.aux_dlls[0].trigger_count == 3u && strcmp(ws.aux_dlls[0].triggers[2], "driver.d3d12") == 0 &&
           ws.alias_count == 1u && strcmp(ws.aliases[0].dst_dll, "nvngx_dlss.dll") == 0 &&
@@ -928,7 +933,8 @@ static void test_t9_patron_wine_spec(const char *tmp_dir) {
           ws.requires_staged, ws.cert_file, ws.gate);
 
     CHECK(bs_shopkeep_patron_inspect_wine(b_plain, &ws) == BS_PATRON_MANIFEST_OK &&
-          ws.dll_count == 0u && ws.cap_dll_count == 0u && ws.aux_dll_count == 0u &&
+          ws.dll_count == 0u && ws.cap_dll_count == 0u && ws.cap_fallback_mask == 0u &&
+          ws.aux_dll_count == 0u &&
           ws.alias_count == 0u && ws.requires_staged[0] == '\0' && ws.cert_file[0] == '\0' &&
           ws.gate[0] == '\0' && strcmp(ws.override_mode, "native") == 0 &&
           ws.has_arm64ec == 0u && ws.has_x64 == 0u && ws.has_i386 == 0u,
@@ -1086,6 +1092,209 @@ static void test_t10_unified_patron_wine_planner(const char *tmp_dir) {
     printf("[PASS] T10: Unified 3-pass Patron Wine planner (rank/pin, alias/cert/gate, cross-Shelf aux, fail-closed)\n");
 }
 
+static void test_t11_fallback_cap_dll(const char *tmp_dir) {
+    char pdir[1024], pconf[1024], p[1024];
+    snprintf(pdir, sizeof(pdir), "%s/t11_patrons", tmp_dir);
+    (void)bs_os_mkdir_p(pdir);
+
+    mk_wine_patron_raw(pdir, "vk", "provides = driver.vk\nwine_dlls = vulkan-1.dll\n");
+    snprintf(p, sizeof(p), "%s/vk.patron", pdir);
+    touch_empty(p, "Contents/Resources/wine/arm64ec/vulkan-1.dll");
+    touch_empty(p, "Contents/Resources/wine/i386/vulkan-1.dll");
+
+    mk_wine_patron_raw(pdir, "dxvk",
+                       "provides = driver.d3d9, driver.d3d10, driver.d3d11\n"
+                       "requires = driver.vk\n"
+                       "wine_requires_staged = vulkan-1.dll\n"
+                       "wine_cap_dll = driver.d3d11 : d3d11.dll\n"
+                       "wine_aux_dll = dxgi.dll : driver.d3d10, driver.d3d11, driver.d3d12\n");
+    snprintf(p, sizeof(p), "%s/dxvk.patron", pdir);
+    touch_empty(p, "Contents/Resources/wine/x64/d3d11.dll");
+    touch_empty(p, "Contents/Resources/wine/x64/dxgi.dll");
+    touch_empty(p, "Contents/Resources/wine/i386/d3d11.dll");
+    touch_empty(p, "Contents/Resources/wine/i386/dxgi.dll");
+
+    mk_wine_patron_raw(pdir, "display",
+                       "provides = driver.display, driver.dxgi\n"
+                       "wine_override = native\n"
+                       "wine_fallback_cap_dll = driver.dxgi : dxgi.dll\n");
+    snprintf(p, sizeof(p), "%s/display.patron", pdir);
+    touch_empty(p, "Contents/Resources/wine/arm64ec/dxgi.dll");
+    touch_empty(p, "Contents/Resources/wine/i386/dxgi.dll");
+
+    bs_shelf_catalog_t *cat = bs_shopkeep_shelf_catalog_create(NULL);
+    bs_shopkeep_policy_t *pol = bs_shopkeep_policy_create(NULL);
+    snprintf(pconf, sizeof(pconf), "%s/t11_patrons.conf", tmp_dir);
+    bs_shelf_plan_req_t req;
+    bs_shelf_plan_t plan;
+    char err[256];
+    (void)bs_mem_zero(NULL, &req, sizeof(req));
+    req.patrons_dir = pdir;
+    req.policy      = pol;
+
+    /* T11a: Default vk + dxvk + display (even with display ranked first) -> dxvk owns dxgi.dll */
+    write_text_file(pconf, "display\nvk\ndxvk\n");
+    CHECK(bs_shopkeep_policy_load_file(pol, pconf) == BS_POLICY_OK, "T11a policy");
+    CHECK(bs_shopkeep_shelf_plan_launch(cat, &req, &plan, err, sizeof(err)) == BS_SHELF_OK, "T11a plan");
+    const char *dx64 = plan_stage_src(&plan, "dxgi.dll", 0);
+    const char *dx32 = plan_stage_src(&plan, "dxgi.dll", 1);
+    CHECK(dx64 && strstr(dx64, "dxvk.patron") != NULL &&
+          dx32 && strstr(dx32, "dxvk.patron") != NULL,
+          "T11a dxvk keeps coupled dxgi.dll (64='%s' 32='%s')",
+          dx64 ? dx64 : "null", dx32 ? dx32 : "null");
+
+    /* T11b: -dxvk -> display.patron fallback supplies dxgi.dll (64+32) */
+    write_text_file(pconf, "display\nvk\n-dxvk\n");
+    CHECK(bs_shopkeep_policy_load_file(pol, pconf) == BS_POLICY_OK, "T11b policy");
+    CHECK(bs_shopkeep_shelf_plan_launch(cat, &req, &plan, err, sizeof(err)) == BS_SHELF_OK, "T11b plan");
+    dx64 = plan_stage_src(&plan, "dxgi.dll", 0);
+    dx32 = plan_stage_src(&plan, "dxgi.dll", 1);
+    CHECK(dx64 && strstr(dx64, "display.patron") != NULL &&
+          dx32 && strstr(dx32, "display.patron") != NULL,
+          "T11b display fallback stages dxgi.dll when dxvk disabled (64='%s' 32='%s')",
+          dx64 ? dx64 : "null", dx32 ? dx32 : "null");
+
+    /* T11c: Explicit cap:driver.dxgi = display pin overrides dxvk aux in Pass 0 */
+    write_text_file(pconf, "display\nvk\ndxvk\ncap:driver.dxgi = display\n");
+    CHECK(bs_shopkeep_policy_load_file(pol, pconf) == BS_POLICY_OK, "T11c policy");
+    CHECK(bs_shopkeep_shelf_plan_launch(cat, &req, &plan, err, sizeof(err)) == BS_SHELF_OK, "T11c plan");
+    dx64 = plan_stage_src(&plan, "dxgi.dll", 0);
+    dx32 = plan_stage_src(&plan, "dxgi.dll", 1);
+    CHECK(dx64 && strstr(dx64, "display.patron") != NULL &&
+          dx32 && strstr(dx32, "display.patron") != NULL,
+          "T11c explicit pin promotes display fallback ahead of dxvk (64='%s' 32='%s')",
+          dx64 ? dx64 : "null", dx32 ? dx32 : "null");
+
+    /* T11d: Explicit cap:driver.dxgi = native suppresses display fallback */
+    write_text_file(pconf, "display\nvk\n-dxvk\ncap:driver.dxgi = native\n");
+    CHECK(bs_shopkeep_policy_load_file(pol, pconf) == BS_POLICY_OK, "T11d policy");
+    CHECK(bs_shopkeep_shelf_plan_launch(cat, &req, &plan, err, sizeof(err)) == BS_SHELF_OK, "T11d plan");
+    CHECK(plan_has_stage(&plan, "dxgi.dll", 0) == 0 && plan_has_stage(&plan, "dxgi.dll", 1) == 0,
+          "T11d native pin suppresses display fallback");
+
+    /* T11e: Primary wine_cap_dll beats higher-ranked fallback wine_fallback_cap_dll */
+    mk_wine_patron_raw(pdir, "primary_dxgi",
+                       "provides = driver.dxgi\n"
+                       "wine_cap_dll = driver.dxgi : dxgi.dll\n");
+    snprintf(p, sizeof(p), "%s/primary_dxgi.patron", pdir);
+    touch_empty(p, "Contents/Resources/wine/arm64ec/dxgi.dll");
+    write_text_file(pconf, "display\nprimary_dxgi\n-dxvk\n");
+    CHECK(bs_shopkeep_policy_load_file(pol, pconf) == BS_POLICY_OK, "T11e policy");
+    CHECK(bs_shopkeep_shelf_plan_launch(cat, &req, &plan, err, sizeof(err)) == BS_SHELF_OK, "T11e plan");
+    dx64 = plan_stage_src(&plan, "dxgi.dll", 0);
+    CHECK(dx64 && strstr(dx64, "primary_dxgi.patron") != NULL,
+          "T11e primary cap_dll beats higher-ranked fallback (%s)", dx64 ? dx64 : "null");
+
+    bs_shopkeep_policy_destroy(pol);
+    bs_shopkeep_shelf_catalog_destroy(cat);
+    printf("[PASS] T11: Fallback capability DLL staging (dxvk aux priority, fallback, pin, primary beat)\n");
+}
+
+static void test_t12_kind5c_hardening(const char *tmp_dir) {
+    /* T12a: Multi-chunk streaming SHA-256 verification (>128 KiB) */
+    char big_path[512];
+    snprintf(big_path, sizeof(big_path), "%s/t12_stream.bin", tmp_dir);
+    size_t big_len = 140000u;
+    uint8_t *big_buf = (uint8_t *)bs_mem_host_alloc(NULL, big_len, 16u);
+    CHECK(big_buf != NULL, "T12a alloc big_buf");
+    if (big_buf) {
+        for (size_t i = 0u; i < big_len; i++) big_buf[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+        CHECK(bs_os_write_file_atomic(big_path, big_buf, big_len) == 0, "T12a write big_path");
+        uint8_t dig[BS_HASH_SHA256_LEN];
+        bs_hash_sha256(big_buf, big_len, dig);
+        static const char kHex[17] = "0123456789abcdef";
+        char hex[65];
+        for (size_t i = 0u; i < BS_HASH_SHA256_LEN; i++) {
+            hex[i * 2u]      = kHex[(dig[i] >> 4u) & 0xFu];
+            hex[i * 2u + 1u] = kHex[dig[i] & 0xFu];
+        }
+        hex[64] = '\0';
+        CHECK(bs_shopkeep_shelf_verify_sha256(big_path, hex) == BS_SHELF_OK, "T12a streaming SHA-256 matches");
+        bs_mem_host_free(NULL, big_buf);
+    }
+
+    /* T12b: cap_check D3D8 coverage, cap: pin enforcement, and multi-API transitive labels */
+    char pdir[512], pconf[512];
+    snprintf(pdir, sizeof(pdir), "%s/t12_patrons", tmp_dir);
+    snprintf(pconf, sizeof(pconf), "%s/t12_patrons.conf", tmp_dir);
+    (void)bs_os_mkdir_p(pdir);
+    make_mock_patron_bundle(pdir, "dxvk", "driver.d3d9, driver.d3d10, driver.d3d11", "driver.vk");
+    make_mock_patron_bundle(pdir, "alt", "driver.d3d9", "");
+    write_text_file(pconf, "cap:driver.d3d9 = alt\n-alt\ndxvk\n");
+    bs_shopkeep_policy_t *pol = bs_shopkeep_policy_create(NULL);
+    CHECK(bs_shopkeep_policy_load_file(pol, pconf) == BS_POLICY_OK, "T12b load policy");
+    bs_cap_check_result_t r;
+    CHECK(bs_shopkeep_cap_check(BS_PE_API_D3D8, pdir, NULL, &r) == BS_CAP_CHECK_MISSING &&
+          r.missing_count == 1u && strcmp(r.gaps[0].capability, "driver.d3d8") == 0,
+          "T12b D3D8 requires driver.d3d8");
+    CHECK(bs_shopkeep_cap_check(BS_PE_API_D3D9, pdir, pol, &r) == BS_CAP_CHECK_MISSING &&
+          r.disabled_count == 1u && strcmp(r.gaps[0].disabled_stem, "alt") == 0,
+          "T12b cap: pin reports disabled pinned provider");
+    CHECK(bs_shopkeep_cap_check(BS_PE_API_D3D10 | BS_PE_API_D3D11, pdir, NULL, &r) == BS_CAP_CHECK_MISSING &&
+          r.gap_count == 1u && strstr(r.gaps[0].api_label, "DirectX 10") != NULL &&
+          strstr(r.gaps[0].api_label, "DirectX 11") != NULL,
+          "T12b shared transitive gap preserves both API labels ('%s')", r.gaps[0].api_label);
+    bs_shopkeep_policy_destroy(pol);
+
+    /* T12c: Symmetric Shelf conflict check & policy long normalize / resolve_path overflow */
+    char sdir[512];
+    snprintf(sdir, sizeof(sdir), "%s/t12_shelves", tmp_dir);
+    char sa[560], sb[560];
+    snprintf(sa, sizeof(sa), "%s/shelf_a/shelf.conf", sdir);
+    snprintf(sb, sizeof(sb), "%s/shelf_b/shelf.conf", sdir);
+    (void)bs_os_mkdir_p(sdir);
+    char dsa[560], dsb[560];
+    snprintf(dsa, sizeof(dsa), "%s/shelf_a", sdir);
+    snprintf(dsb, sizeof(dsb), "%s/shelf_b", sdir);
+    (void)bs_os_mkdir_p(dsa);
+    (void)bs_os_mkdir_p(dsb);
+    write_text_file(sa, "id = shelf_a\nkind = guest_libs\ndefault = 1\nabi = x64\nconflicts = shelf_b\n");
+    write_text_file(sb, "id = shelf_b\nkind = guest_libs\ndefault = 0\nabi = x64\n");
+    bs_shelf_catalog_t *cat = bs_shopkeep_shelf_catalog_create(NULL);
+    CHECK(bs_shopkeep_shelf_catalog_load_dir(cat, sdir) == BS_SHELF_OK, "T12c load conflict shelves");
+    const char *both[2] = { "shelf_b", "shelf_a" };
+    bs_shelf_plan_req_t sreq;
+    (void)bs_mem_zero(NULL, &sreq, sizeof(sreq));
+    sreq.requested_shelves = both;
+    sreq.requested_count   = 2u;
+    bs_shelf_plan_t *splan = (bs_shelf_plan_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*splan));
+    char err[160];
+    CHECK(splan && bs_shopkeep_shelf_plan_launch(cat, &sreq, splan, err, sizeof(err)) == BS_SHELF_ERR_INVALID,
+          "T12c symmetric requested shelf conflict rejected");
+    bs_mem_host_free(NULL, splan);
+    bs_shopkeep_shelf_catalog_destroy(cat);
+
+    char norm64[64];
+    CHECK(bs_shopkeep_policy_normalize(
+              "abcdefghijklmnopqrstuvwxyz0123456789_0123456789_0123456789.patron",
+              norm64, sizeof(norm64)) == 1 && strstr(norm64, ".pat") == NULL,
+          "T12c >63-char basename strips .patron suffix ('%s')", norm64);
+    (void)bs_os_setenv("BLACKSMITH_PATRONS_CONF", "/tmp/a_very_long_patrons_conf_path.conf", 1);
+    char tiny[8];
+    CHECK(bs_shopkeep_policy_resolve_path(NULL, tiny, sizeof(tiny)) == BS_POLICY_ERR_INVALID,
+          "T12c policy_resolve_path rejects tiny cap");
+    (void)bs_os_unsetenv("BLACKSMITH_PATRONS_CONF");
+
+    /* T12d: .test manifest boolean show_huds=true and <stem>.test priority */
+    char tbundle[512], bdir[560], rdir[560], binp[600], t_aaa[600], t_stem[600];
+    snprintf(tbundle, sizeof(tbundle), "%s/t12_demo.patron", tmp_dir);
+    snprintf(bdir, sizeof(bdir), "%s/Contents/MacOS", tbundle);
+    snprintf(rdir, sizeof(rdir), "%s/Contents/Resources", tbundle);
+    snprintf(binp, sizeof(binp), "%s/t12_demo", bdir);
+    snprintf(t_aaa, sizeof(t_aaa), "%s/aaa_other.test", rdir);
+    snprintf(t_stem, sizeof(t_stem), "%s/t12_demo.test", rdir);
+    (void)bs_os_mkdir_p(bdir);
+    (void)bs_os_mkdir_p(rdir);
+    write_text_file(binp, "BIN");
+    write_text_file(t_aaa, "schema = 1\nname = Wrong\nkind = gpu\nshow_huds = false\n");
+    write_text_file(t_stem, "schema = 1\nname = StemMatch\nkind = gpu\nshow_huds = true\n");
+    bs_patron_test_spec_t tspec;
+    CHECK(bs_shopkeep_patron_inspect_test(tbundle, &tspec) == BS_PATRON_MANIFEST_OK &&
+          tspec.has_test == 1u && strcmp(tspec.name, "StemMatch") == 0 && tspec.show_huds == 1u,
+          "T12d <stem>.test prioritized & show_huds=true parsed (%s/%u)", tspec.name, tspec.show_huds);
+    printf("[PASS] T12: Kind 5C hardening (streaming SHA-256, cap_check D3D8/pins, symmetric conflicts, .test)\n");
+}
+
 int main(void) {
     char tmp_dir[512];
     snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/bs_test_shopkeep_runner_%d", bs_os_pid());
@@ -1102,12 +1311,14 @@ int main(void) {
     test_t8_cap_check(tmp_dir);
     test_t9_patron_wine_spec(tmp_dir);
     test_t10_unified_patron_wine_planner(tmp_dir);
+    test_t11_fallback_cap_dll(tmp_dir);
+    test_t12_kind5c_hardening(tmp_dir);
 
     (void)bs_os_remove_tree(tmp_dir);
     if (g_fails != 0) {
         fprintf(stderr, "[FAIL] test_bs_shopkeep_runner: %d failure(s)\n", g_fails);
         return 1;
     }
-    printf("ALL 10 SHOPKEEP RUNNER TESTS PASSED\n");
+    printf("ALL 12 SHOPKEEP RUNNER TESTS PASSED\n");
     return 0;
 }

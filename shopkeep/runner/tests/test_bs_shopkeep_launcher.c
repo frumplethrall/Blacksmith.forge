@@ -1299,6 +1299,126 @@ static void test_t11_strict_app_root_and_long_temper(const char *tmp, const char
     printf("[PASS] T11: Strict app-root isolation (zero decoy/build leak) & full-length temper_override\n");
 }
 
+static void test_t12_kind5c_launcher_hardening(const char *tmp) {
+    char t12[512];
+    snprintf(t12, sizeof(t12), "%s/t12", tmp);
+    (void)bs_os_mkdir_p(t12);
+
+    /* T12a: reg_restore_value re-inserts deleted non-absent value & preserves multiple # metadata lines */
+    char ureg[560], bak[560];
+    snprintf(ureg, sizeof(ureg), "%s/user.reg", t12);
+    snprintf(bak, sizeof(bak), "%s/prev.bak", t12);
+    write_str(ureg, "WINE REGISTRY Version 2\n\n[Software\\\\Wine\\\\Drivers] 1700000000\n#time=1da0\n#class=\"Drv\"\n\"Graphics\"=\"mac\"\n");
+    CHECK(bs_shopkeep_reg_upsert(ureg, "Software\\\\Wine\\\\Drivers", "Graphics", "\"blacksmith\"", bak) == BS_REG_OK,
+          "T12a upsert existing");
+    write_str(ureg, "WINE REGISTRY Version 2\n\n[Software\\\\Wine\\\\Drivers] 1700000000\n#time=1da0\n#class=\"Drv\"\n");
+    CHECK(bs_shopkeep_reg_restore_value(ureg, "Software\\\\Wine\\\\Drivers", "Graphics", bak) == BS_REG_OK,
+          "T12a restore deleted non-absent key");
+    char *ua = read_str(ureg);
+    CHECK(ua && strstr(ua, "#class=\"Drv\"") != NULL && strstr(ua, "\"Graphics\"=\"mac\"") != NULL &&
+          strstr(ua, "#class=\"Drv\"") < strstr(ua, "\"Graphics\"=\"mac\""),
+          "T12a deleted key restored after #class metadata");
+    bs_mem_host_free(NULL, ua);
+
+    bs_reg_upsert_item_t batch[2] = {
+        { "Software\\\\BatchSec", "A", "\"1\"" },
+        { "Software\\\\BatchSec", "B", "\"2\"" },
+    };
+    CHECK(bs_shopkeep_reg_upsert_batch(ureg, batch, 2u) == BS_REG_OK, "T12a reg_upsert_batch");
+    ua = read_str(ureg);
+    CHECK(ua && strstr(ua, "\"A\"=\"1\"") != NULL && strstr(ua, "\"B\"=\"2\"") != NULL,
+          "T12a batch items present");
+    bs_mem_host_free(NULL, ua);
+
+    /* T12b: DLSS system.reg unwind preserves Shelf reg_sys + Wine session writes, and same-size bridge updates */
+    char compat[560], bdir[560], pdir[560], sdir[560], gdir[560], brdir[560], wine_sh[560], app_data[560], host_conf[560], dump[560];
+    snprintf(compat, sizeof(compat), "%s/compat", t12);
+    snprintf(bdir, sizeof(bdir), "%s/build", t12);
+    snprintf(pdir, sizeof(pdir), "%s/patrons", t12);
+    snprintf(sdir, sizeof(sdir), "%s/shelves", t12);
+    snprintf(gdir, sizeof(gdir), "%s/game", t12);
+    snprintf(brdir, sizeof(brdir), "%s/bridge", t12);
+    snprintf(wine_sh, sizeof(wine_sh), "%s/wine.sh", t12);
+    snprintf(app_data, sizeof(app_data), "%s/appdata", t12);
+    snprintf(host_conf, sizeof(host_conf), "%s/host.conf", t12);
+    snprintf(dump, sizeof(dump), "%s/dump.txt", t12);
+
+    mk_file(compat, "pfx/drive_c/windows/system32/.keep", "1");
+    mk_file(compat, "pfx/drive_c/windows/syswow64/.keep", "1");
+    mk_file(compat, "pfx/user.reg", "WINE REGISTRY Version 2\n");
+    mk_file(compat, "pfx/system.reg", "WINE REGISTRY Version 2\n");
+    mk_file(gdir, "game.exe", "MZ");
+    mk_file(sdir, "shelf_custom/shelf.conf",
+            "id = shelf_custom\ntitle = Custom\nkind = guest_libs\ndefault = 1\nabi = x64\n"
+            "reg_sys = Software\\\\CustomApp | Installed | \"1\"\n");
+    mk_file(brdir, "steam.exe", "OLD_V1_BIN");
+    char hc_body[640], sh_body[768];
+    snprintf(hc_body, sizeof(hc_body), "logs_dir = %s/HOST_LEAKED_LOGS\n", t12);
+    write_str(host_conf, hc_body);
+    snprintf(sh_body, sizeof(sh_body),
+             "#!/bin/sh\n"
+             "echo \"LOGS=$BLACKSMITH_LOGS_DIR\" > \"%s\"\n"
+             "printf '\\n[Software\\\\\\\\SessionKey] 1700000000\\n\"Ok\"=\"1\"\\n' >> \"$WINEPREFIX/system.reg\"\n"
+             "exit 0\n", dump);
+    write_str(wine_sh, sh_body);
+    (void)bs_os_chmod(wine_sh, 0755u);
+    (void)bs_os_mkdir_p(bdir);
+    (void)bs_os_mkdir_p(pdir);
+    (void)bs_os_mkdir_p(app_data);
+
+    char gexe[600];
+    snprintf(gexe, sizeof(gexe), "%s/game.exe", gdir);
+    const char *targv[1] = { gexe };
+    bs_runner_req_t req;
+    (void)bs_mem_zero(NULL, &req, sizeof(req));
+    req.verb                = BS_RUNNER_VERB_WAITFOREXITANDRUN;
+    req.build_dir           = bdir;
+    req.shelves_dir         = sdir;
+    req.patrons_dir         = pdir;
+    req.app_data_dir        = app_data;
+    req.strict_app_root     = 1;
+    req.compat_data_path    = compat;
+    req.install_path        = gdir;
+    req.app_id              = "550/../bad<xml>";
+    req.target_argv         = targv;
+    req.target_argc         = 1u;
+    req.no_app_bundle       = 1;
+    req.ignore_missing_caps = 1;
+
+    (void)bs_os_setenv("BLACKSMITH_CONFIG_CONF", host_conf, 1);
+    (void)bs_os_setenv("BLACKSMITH_WINE_LOADER", wine_sh, 1);
+    (void)bs_os_setenv("BLACKSMITH_STEAM_BRIDGE_DIR", brdir, 1);
+    (void)bs_os_setenv("BLACKSMITH_DLSS", "1", 1);
+    bs_runner_result_t res;
+    char err[256];
+    int rc1 = bs_shopkeep_runner_exec(&req, &res, err, sizeof(err));
+    /* Replace bridge with same-size new binary and re-run */
+    mk_file(brdir, "steam.exe", "NEW_V2_BIN");
+    int rc2 = bs_shopkeep_runner_exec(&req, &res, err, sizeof(err));
+    (void)bs_os_unsetenv("BLACKSMITH_CONFIG_CONF");
+    (void)bs_os_unsetenv("BLACKSMITH_WINE_LOADER");
+    (void)bs_os_unsetenv("BLACKSMITH_STEAM_BRIDGE_DIR");
+    (void)bs_os_unsetenv("BLACKSMITH_DLSS");
+
+    CHECK(rc1 == BS_RUNNER_OK && rc2 == BS_RUNNER_OK, "T12b launches ok (%d/%d err=%s)", rc1, rc2, err);
+    char sreg_p[600], br_dst[600];
+    snprintf(sreg_p, sizeof(sreg_p), "%s/pfx/system.reg", compat);
+    snprintf(br_dst, sizeof(br_dst), "%s/pfx/drive_c/Program Files (x86)/Steam/steam.exe", compat);
+    char *sr = read_str(sreg_p);
+    char *dm = read_str(dump);
+    char *bd = read_str(br_dst);
+    CHECK(sr && strstr(sr, "CustomApp") != NULL && strstr(sr, "SessionKey") != NULL &&
+          strstr(sr, "NGXCore") == NULL,
+          "T12b system.reg preserved Shelf reg_sys + session writes while unwinding NGXCore");
+    CHECK(dm && strstr(dm, "HOST_LEAKED_LOGS") == NULL && strstr(dm, "/appdata/Logs") != NULL,
+          "T12b strict_app_root ignored host BLACKSMITH_CONFIG_CONF (%s)", dm ? dm : "null");
+    CHECK(bd && strcmp(bd, "NEW_V2_BIN") == 0, "T12b same-size bridge update refreshed (%s)", bd ? bd : "null");
+    bs_mem_host_free(NULL, sr);
+    bs_mem_host_free(NULL, dm);
+    bs_mem_host_free(NULL, bd);
+    printf("[PASS] T12: Kind 5C launcher hardening (reg restore/batch, DLSS system.reg preservation, strict_app_root, same-size refresh)\n");
+}
+
 int main(int argc, char **argv) {
     const char *cli = (argc > 1 && argv[1][0]) ? argv[1] : "build/bs_shopkeep_runner";
     char tmp[512];
@@ -1317,12 +1437,13 @@ int main(int argc, char **argv) {
     test_t9_patron_wine_staging_and_unwind(tmp);
     test_t10_steamuser_cloud_profile(tmp, cli);
     test_t11_strict_app_root_and_long_temper(tmp, cli);
+    test_t12_kind5c_launcher_hardening(tmp);
 
     (void)bs_os_remove_tree(tmp);
     if (g_fails != 0) {
         fprintf(stderr, "[FAIL] test_bs_shopkeep_launcher: %d failure(s)\n", g_fails);
         return 1;
     }
-    printf("ALL 11 SHOPKEEP LAUNCHER TESTS PASSED\n");
+    printf("ALL 12 SHOPKEEP LAUNCHER TESTS PASSED\n");
     return 0;
 }

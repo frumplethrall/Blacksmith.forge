@@ -67,6 +67,14 @@ static void test_defaults_and_save_reload(const char *tmp, const char *home) {
     CHECK(bs_shopkeep_config_resolve(&ov, &r) == BS_CONFIG_OK &&
           strcmp(r.dirs[BS_CONFIG_DIR_PATRONS], exp_sp) == 0 &&
           strcmp(r.dirs[BS_CONFIG_DIR_LOGS], env_l) != 0, "isolated config_file ignores host conf & env");
+
+    char hash_conf[BS_CONFIG_PATH_MAX], hash_dir[BS_CONFIG_PATH_MAX], hash_body[1024];
+    snprintf(hash_conf, sizeof(hash_conf), "%s/hash_path.conf", tmp);
+    snprintf(hash_dir, sizeof(hash_dir), "%s/Games#1/Blacksmith", tmp);
+    snprintf(hash_body, sizeof(hash_body), "# comment\nblacksmith_dir = %s # trailing comment\n", hash_dir);
+    CHECK(bs_os_write_file_atomic(hash_conf, hash_body, strlen(hash_body)) == 0, "write hash_path.conf");
+    CHECK(bs_shopkeep_config_load_file(hash_conf, &r) == BS_CONFIG_OK &&
+          strcmp(r.dirs[BS_CONFIG_DIR_BLACKSMITH], hash_dir) == 0, "preserve '#' inside config path");
     clear_cfg_env();
 }
 

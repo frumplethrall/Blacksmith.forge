@@ -79,6 +79,7 @@ static void test_parse_and_format_roundtrip(void) {
     CHECK(strcmp(spec, "Cmd+Key0x5E") == 0, "hex fallback roundtrip");
 
     CHECK(bs_shopkeep_hotkeys_parse_spec("Ctrl+Cmd", &b) == BS_HOTKEYS_ERR_INVALID, "reject mod-only");
+    CHECK(bs_shopkeep_hotkeys_parse_spec("Cmd+F10+", &b) == BS_HOTKEYS_ERR_INVALID, "reject trailing plus");
     CHECK(bs_shopkeep_hotkeys_parse_spec("NotAKey", &b) == BS_HOTKEYS_ERR_INVALID, "reject unknown key");
     CHECK(bs_shopkeep_hotkeys_parse_spec("", &b) == BS_HOTKEYS_ERR_INVALID, "reject empty");
 }
@@ -129,6 +130,11 @@ static void test_save_load_conflict_and_resolve(void) {
     CHECK(bs_shopkeep_hotkeys_resolve_path(tmp_dir, resolved, sizeof(resolved)) == BS_HOTKEYS_OK,
           "resolve_path app_data_dir");
     CHECK(strcmp(resolved, conf_path) == 0, "resolved matches saved conf_path");
+    char tiny[4];
+    CHECK(bs_shopkeep_hotkeys_resolve_path(tmp_dir, tiny, sizeof(tiny)) == BS_HOTKEYS_ERR_INVALID,
+          "resolve_path rejects undersized buffer");
+    CHECK(bs_shopkeep_hotkeys_default_save_path(tmp_dir, tiny, sizeof(tiny)) == BS_HOTKEYS_ERR_INVALID,
+          "default_save_path rejects undersized buffer");
 
     /* Verify headless bs_host hotkey APIs accept table & file without crashing */
     bs_host_create_info_t hci;
