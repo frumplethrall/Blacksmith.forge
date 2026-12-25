@@ -1,23 +1,38 @@
 /*
  * Blacksmith/wine/vk_icd/bs_vk_wsi_darwin.c
- * Headless macOS Khronos ICD implementation of bs_vk_wsi.h.
- * Provides isolated per-VkInstance lifecycle, filters Win32-only extensions,
- * and maintains ZERO mutable globals.
+ * Native macOS Khronos ICD implementation of bs_vk_wsi.h.
+ * Bridges external CAMetalLayer handles through Shopkeep Ingress into Core Display,
+ * filters Win32-only extensions, and maintains ZERO mutable globals.
  */
 #include "bs_vk_wsi.h"
-#include "bs_vk_fe_procaddr.h"
+#include "bs_abi_ingress_wire.h"
+#include "bs_bellows_mem_ops.h"
 
 #include <stddef.h>
 #include <string.h>
 
+struct bs_vk_wsi {
+    bs_vk_client_t *cli;
+    void           *metal_layer;
+};
+
 bs_vk_wsi_t *bs_vk_wsi_create(bs_vk_client_t *cli, int force_headless) {
-    (void)cli;
     (void)force_headless;
-    return NULL;
+    if (!cli) return NULL;
+    bs_vk_wsi_t *wsi = (bs_vk_wsi_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*wsi));
+    if (!wsi) return NULL;
+    wsi->cli = cli;
+    return wsi;
 }
 
 void bs_vk_wsi_destroy(bs_vk_wsi_t *wsi) {
-    (void)wsi;
+    if (!wsi) return;
+    if (wsi->metal_layer && wsi->cli) {
+        (void)bs_vk_client_disp_attach_layer(wsi->cli, 0ull, 0u,
+                                             BS_INGRESS_DISP_LAYER_FLAG_DETACH, NULL, NULL);
+        wsi->metal_layer = NULL;
+    }
+    bs_mem_host_free(NULL, wsi);
 }
 
 void bs_vk_wsi_mark_stopped(bs_vk_wsi_t *wsi) {
@@ -39,8 +54,17 @@ void bs_vk_wsi_on_present(bs_vk_wsi_t *wsi) {
 }
 
 void bs_vk_wsi_attach_native_window(bs_vk_wsi_t *wsi, void *native_handle) {
-    (void)wsi;
-    (void)native_handle;
+    if (!wsi || !wsi->cli) return;
+    if (native_handle) {
+        if (bs_vk_client_disp_attach_layer(wsi->cli, (uint64_t)(uintptr_t)native_handle,
+                                           0u, 0u, NULL, NULL) == BS_VK_CLI_OK) {
+            wsi->metal_layer = native_handle;
+        }
+    } else if (wsi->metal_layer) {
+        (void)bs_vk_client_disp_attach_layer(wsi->cli, 0ull, 0u,
+                                             BS_INGRESS_DISP_LAYER_FLAG_DETACH, NULL, NULL);
+        wsi->metal_layer = NULL;
+    }
 }
 
 void bs_vk_wsi_nudge(bs_vk_wsi_t *wsi) {
@@ -48,10 +72,15 @@ void bs_vk_wsi_nudge(bs_vk_wsi_t *wsi) {
 }
 
 int bs_vk_wsi_query_extent(bs_vk_wsi_t *wsi, uint32_t *out_w, uint32_t *out_h) {
-    (void)wsi;
-    (void)out_w;
-    (void)out_h;
-    return 0;
+    if (!wsi || !wsi->cli || !wsi->metal_layer || !out_w || !out_h) return 0;
+    uint32_t w = 0u, h = 0u;
+    if (bs_vk_client_disp_attach_layer(wsi->cli, 0ull, 0u, 0u, &w, &h) != BS_VK_CLI_OK) {
+        return 0;
+    }
+    if (w == 0u || h == 0u) return 0;
+    *out_w = w;
+    *out_h = h;
+    return 1;
 }
 
 void *bs_vk_wsi_acquire_inst(bs_vk_wsi_create_inst_fn create_fn,
@@ -92,6 +121,7 @@ void bs_vk_wsi_pin_module(const void *symbol_addr) {
 int bs_vk_wsi_allow_inst_ext(const char *ext_name) {
     if (!ext_name) return 0;
     if (strcmp(ext_name, "VK_KHR_win32_surface") == 0) return 0;
+    if (strcmp(ext_name, "VK_EXT_metal_surface") == 0) return 2;
     return 1;
 }
 
