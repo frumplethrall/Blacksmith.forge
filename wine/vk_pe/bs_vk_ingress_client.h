@@ -122,6 +122,9 @@ int      bs_vk_client_wait_idle(bs_vk_client_t *cli, uint32_t timeout_ms);
 
 /* Direct display subsystem notifications & Win32 command drain */
 void     bs_vk_client_disp_surface(bs_vk_client_t *cli, uint32_t hwnd, uint32_t facts);
+int      bs_vk_client_disp_attach_layer(bs_vk_client_t *cli, uint64_t metal_layer_ptr,
+                                        uint32_t disable_vsync, uint32_t flags,
+                                        uint32_t *out_w, uint32_t *out_h);
 void     bs_vk_client_disp_swapchain(bs_vk_client_t *cli, uint32_t width, uint32_t height);
 void     bs_vk_client_disp_present(bs_vk_client_t *cli, uint32_t sdl_relative);
 uint32_t bs_vk_client_disp_drain(bs_vk_client_t *cli, struct bs_display_cmd *out_cmds, uint32_t max_cmds);

@@ -718,6 +718,18 @@ void bs_vk_client_disp_surface(bs_vk_client_t *cli, uint32_t hwnd, uint32_t fact
     (void)cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_DISP_SURFACE, &a);
 }
 
+int bs_vk_client_disp_attach_layer(bs_vk_client_t *cli, uint64_t metal_layer_ptr,
+                                   uint32_t disable_vsync, uint32_t flags,
+                                   uint32_t *out_w, uint32_t *out_h) {
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx) return BS_VK_CLI_ERR_INVALID;
+    bs_ingress_disp_attach_layer_t a = { metal_layer_ptr, disable_vsync, flags, 0u, 0u };
+    int rc = cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_DISP_ATTACH_LAYER, &a);
+    if (out_w) *out_w = a.out_width;
+    if (out_h) *out_h = a.out_height;
+    return (rc == BS_INGRESS_OK) ? BS_VK_CLI_OK : BS_VK_CLI_ERR_FAILED;
+}
+
 void bs_vk_client_disp_swapchain(bs_vk_client_t *cli, uint32_t width, uint32_t height) {
     void *t_ctx = cli_load_tctx(cli);
     if (!t_ctx) return;
