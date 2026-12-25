@@ -281,6 +281,15 @@ void bs_drv_input_apply_cmd(const bs_display_cmd_t *cmd, HWND *active_hwnd) {
     }
 }
 
+static void drv_maybe_sync_cursor_info(void) {
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    pthread_mutex_lock(&g_input_state.lock);
+    int need_sync = (now_ns >= g_input_state.last_cursor_sync_ns + BS_DRV_CURSOR_SYNC_INT_NS) ? 1 : 0;
+    if (need_sync) g_input_state.last_cursor_sync_ns = now_ns;
+    pthread_mutex_unlock(&g_input_state.lock);
+    if (need_sync) bs_drv_sync_cursor_info();
+}
+
 uint32_t bs_drv_input_inject_batch(const void *cmds_ptr, uint32_t count) {
     if (!cmds_ptr || count == 0u) return 0u;
     const bs_display_cmd_t *cmds = (const bs_display_cmd_t *)cmds_ptr;
@@ -314,18 +323,18 @@ uint32_t bs_drv_input_inject_batch(const void *cmds_ptr, uint32_t count) {
         i++;
     }
 
-    pthread_mutex_lock(&g_input_state.lock);
-    if (attached) g_input_state.active_hwnd = cur;
-    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    int need_sync = (now_ns >= g_input_state.last_cursor_sync_ns + BS_DRV_CURSOR_SYNC_INT_NS) ? 1 : 0;
-    if (need_sync) g_input_state.last_cursor_sync_ns = now_ns;
-    pthread_mutex_unlock(&g_input_state.lock);
-    if (need_sync) bs_drv_sync_cursor_info();
+    if (attached) {
+        pthread_mutex_lock(&g_input_state.lock);
+        g_input_state.active_hwnd = cur;
+        pthread_mutex_unlock(&g_input_state.lock);
+    }
+    drv_maybe_sync_cursor_info();
     return count;
 }
 
 BOOL bs_drv_process_events(DWORD mask) {
     (void)mask;
+    drv_maybe_sync_cursor_info();
     int has_fd = 0;
     pthread_mutex_lock(&g_input_state.lock);
     has_fd = (g_input_state.key_inited && g_input_state.wake_rd >= 0 &&
