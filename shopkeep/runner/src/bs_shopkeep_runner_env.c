@@ -588,11 +588,13 @@ void bs_runner_build_native_env(const bs_runner_paths_t *p, const bs_shelf_plan_
     if (p->build_dir[0] &&
         bs_runner_join(icd_json, sizeof(icd_json), p->build_dir, "blacksmith_icd.json") == 0 &&
         bs_os_path_exists(icd_json)) {
-        bs_runner_env_add_default(el, "VK_DRIVER_FILES", icd_json);
+        bs_runner_env_add(el, "VK_DRIVER_FILES", icd_json);
+        bs_runner_env_add(el, "VK_ICD_FILENAMES", NULL);
     } else if (p->tool_dir[0] &&
                bs_runner_join(icd_json, sizeof(icd_json), p->tool_dir, "blacksmith_icd.json") == 0 &&
                bs_os_path_exists(icd_json)) {
-        bs_runner_env_add_default(el, "VK_DRIVER_FILES", icd_json);
+        bs_runner_env_add(el, "VK_DRIVER_FILES", icd_json);
+        bs_runner_env_add(el, "VK_ICD_FILENAMES", NULL);
     }
     for (uint32_t i = 0u; i < plan->env_count; i++) {
         bs_runner_env_add(el, plan->env_ops[i].key, plan->env_ops[i].value);
