@@ -7,7 +7,7 @@
   "owner": "frumplethrall",
   "repo": "frumplethrall/Blacksmith.forge",
   "homepage": "https://github.com/frumplethrall/Blacksmith.forge",
-  "version": "0.4.4.4",
+  "version": "0.4.5.0",
   "abi_gen": 4,
   "min_sdk_version": "0.4.4.0",
   "provides": [
@@ -18,15 +18,15 @@
   "assets": [
     {
       "role": "runtime",
-      "filename": "Blacksmith-Runtime-0.4.4.4.zip",
-      "url": "https://github.com/frumplethrall/Blacksmith.forge/releases/latest/download/Blacksmith-Runtime-0.4.4.4.zip",
+      "filename": "Blacksmith-Runtime-0.4.5.0.zip",
+      "url": "https://github.com/frumplethrall/Blacksmith.forge/releases/latest/download/Blacksmith-Runtime-0.4.5.0.zip",
       "sha256": "",
       "bytes": 0
     },
     {
       "role": "sdk_payload",
-      "filename": "Blacksmith-Forge-SDK-Payload-0.4.4.4.tar.gz",
-      "url": "https://github.com/frumplethrall/Blacksmith.forge/releases/latest/download/Blacksmith-Forge-SDK-Payload-0.4.4.4.tar.gz",
+      "filename": "Blacksmith-Forge-SDK-Payload-0.4.5.0.tar.gz",
+      "url": "https://github.com/frumplethrall/Blacksmith.forge/releases/latest/download/Blacksmith-Forge-SDK-Payload-0.4.5.0.tar.gz",
       "sha256": "",
       "bytes": 0
     },
