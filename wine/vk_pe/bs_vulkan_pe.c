@@ -325,7 +325,10 @@ int bs_vk_fe_dev_has_ext(VkDevice dev, const char *ext_name) {
 
 void bs_vk_fe_inst_attach_native_window(VkInstance vk_instance, void *native_handle) {
     vk_inst_obj_t *inst = (vk_inst_obj_t *)vk_instance;
-    if (inst && inst->wsi) bs_vk_wsi_attach_native_window(inst->wsi, native_handle);
+    if (!inst) return;
+    if (native_handle) inst->force_headless = 0;
+    else if (bs_vk_wsi_default_headless()) inst->force_headless = 1;
+    if (inst->wsi) bs_vk_wsi_attach_native_window(inst->wsi, native_handle);
 }
 
 static void vk_destroy_inst_raw(void *p_inst) {
@@ -461,6 +464,34 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceVersion(uint32_t *pApiVersion)
     return VK_SUCCESS;
 }
 
+static int vk_has_platform_inst_ext(const char *want) {
+    const char *names[8];
+    uint32_t vers[8];
+    uint32_t n = bs_vk_wsi_platform_inst_exts(names, vers, 8u);
+    for (uint32_t i = 0u; i < n; i++) {
+        if (names[i] && strcmp(want, names[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static void vk_append_platform_inst_exts(VkExtensionProperties *dst, uint32_t *total, uint32_t cap) {
+    const char *names[8];
+    uint32_t vers[8];
+    uint32_t n = bs_vk_wsi_platform_inst_exts(names, vers, 8u);
+    for (uint32_t i = 0u; i < n && *total < cap; i++) {
+        if (!names[i] || !bs_vk_wsi_allow_inst_ext(names[i])) continue;
+        int dup = 0;
+        for (uint32_t j = 0u; j < *total; j++) {
+            if (strcmp(dst[j].extensionName, names[i]) == 0) { dup = 1; break; }
+        }
+        if (dup) continue;
+        bs_mem_zero(NULL, &dst[*total], sizeof(dst[*total]));
+        strncpy(dst[*total].extensionName, names[i], VK_MAX_EXTENSION_NAME_SIZE - 1u);
+        dst[*total].specVersion = vers[i];
+        (*total)++;
+    }
+}
+
 static VkResult vk_validate_inst_create(vk_inst_obj_t *inst, const VkInstanceCreateInfo *ci) {
     if (!ci) return VK_SUCCESS;
     if (ci->enabledLayerCount > 0u) {
@@ -484,6 +515,7 @@ static VkResult vk_validate_inst_create(vk_inst_obj_t *inst, const VkInstanceCre
             for (uint32_t j = 0u; j < avail_n; j++) {
                 if (strcmp(want, blob->inst_exts[j].name) == 0) { found = 1; break; }
             }
+            if (!found && vk_has_platform_inst_ext(want)) found = 1;
         }
         if (!found) {
             bs_vk_fe_nibbler_emit_inst((VkInstance)inst, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_INSTANCE,
@@ -596,6 +628,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char
             total++;
         }
     }
+    vk_append_platform_inst_exts(filtered, &total, VK_WIRE_MAX_INST_EXTS);
     uint32_t n = 0u;
     VkResult vr = bs_vk_fe_enum_prepare(pPropertyCount, pProperties, total, &n);
     if (n > 0u && pProperties) {

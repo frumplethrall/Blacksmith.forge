@@ -95,6 +95,15 @@ int bs_vk_wsi_allow_inst_ext(const char *ext_name) {
     return 1;
 }
 
+uint32_t bs_vk_wsi_platform_inst_exts(const char **out_names, uint32_t *out_vers, uint32_t cap) {
+    if (out_names && out_vers && cap >= 1u) {
+        out_names[0] = "VK_EXT_metal_surface";
+        out_vers[0]  = 1u;
+        return 1u;
+    }
+    return 0u;
+}
+
 int bs_vk_wsi_allow_dev_ext(const char *ext_name) {
     if (!ext_name) return 0;
     if (strcmp(ext_name, "VK_KHR_external_memory_win32") == 0) return 0;

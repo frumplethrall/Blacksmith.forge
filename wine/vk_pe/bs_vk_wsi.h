@@ -52,6 +52,7 @@ void        *bs_vk_wsi_get_shared_inst(void);
 int          bs_vk_wsi_default_headless(void);
 void         bs_vk_wsi_pin_module(const void *symbol_addr);
 int          bs_vk_wsi_allow_inst_ext(const char *ext_name);
+uint32_t     bs_vk_wsi_platform_inst_exts(const char **out_names, uint32_t *out_vers, uint32_t cap);
 int          bs_vk_wsi_allow_dev_ext(const char *ext_name);
 int          bs_vk_wsi_extmem_supported(void);
 

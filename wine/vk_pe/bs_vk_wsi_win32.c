@@ -811,8 +811,14 @@ void bs_vk_wsi_pin_module(const void *symbol_addr) {
 }
 
 int bs_vk_wsi_allow_inst_ext(const char *ext_name) {
-    (void)ext_name;
+    if (!ext_name) return 0;
+    if (strcmp(ext_name, "VK_EXT_metal_surface") == 0) return 0;
     return 1;
+}
+
+uint32_t bs_vk_wsi_platform_inst_exts(const char **out_names, uint32_t *out_vers, uint32_t cap) {
+    (void)out_names; (void)out_vers; (void)cap;
+    return 0u;
 }
 
 int bs_vk_wsi_allow_dev_ext(const char *ext_name) {

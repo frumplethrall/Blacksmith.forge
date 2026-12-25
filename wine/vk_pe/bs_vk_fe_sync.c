@@ -244,7 +244,8 @@ static void vk_sem_enqueue_gpu_signal(VkDevice dev, vk_sem_obj_t *so, uint64_t v
  * Display & Surface Queries (delegated through bs_vk_fe_api.h / bs_vk_wsi.h)
  * ============================================================================ */
 VKAPI_ATTR void VKAPI_CALL vkDestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a) {
-    (void)i; (void)s; (void)a;
+    (void)a;
+    if (i && s != VK_NULL_HANDLE) bs_vk_fe_inst_attach_native_window(i, NULL);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice p, uint32_t q,
