@@ -495,30 +495,32 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
         return FALSE;
     }
 
-    uint32_t existing_sid = 0u;
-    uint32_t existing_ovl = 0u;
+    uint32_t slot_gen = 0u, existing_sid = 0u, existing_ovl = 0u;
     uint32_t init_w = width, init_h = height;
     char cached_title[256];
     int32_t cached_x = (int32_t)surface_rect->left;
     int32_t cached_y = (int32_t)surface_rect->top;
-    uint32_t cached_vis = 1u;
+    uint32_t cached_vis = (drv_default_window_mode() != BS_INGRESS_WINDOW_HEADLESS) ? 1u : 0u;
     cached_title[0] = '\0';
 
     pthread_mutex_lock(&g_bridge.lock);
     bs_drv_hwnd_slot_t *s = find_or_alloc_hwnd_locked(hwnd);
-    if (s) {
-        existing_sid = s->surface_id;
-        existing_ovl = s->is_overlay;
-        if (s->width > 0u && s->width < init_w)   init_w = s->width;
-        if (s->height > 0u && s->height < init_h) init_h = s->height;
-        if (s->title[0]) snprintf(cached_title, sizeof(cached_title), "%s", s->title);
-        if (s->x != 0 || s->y != 0) { cached_x = s->x; cached_y = s->y; }
-        cached_vis = s->visible ? 1u : (drv_default_window_mode() != BS_INGRESS_WINDOW_HEADLESS ? 1u : 0u);
+    if (!s) {
+        pthread_mutex_unlock(&g_bridge.lock);
+        window_surface_release(ws_base);
+        return FALSE;
     }
+    slot_gen     = s->gen;
+    existing_sid = s->surface_id;
+    existing_ovl = s->is_overlay;
+    if (s->width > 0u && s->width < init_w)   init_w = s->width;
+    if (s->height > 0u && s->height < init_h) init_h = s->height;
+    if (s->title[0]) snprintf(cached_title, sizeof(cached_title), "%s", s->title);
+    if (s->has_pos) { cached_x = s->x; cached_y = s->y; cached_vis = s->visible; }
+    if (existing_sid != 0u) s->surface_refs++;
     pthread_mutex_unlock(&g_bridge.lock);
 
-    uint32_t sid = existing_sid;
-    uint32_t is_ovl = existing_ovl;
+    uint32_t sid = existing_sid, is_ovl = existing_ovl;
     if (sid != 0u) {
         if (is_ovl) {
             bs_ingress_overlay_rect_t rr = { sid, 0u, (float)cached_x, (float)cached_y, (float)width, (float)height };
@@ -528,31 +530,40 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
             int rc = ingress_call(BS_INGRESS_OP_GDI_RESIZE, &rs);
             drv_trace_line("RESIZE id=%u hwnd=%p %ux%u rc=%d", sid, (void *)hwnd, init_w, init_h, rc);
         }
+        pthread_mutex_lock(&g_bridge.lock);
+        s = find_hwnd_by_gen_locked(hwnd, slot_gen);
+        if (s && s->surface_id == sid) { s->surf_w = is_ovl ? width : init_w; s->surf_h = is_ovl ? height : init_h; }
+        pthread_mutex_unlock(&g_bridge.lock);
     } else {
-        sid = drv_create_ingress_surface(hwnd, layered, width, height, init_w, init_h,
-                                         cached_x, cached_y, cached_vis, cached_title, &is_ovl);
-        if (sid == 0u) {
-            window_surface_release(ws_base);
-            return FALSE;
+        uint32_t new_ovl = 0u;
+        uint32_t new_sid = drv_create_ingress_surface(hwnd, layered, width, height, init_w, init_h,
+                                                      cached_x, cached_y, cached_vis, cached_title, &new_ovl);
+        if (new_sid == 0u) { window_surface_release(ws_base); return FALSE; }
+        uint32_t orphan_sid = 0u, orphan_ovl = 0u;
+        int aborted = 0;
+        pthread_mutex_lock(&g_bridge.lock);
+        s = find_hwnd_by_gen_locked(hwnd, slot_gen);
+        if (!s || s->destroyed) {
+            orphan_sid = new_sid; orphan_ovl = new_ovl; aborted = 1;
+        } else if (s->surface_id != 0u) {
+            sid = s->surface_id; is_ovl = s->is_overlay; s->surface_refs++;
+            orphan_sid = new_sid; orphan_ovl = new_ovl;
+        } else {
+            sid = new_sid; is_ovl = new_ovl;
+            s->surface_id = sid; s->is_overlay = is_ovl; s->surface_refs++;
+            s->surf_w = is_ovl ? width : init_w; s->surf_h = is_ovl ? height : init_h;
+            if (s->width == 0u)  s->width  = init_w;
+            if (s->height == 0u) s->height = init_h;
         }
+        pthread_mutex_unlock(&g_bridge.lock);
+        drv_destroy_ingress_surface(hwnd, orphan_sid, orphan_ovl);
+        if (aborted) { window_surface_release(ws_base); return FALSE; }
     }
-
-    pthread_mutex_lock(&g_bridge.lock);
-    s = find_or_alloc_hwnd_locked(hwnd);
-    if (s) {
-        s->surface_id = sid;
-        s->is_overlay = is_ovl;
-        s->surface_refs++;
-        s->surf_w = is_ovl ? width : init_w;
-        s->surf_h = is_ovl ? height : init_h;
-        if (s->width == 0u)  s->width  = init_w;
-        if (s->height == 0u) s->height = init_h;
-    }
-    pthread_mutex_unlock(&g_bridge.lock);
 
     struct bs_window_surface *ws = (struct bs_window_surface *)ws_base;
     ws->surface_id = sid;
     ws->is_overlay = is_ovl;
+    ws->slot_gen   = slot_gen;
 
     if (*surface) window_surface_release(*surface);
     *surface = ws_base;
