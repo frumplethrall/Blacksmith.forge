@@ -703,24 +703,39 @@ public func bs_win_hotkeys_match(
     }
 }
 
+@_cdecl("bs_win_patron_hotkeys_alloc")
+public func bs_win_patron_hotkeys_alloc() -> UnsafeMutableRawPointer? {
+    let sz = UInt64(MemoryLayout<bs_window_patron_hotkey_table_t>.size)
+    let p = bs_mem_host_calloc(nil, 1, sz)
+    bs_win_patron_hotkeys_init(p)
+    return p
+}
+
+@_cdecl("bs_win_patron_hotkeys_free")
+public func bs_win_patron_hotkeys_free(_ table: UnsafeMutableRawPointer?) {
+    if let table { bs_mem_host_free(nil, table) }
+}
+
 @_cdecl("bs_win_patron_hotkeys_init")
-public func bs_win_patron_hotkeys_init(_ out: UnsafeMutablePointer<bs_window_patron_hotkey_table_t>?) {
+public func bs_win_patron_hotkeys_init(_ out: UnsafeMutableRawPointer?) {
     guard let out else { return }
-    bs_mem_zero(nil, out, UInt64(MemoryLayout<bs_window_patron_hotkey_table_t>.size))
-    out.pointee.size = UInt32(MemoryLayout<bs_window_patron_hotkey_table_t>.size)
+    let sz = UInt64(MemoryLayout<bs_window_patron_hotkey_table_t>.size)
+    bs_mem_zero(nil, out, sz)
+    out.storeBytes(of: UInt32(sz), toByteOffset: 0, as: UInt32.self)
 }
 
 @_cdecl("bs_win_patron_hotkeys_copy_validated")
 public func bs_win_patron_hotkeys_copy_validated(
-    _ dst: UnsafeMutablePointer<bs_window_patron_hotkey_table_t>?,
-    _ src: UnsafePointer<bs_window_patron_hotkey_table_t>?
+    _ dst: UnsafeMutableRawPointer?,
+    _ src: UnsafeRawPointer?
 ) {
     guard let dst else { return }
     let sz = UInt64(MemoryLayout<bs_window_patron_hotkey_table_t>.size)
-    if let src, src.pointee.size == UInt32(sz) {
+    if let src, src.load(fromByteOffset: 0, as: UInt32.self) == UInt32(sz) {
         _ = bs_mem_copy(nil, dst, sz, src, sz)
-        if dst.pointee.count > UInt32(BS_PATRON_HOTKEY_TABLE_MAX) {
-            dst.pointee.count = UInt32(BS_PATRON_HOTKEY_TABLE_MAX)
+        let cnt = dst.load(fromByteOffset: 4, as: UInt32.self)
+        if cnt > UInt32(BS_PATRON_HOTKEY_TABLE_MAX) {
+            dst.storeBytes(of: UInt32(BS_PATRON_HOTKEY_TABLE_MAX), toByteOffset: 4, as: UInt32.self)
         }
     } else {
         bs_win_patron_hotkeys_init(dst)
@@ -729,7 +744,7 @@ public func bs_win_patron_hotkeys_copy_validated(
 
 @_cdecl("bs_win_patron_hotkeys_match")
 public func bs_win_patron_hotkeys_match(
-    _ table: UnsafePointer<bs_window_patron_hotkey_table_t>?,
+    _ table: UnsafeRawPointer?,
     _ keycode: UInt16,
     _ mods: UInt16,
     _ outEv: UnsafeMutablePointer<bs_patron_hotkey_event_t>?
@@ -740,10 +755,11 @@ public func bs_win_patron_hotkeys_match(
         BS_WINDOW_MOD_OPT.rawValue | BS_WINDOW_MOD_SHIFT.rawValue
     )
     let normMods = mods & modMask
-    let n = Int(min(table.pointee.count, UInt32(BS_PATRON_HOTKEY_TABLE_MAX)))
+    let cntRaw = table.load(fromByteOffset: 4, as: UInt32.self)
+    let n = Int(min(cntRaw, UInt32(BS_PATRON_HOTKEY_TABLE_MAX)))
     if n == 0 { return 0 }
     guard let entriesOff = MemoryLayout<bs_window_patron_hotkey_table_t>.offset(of: \.entries) else { return 0 }
-    let entriesPtr = UnsafeRawPointer(table).advanced(by: entriesOff)
+    let entriesPtr = table.advanced(by: entriesOff)
         .assumingMemoryBound(to: bs_patron_hotkey_entry_t.self)
     let stemOff = MemoryLayout<bs_patron_hotkey_entry_t>.offset(of: \.patron_stem) ?? 0
     let actOff = MemoryLayout<bs_patron_hotkey_entry_t>.offset(of: \.action_id) ?? 0
