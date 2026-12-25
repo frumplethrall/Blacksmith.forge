@@ -5,7 +5,7 @@
 Out of the box, Forge is **100% independent of Wine, FEX, Vulkan, Direct3D, Win32, optional plugins, and desktop UI code**.
 It boots Metal 4, opens a macOS window, compiles binary AIR shaders, schedules TBDR passes, plays CoreAudio, and shuts down cleanly with **zero plugins installed**.
 
-- **Current Version:** `0.4.1.1` (`BS_ABI_GEN = 4`)
+- **Current Version:** `0.4.4.0` (`BS_ABI_GEN = 4`)
 - **Platform:** Apple Silicon macOS (Metal 4.0 / 4.1, arm64)
 - **Languages:** Pure C23 core, plain manual-retain-count Objective-C sealed inside `core/`, Swift C-ABI window shell (`window/`), and grandfathered C++20 inside `smelter/`
 
@@ -61,7 +61,7 @@ flowchart LR
 
 ## Key Capabilities
 
-- **Smelter (`smelter/`):** Guest-blind shader compiler that lowers neutral shader modules and **22** parameterized utility kernels directly into binary **Apple Metal 4 AIR (`.metallib`)**—zero SPIRV-Cross and zero runtime MSL text compilation.
+- **Smelter (`smelter/`):** Guest-blind shader compiler that lowers neutral shader modules and **23** parameterized utility kernels directly into binary **Apple Metal 4 AIR (`.metallib`)**—zero SPIRV-Cross and zero runtime MSL text compilation.
 - **Tongs (`tongs/`):** Metal Tier-2 Argument Buffer planner and UMA descriptor heap engine with lock-free per-recording-stream ring slices, 128-entry pass caches, and 64-entry auto-flushing batch writers.
 - **Anvil (`anvil/`):** Apple Silicon TBDR render graph and sole GPU timeline owner. It fuses matching `bs_pass_sig_t` passes in Tile SRAM, folds clears, swaps texture handles in O(1), manages transient heaps, and orders MetalFX and Post-FX.
 - **Core Polish (`core/polish/`):** Sole `<MetalFX/MetalFX.h>` owner for Spatial, Temporal, Temporal-Denoised, and Frame Interpolation upscaling. It also runs Two-Lane Post-FX with ACES/AgX tonemapping, CAS sharpening, `.cube` 3D LUTs, Bloom, SMAA, Motion Blur, and SDR-to-EDR boost.
