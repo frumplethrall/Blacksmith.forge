@@ -1498,6 +1498,73 @@ static void test_t13_vineyard_app_root_drv_resolution(const char *tmp, const cha
     printf("[PASS] T13: Vineyard app-root driver resolution, dead symlink refresh & dangling x64 prune\n");
 }
 
+static void test_t14_native_darwin_launch_direct_and_loader(const char *tmp_dir) {
+    char root[512], bdir[512], sdir[512], pdir[512], d1[512], d2[512];
+    char c1[512], c2[512], icd[512], tgt[512], wrap[512], probe[512];
+    snprintf(root, sizeof(root), "%s/t14_native", tmp_dir);
+    snprintf(bdir, sizeof(bdir), "%s/build", root);
+    snprintf(sdir, sizeof(sdir), "%s/Shelves", root);
+    snprintf(pdir, sizeof(pdir), "%s/Patrons", root);
+    snprintf(d1, sizeof(d1), "%s/shelf_native_darwin", sdir);
+    snprintf(d2, sizeof(d2), "%s/shelf_native_wrap", sdir);
+    snprintf(c1, sizeof(c1), "%s/shelf.conf", d1);
+    snprintf(c2, sizeof(c2), "%s/shelf.conf", d2);
+    snprintf(icd, sizeof(icd), "%s/blacksmith_icd.json", bdir);
+    snprintf(tgt, sizeof(tgt), "%s/native_app.sh", root);
+    snprintf(wrap, sizeof(wrap), "%s/wrap.sh", d2);
+    snprintf(probe, sizeof(probe), "%s/probe.txt", root);
+    (void)bs_os_mkdir_p(bdir);
+    (void)bs_os_mkdir_p(pdir);
+    (void)bs_os_mkdir_p(d1);
+    (void)bs_os_mkdir_p(d2);
+    write_str(icd, "{}\n");
+    write_str(c1, "id = shelf_native_darwin\nkind = runner\nabi = darwin_arm64\nenv = BS_NATIVE_TAG=direct\n");
+    write_str(c2, "id = shelf_native_wrap\nkind = runner\nabi = darwin_arm64\nloader = wrap.sh\nenv = BS_NATIVE_TAG=wrapped\n");
+    char script[1024];
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "printf 'WINE=%s|LDR=%s|UX=%s|VK=%s|PAT=%s|TAG=%s|ARGS=%s\\n' "
+             "\"$WINEPREFIX\" \"$WINELOADER\" \"$BS_UNIXLIB_PATH\" \"$VK_DRIVER_FILES\" "
+             "\"$BLACKSMITH_PATRONS_DIR\" \"$BS_NATIVE_TAG\" \"$*\" > \"%s\"\n",
+             probe);
+    write_str(tgt, script);
+    CHECK(bs_os_chmod(tgt, 0755u) == 0, "T14 chmod native target");
+    write_str(wrap, "#!/bin/sh\nexec \"$@\" --from-wrap\n");
+    CHECK(bs_os_chmod(wrap, 0755u) == 0, "T14 chmod native wrapper");
+
+    const char *argv1[3] = { tgt, "--hello", "world" };
+    bs_runner_req_t req;
+    bs_mem_zero(NULL, &req, sizeof(req));
+    req.verb = BS_RUNNER_VERB_WAITFOREXITANDRUN;
+    req.build_dir = bdir; req.shelves_dir = sdir; req.patrons_dir = pdir;
+    req.runner_id = "shelf_native_darwin";
+    req.no_app_bundle = 1; req.no_ui_prompt = 1;
+    req.target_argv = argv1; req.target_argc = 3u;
+    bs_runner_result_t res; char err[256];
+    int rc = bs_shopkeep_runner_exec(&req, &res, err, sizeof(err));
+    CHECK(rc == BS_RUNNER_OK && res.exit_code == 0, "T14a direct native launch ok (rc=%d err=%s)", rc, err);
+    char *out1 = read_str(probe);
+    CHECK(out1 && strstr(out1, "WINE=|LDR=|UX=|") != NULL, "T14b zero Wine/Unixlib env leak (%s)", out1 ? out1 : "");
+    CHECK(out1 && strstr(out1, "blacksmith_icd.json") != NULL && strstr(out1, "TAG=direct") != NULL &&
+          strstr(out1, "ARGS=--hello world") != NULL, "T14c ICD + shelf env + args exact (%s)", out1 ? out1 : "");
+    bs_mem_host_free(NULL, out1);
+
+    req.runner_id = "shelf_native_wrap";
+    rc = bs_shopkeep_runner_exec(&req, &res, err, sizeof(err));
+    CHECK(rc == BS_RUNNER_OK && res.exit_code == 0, "T14d wrapped native launch ok (rc=%d err=%s)", rc, err);
+    char *out2 = read_str(probe);
+    CHECK(out2 && strstr(out2, "TAG=wrapped") != NULL && strstr(out2, "--from-wrap") != NULL,
+          "T14e wrapper loader forwarded args (%s)", out2 ? out2 : "");
+    bs_mem_host_free(NULL, out2);
+
+    const char *bad_argv[1] = { "/nonexistent/bs_native_missing_bin" };
+    req.runner_id = "shelf_native_darwin";
+    req.target_argv = bad_argv; req.target_argc = 1u;
+    CHECK(bs_shopkeep_runner_exec(&req, &res, err, sizeof(err)) == BS_RUNNER_ERR_NO_RUNNER,
+          "T14f missing native binary rejected cleanly");
+    printf("[PASS] T14: Native darwin_arm64 runner direct & wrapped launches + clean env\n");
+}
+
 int main(int argc, char **argv) {
     const char *cli = (argc > 1 && argv[1][0]) ? argv[1] : "build/bs_shopkeep_runner";
     char tmp[512];
@@ -1518,12 +1585,13 @@ int main(int argc, char **argv) {
     test_t11_strict_app_root_and_long_temper(tmp, cli);
     test_t12_kind5c_launcher_hardening(tmp);
     test_t13_vineyard_app_root_drv_resolution(tmp, cli);
+    test_t14_native_darwin_launch_direct_and_loader(tmp);
 
     (void)bs_os_remove_tree(tmp);
     if (g_fails != 0) {
         fprintf(stderr, "[FAIL] test_bs_shopkeep_launcher: %d failure(s)\n", g_fails);
         return 1;
     }
-    printf("ALL 13 SHOPKEEP LAUNCHER TESTS PASSED\n");
+    printf("ALL 14 SHOPKEEP LAUNCHER TESTS PASSED\n");
     return 0;
 }
