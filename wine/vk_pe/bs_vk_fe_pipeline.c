@@ -957,6 +957,7 @@ static VkResult vk_comp_create_one(VkDevice device, bs_vk_client_t *cli, vk_pipe
                                    VkPipelineCreateFlags2 pflags,
                                    VkPipeline *out_pipe, uint32_t *created_n) {
     *out_pipe = VK_NULL_HANDLE;
+    if (cs_mid == 0u || !cli) return VK_ERROR_INITIALIZATION_FAILED;
     vk_pipe_obj_t *po = (vk_pipe_obj_t *)bs_mem_host_calloc(NULL, 1u, sizeof(vk_pipe_obj_t));
     if (!po) {
         bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_COMP_PIPELINES,
@@ -964,42 +965,40 @@ static VkResult vk_comp_create_one(VkDevice device, bs_vk_client_t *cli, vk_pipe
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     po->is_compute = 1u;
-    if (cs_mid != 0u && cli) {
-        uint32_t vid = bs_vk_fe_alloc_id(device, VK_ALLOC_ID_CPSO);
-        if (vid == 0u) {
-            bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_COMP_PIPELINES,
-                                      cs_mid, 2u, (uint32_t)VK_ERROR_OUT_OF_HOST_MEMORY);
-            bs_mem_host_free(NULL, po);
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
-        }
-        vk_create_compute_pipe_pkt_t pkt;
-        bs_mem_zero(NULL, &pkt, sizeof(pkt));
-        pkt.pso_slot   = vid;
-        pkt.pso_gen    = 1u;
-        pkt.cs_mod_id  = cs_mid;
-        pkt.spec_count = cs_sc;
-        pkt.fence_slot = VK_FENCE_NONE;
-        bs_mem_copy(NULL, pkt.specs, sizeof(pkt.specs), cs_sp, sizeof(pkt.specs));
-        pkt.pl_id = bs_vk_fe_pipe_layout_id(ci->layout);
-        vk_copy_entry_name(pkt.cs_entry_name, ci->stage.pName);
-        const VkPipelineRobustnessCreateInfo *pipe_rob =
-            (const VkPipelineRobustnessCreateInfo *)bs_vk_fe_find_pnext_const(
-                ci->pNext, VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO);
-        pkt.robust_flags = (uint32_t)vk_resolve_stage_robust(
-            bs_vk_fe_dev_robust_buf(device), pipe_rob, ci->stage.pNext);
-        if ((pflags & (uint64_t)VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0ull) {
-            pkt.comp_flags |= VK_WIRE_COMP_FLAG_DISPATCH_BASE;
-        }
-        if (bs_vk_client_send_pkt(cli, VK_KIND_CREATE_COMPUTE_PIPE, &pkt, (uint32_t)sizeof(pkt)) != BS_VK_CLI_OK) {
-            bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_COMP_PIPELINES,
-                                      vid, 3u, (uint32_t)VK_ERROR_DEVICE_LOST);
-            bs_vk_client_send_destroy_res(cli, VK_DESTROY_KIND_CPSO, vid, 1u);
-            bs_mem_host_free(NULL, po);
-            return VK_ERROR_DEVICE_LOST;
-        }
-        po->pipe_id = vid;
-        (*created_n)++;
+    uint32_t vid = bs_vk_fe_alloc_id(device, VK_ALLOC_ID_CPSO);
+    if (vid == 0u) {
+        bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_COMP_PIPELINES,
+                                  cs_mid, 2u, (uint32_t)VK_ERROR_OUT_OF_HOST_MEMORY);
+        bs_mem_host_free(NULL, po);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
+    vk_create_compute_pipe_pkt_t pkt;
+    bs_mem_zero(NULL, &pkt, sizeof(pkt));
+    pkt.pso_slot   = vid;
+    pkt.pso_gen    = 1u;
+    pkt.cs_mod_id  = cs_mid;
+    pkt.spec_count = cs_sc;
+    pkt.fence_slot = VK_FENCE_NONE;
+    bs_mem_copy(NULL, pkt.specs, sizeof(pkt.specs), cs_sp, sizeof(pkt.specs));
+    pkt.pl_id = bs_vk_fe_pipe_layout_id(ci->layout);
+    vk_copy_entry_name(pkt.cs_entry_name, ci->stage.pName);
+    const VkPipelineRobustnessCreateInfo *pipe_rob =
+        (const VkPipelineRobustnessCreateInfo *)bs_vk_fe_find_pnext_const(
+            ci->pNext, VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO);
+    pkt.robust_flags = (uint32_t)vk_resolve_stage_robust(
+        bs_vk_fe_dev_robust_buf(device), pipe_rob, ci->stage.pNext);
+    if ((pflags & (uint64_t)VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0ull) {
+        pkt.comp_flags |= VK_WIRE_COMP_FLAG_DISPATCH_BASE;
+    }
+    if (bs_vk_client_send_pkt(cli, VK_KIND_CREATE_COMPUTE_PIPE, &pkt, (uint32_t)sizeof(pkt)) != BS_VK_CLI_OK) {
+        bs_vk_fe_nibbler_emit_dev(device, VK_FE_NIB_VK_ERROR, VK_FE_OP_CREATE_COMP_PIPELINES,
+                                  vid, 3u, (uint32_t)VK_ERROR_DEVICE_LOST);
+        bs_vk_client_send_destroy_res(cli, VK_DESTROY_KIND_CPSO, vid, 1u);
+        bs_mem_host_free(NULL, po);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    po->pipe_id = vid;
+    (*created_n)++;
     *out_pipe = (VkPipeline)(uintptr_t)po;
     if (pc) __atomic_fetch_add(&pc->pipelines_built, 1u, __ATOMIC_RELEASE);
     return VK_SUCCESS;
@@ -1009,7 +1008,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice device, VkPipel
                                                         uint32_t count, const VkComputePipelineCreateInfo *pInfos,
                                                         const VkAllocationCallbacks *a, VkPipeline *pPipes) {
     (void)a;
+    if (count == 0u) return VK_SUCCESS;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(device);
+    if (!cli || !pInfos || !pPipes) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0u; i < count; i++) pPipes[i] = VK_NULL_HANDLE;
     vk_pipe_cache_obj_t *pc = vk_pipe_cache_from_handle(cache);
     vk_pipe_batch_fb_t b;
     vk_pipe_batch_fb_init(&b, count);
@@ -1051,6 +1053,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice device, VkPipel
         VkResult r = vk_comp_create_one(device, cli, pc, ci, cs_mid, cs_sp, cs_sc, pflags, &pPipes[i], &created_n);
         if (cs_inline_mod != VK_NULL_HANDLE) vkDestroyShaderModule(device, cs_inline_mod, NULL);
         if (r != VK_SUCCESS) {
+            if (b.fbs) b.fbs[i] = NULL;
             ret = r;
             if (r == VK_ERROR_DEVICE_LOST) break;
         }
