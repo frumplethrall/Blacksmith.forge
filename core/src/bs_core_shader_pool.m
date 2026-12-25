@@ -496,12 +496,17 @@ static int sh_try_bind_libs(core_shader_slots_t *st, const sh_lib_req_set_t *req
     return ((*req->resolved_mask & req_mask) == req_mask) ? 1 : 0;
 }
 
-static int sh_any_unresolved_lib_dead(const core_shader_slots_t *st, const sh_lib_req_set_t *req) {
+static int sh_any_unresolved_lib_dead(const core_shader_slots_t *st,
+                                      const sh_lib_req_set_t *req, int idle_libs) {
     for (uint32_t i = 0u; i < req->count; i++) {
         uint64_t lid_raw = req->lib_ids[i];
         if (lid_raw == 0ull || (*req->resolved_mask & (1u << i)) != 0u) continue;
         uint8_t state = core_shader_slots_lib_state(st, (bs_lib_id){ lid_raw });
-        if (state != CORE_SH_LIB_SUBMITTED) return 1;
+        if (idle_libs ? (state != CORE_SH_LIB_SUBMITTED)
+                      : (state == CORE_SH_LIB_FAILED || state == CORE_SH_LIB_DEAD ||
+                         state == CORE_SH_LIB_FREE)) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -620,14 +625,17 @@ void core_shader_pool_vt_note_present(bs_core_shader_t *sh) {
     if (!sh || !sh->pool) return;
     core_shader_pool_t *pool = sh->pool;
     double now = core_sync_mono_ms();
+    bs_lock_lock(&pool->lock);
     if (pool->last_present_ms > 0.0 && (now - pool->last_present_ms) <= 60.0) {
         if (pool->fast_flip_streak < 16u) pool->fast_flip_streak++;
     } else {
         pool->fast_flip_streak = 0u;
     }
     pool->last_present_ms = now;
+    uint32_t streak = pool->fast_flip_streak;
+    bs_lock_unlock(&pool->lock);
     uint32_t infl = __atomic_load_n(&pool->compile_inflight, __ATOMIC_RELAXED);
-    uint32_t want_gp = (pool->fast_flip_streak >= 8u && infl <= 16u) ? 1u : 0u;
+    uint32_t want_gp = (streak >= 8u && infl <= 16u) ? 1u : 0u;
     uint32_t prev_gp = __atomic_exchange_n(&pool->gameplay_mode, want_gp, __ATOMIC_RELEASE);
     if (prev_gp && !want_gp) bs_waitword_wake_all(&pool->work_ww);
 }
@@ -784,6 +792,7 @@ static void sh_wait_compiled_handle(bs_core_shader_t *sh, const char *label, uin
         uint64_t seq = core_shader_ring_progress_seq(ring);
         if (is_failed_fn(sh, raw_id)) break;
         if (core_shader_pool_vt_drain_compiled(sh) == 0u) {
+            sh_pool_drop_orphans(pool);
             if (is_failed_fn(sh, raw_id)) break;
             uint32_t inf = __atomic_load_n(&pool->compile_inflight, __ATOMIC_ACQUIRE);
             double now_ms = core_sync_mono_ms();
@@ -864,7 +873,7 @@ typedef struct sh_orphan_drop {
 } sh_orphan_drop_t;
 
 static void sh_drop_orphan_vec_locked(core_shader_slots_t *st, sh_ptr_vec_t *waiters,
-                                      uint32_t job_kind, sh_orphan_drop_t *drops,
+                                      uint32_t job_kind, int idle_libs, sh_orphan_drop_t *drops,
                                       uint32_t *drop_cnt, uint32_t drop_cap,
                                       sh_ptr_vec_t *to_free) {
     size_t w = 0u;
@@ -887,7 +896,7 @@ static void sh_drop_orphan_vec_locked(core_shader_slots_t *st, sh_ptr_vec_t *wai
             raw_id = j->cid.raw;
             ring_kind = 2u;
         }
-        if (sh_any_unresolved_lib_dead(st, &req) && *drop_cnt < drop_cap) {
+        if (sh_any_unresolved_lib_dead(st, &req, idle_libs) && *drop_cnt < drop_cap) {
             drops[(*drop_cnt)++] = (sh_orphan_drop_t){ ring_kind, raw_id };
             (void)sh_ptr_vec_push(to_free, it);
         } else {
@@ -907,13 +916,14 @@ static void sh_pool_drop_orphans(core_shader_pool_t *pool) {
     int woke_ready = 0;
 
     bs_lock_lock(&pool->lock);
-    if (sh_libs_empty_locked(pool) && pool->active_libs == 0u) {
+    int idle_libs = (sh_libs_empty_locked(pool) && pool->active_libs == 0u) ? 1 : 0;
+    if (pool->wait_psos.count > 0u || pool->wait_mpsos.count > 0u || pool->wait_cpsos.count > 0u) {
         size_t prev_ready = pool->pso_q.count + pool->mpso_q.count + pool->cpso_q.count;
         sh_deliver_lib_and_wake_locked(pool, NULL);
         woke_ready = (pool->pso_q.count + pool->mpso_q.count + pool->cpso_q.count > prev_ready) ? 1 : 0;
-        sh_drop_orphan_vec_locked(sh->slots, &pool->wait_psos,  2u, drops, &drop_cnt, 128u, &free_pso);
-        sh_drop_orphan_vec_locked(sh->slots, &pool->wait_mpsos, 4u, drops, &drop_cnt, 128u, &free_mpso);
-        sh_drop_orphan_vec_locked(sh->slots, &pool->wait_cpsos, 3u, drops, &drop_cnt, 128u, &free_cpso);
+        sh_drop_orphan_vec_locked(sh->slots, &pool->wait_psos,  2u, idle_libs, drops, &drop_cnt, 128u, &free_pso);
+        sh_drop_orphan_vec_locked(sh->slots, &pool->wait_mpsos, 4u, idle_libs, drops, &drop_cnt, 128u, &free_mpso);
+        sh_drop_orphan_vec_locked(sh->slots, &pool->wait_cpsos, 3u, idle_libs, drops, &drop_cnt, 128u, &free_cpso);
     }
     bs_lock_unlock(&pool->lock);
 
@@ -1157,8 +1167,10 @@ static void sh_exec_lib_work(core_shader_pool_t *pool, uint32_t wid,
     else if (unlocked == 1u)          wake_mode = 1;
     bs_lock_unlock(&pool->lock);
 
+    int lib_failed = (lib == nil) ? 1 : 0;
     [lib release];
     sh_lib_job_free(lj);
+    if (lib_failed) sh_pool_drop_orphans(pool);
     if (wake_mode == 2)      bs_waitword_wake_all(&pool->work_ww);
     else if (wake_mode == 1) bs_waitword_wake_one(&pool->work_ww);
     sh_inflight_dec(pool);
@@ -1195,7 +1207,9 @@ static void sh_exec_pso_work(core_shader_pool_t *pool, uint32_t wid, sh_pso_job_
                          "pso_xpc_recovered", __func__, pj->pkt.slot, pj->pkt.gen,
                          BS_NIB_FMT_U32, "worker", wid);
     }
-    uint32_t max_bufs = sh->hw_scope.max_arg_buf_binds ? sh->hw_scope.max_arg_buf_binds : 31u;
+    bs_core_hw_scope_t hs;
+    core_shader_copy_hw_scope(sh, &hs);
+    uint32_t max_bufs = hs.max_arg_buf_binds ? hs.max_arg_buf_binds : 31u;
     uint8_t did_slot = ((pj->pkt.pso_flags & BS_CORE_PSO_FLAG_USES_DRAW_ID) != 0u &&
                         pj->pkt.draw_id_buf_slot < max_bufs)
                            ? (uint8_t)pj->pkt.draw_id_buf_slot : BS_CORE_SLOT_UNSET;
@@ -1246,7 +1260,9 @@ static void sh_exec_mesh_work(core_shader_pool_t *pool, uint32_t wid, sh_mesh_ps
                          "mesh_pso_xpc_recovered", __func__, mj->pkt.slot, mj->pkt.gen,
                          BS_NIB_FMT_U32, "worker", wid);
     }
-    uint32_t max_bufs = sh->hw_scope.max_arg_buf_binds ? sh->hw_scope.max_arg_buf_binds : 31u;
+    bs_core_hw_scope_t hs;
+    core_shader_copy_hw_scope(sh, &hs);
+    uint32_t max_bufs = hs.max_arg_buf_binds ? hs.max_arg_buf_binds : 31u;
     uint8_t did_slot = ((mj->pkt.pso_flags & BS_CORE_PSO_FLAG_USES_DRAW_ID) != 0u &&
                         mj->pkt.draw_id_buf_slot < max_bufs)
                            ? (uint8_t)mj->pkt.draw_id_buf_slot : BS_CORE_SLOT_UNSET;
@@ -1312,7 +1328,7 @@ static void sh_worker_main(void *arg) {
     core_shader_pool_t *pool = wa->pool;
     uint32_t            wid  = wa->wid;
     bs_os_qos_t cur_qos = BS_OS_QOS_USER_INITIATED;
-    int cur_prio = (wid < pool->super_cores) ? 0 : -2;
+    int cur_prio = (wid < __atomic_load_n(&pool->super_cores, __ATOMIC_ACQUIRE)) ? 0 : -2;
     bs_os_thread_set_qos(cur_qos, cur_prio);
 
     for (;;) {
@@ -1325,7 +1341,7 @@ static void sh_worker_main(void *arg) {
                 bs_lock_unlock(&pool->lock);
                 return;
             }
-            base_prio = (wid < pool->super_cores) ? 0 : -2;
+            base_prio = (wid < __atomic_load_n(&pool->super_cores, __ATOMIC_RELAXED)) ? 0 : -2;
             uint32_t active_w = pool->max_active_workers;
             if (wid < active_w && sh_can_run_work_locked(pool)) {
                 uint32_t small_lane_cnt = (active_w >= 6u) ? (active_w / 3u) : 1u;
@@ -1689,7 +1705,9 @@ void core_shader_pool_apply_temper(core_shader_pool_t *pool,
     __atomic_store_n(&pool->max_active_workers, want, __ATOMIC_RELEASE);
     uint32_t hw_tasks = pool->hw_max_mtl_comp_tasks ? pool->hw_max_mtl_comp_tasks : want;
     pool->max_mtl_comp_tasks = (want < hw_tasks) ? want : hw_tasks;
-    pool->super_cores = (profile->super_cores <= want) ? profile->super_cores : want;
+    __atomic_store_n(&pool->super_cores,
+                     (profile->super_cores <= want) ? profile->super_cores : want,
+                     __ATOMIC_RELEASE);
     bs_lock_unlock(&pool->lock);
     bs_waitword_wake_all(&pool->work_ww);
 }

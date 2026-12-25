@@ -1041,6 +1041,52 @@ static int check_pso_burst_and_boost_clear_gameplay_mode_gpu(void) {
     return 0;
 }
 
+/* ---- T9: orphaned failed-lib CPSO fails fast without 60s hang + stat_total counts CPSOs ---- */
+static int check_failed_lib_orphan_wait_fast_fail_gpu(void) {
+    core_test_ctx_t s;
+    if (!create_with_cache(&s, NULL)) return 1;
+    uint8_t bad_air[32];
+    (void)bs_mem_fill(NULL, bad_air, 0xFFu, sizeof(bad_air));
+    bad_air[0] = 'M'; bad_air[1] = 'T'; bad_air[2] = 'L'; bad_air[3] = 'B';
+    bs_lib_id flib = s.sv->submit_lib(s.sh, BS_CORE_LIB_FLAG_AIR_BINARY, 0u,
+                                      bad_air, (uint32_t)sizeof(bad_air));
+    s.sv->flush_compiles(s.sh);
+    bs_core_compute_pso_desc_t cp;
+    (void)bs_mem_zero(NULL, &cp, sizeof(cp));
+    snprintf(cp.cs_entry, sizeof(cp.cs_entry), "cs_missing");
+    bs_cpso_id cid = s.sv->submit_cpso(s.sh, &cp, flib, NULL, 0u);
+
+    uint64_t t0 = bs_os_uptime_ns();
+    bs_core_cmd_enc_t *enc = s.cv->enc_primary(s.cmd);
+    s.cv->enc_begin(enc);
+    core_test_enc_dispatch(&s, enc, cid, 1u, 1u, 1u, 1u, 1u, 1u);
+    s.cv->enc_end(enc);
+    uint64_t dt_ms = (bs_os_uptime_ns() - t0) / 1000000ull;
+
+    bs_lib_id good_lib = s.sv->submit_lib(s.sh, BS_CORE_LIB_FLAG_AIR_BINARY, 0u,
+                                          test_core_pso_cache_air_bytes(),
+                                          test_core_pso_cache_air_len());
+    bs_core_spec_const_t specs[3];
+    fill_pso_specs(specs, 0u, 9001u, 1);
+    (void)bs_mem_zero(NULL, &cp, sizeof(cp));
+    snprintf(cp.cs_entry, sizeof(cp.cs_entry), "cs_pso_var");
+    bs_cpso_id good_cid = s.sv->submit_cpso(s.sh, &cp, good_lib, specs, 3u);
+    s.sv->flush_compiles(s.sh);
+    bs_core_shader_build_stats_t st = { 0 };
+    s.sv->get_build_stats(s.sh, &st);
+    int good_ready = s.sv->is_cpso_ready(s.sh, good_cid);
+    core_test_destroy(&s);
+
+    if (dt_ms >= 500ull || !good_ready || st.jobs_total < 1u) {
+        fprintf(stderr, "FAIL T9_ORPHAN_FAST_FAIL: dt_ms=%llu good_ready=%d jobs_total=%u\n",
+                (unsigned long long)dt_ms, good_ready, st.jobs_total);
+        return 1;
+    }
+    printf("PASS T9_ORPHAN_FAST_FAIL_AND_CPSO_STAT_TOTAL (dt=%llums jobs_total=%u)\n",
+           (unsigned long long)dt_ms, st.jobs_total);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     char exe[PATH_MAX], root[PATH_MAX];
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1063,6 +1109,7 @@ int main(int argc, char **argv) {
     fails += check_non_blocking_bg_archive_flush_gpu(root);
     fails += check_concurrent_fail_isolation_gpu();
     fails += check_pso_burst_and_boost_clear_gameplay_mode_gpu();
+    fails += check_failed_lib_orphan_wait_fast_fail_gpu();
     if (fails) {
         fprintf(stderr, "=== test_bs_core_pso_cache_gpu: %d FAILED ===\n", fails);
         return 1;

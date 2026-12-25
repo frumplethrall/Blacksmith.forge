@@ -776,9 +776,15 @@ static id<MTLRenderPipelineState> NS_RETURNS_RETAINED acquire_blend_base_pso(
  * Render, Mesh & Compute PSO Single-Pass Compile Runners
  * ============================================================================ */
 
-static uint32_t jobs_pso_did_slot(const bs_core_shader_t *sh,
+static size_t jobs_cstr_len(const char *s, size_t cap) {
+    size_t n = 0u;
+    while (n < cap && s[n] != '\0') n++;
+    return n;
+}
+
+static uint32_t jobs_pso_did_slot(const bs_core_hw_scope_t *hs,
                                   uint32_t pso_flags, uint32_t draw_id_buf_slot) {
-    uint32_t max_buf = (sh && sh->hw_scope.max_arg_buf_binds) ? sh->hw_scope.max_arg_buf_binds : 31u;
+    uint32_t max_buf = (hs && hs->max_arg_buf_binds) ? hs->max_arg_buf_binds : 31u;
     return ((pso_flags & BS_CORE_PSO_FLAG_USES_DRAW_ID) != 0u && draw_id_buf_slot < max_buf)
                ? draw_id_buf_slot : BS_CORE_SLOT_UNSET;
 }
@@ -789,10 +795,12 @@ static void jobs_extract_render_manifest_if_capture(bs_core_shader_t *sh,
                                                     uint32_t pso_flags, uint32_t draw_id_buf_slot,
                                                     bs_core_pso_manifest_t *out_manifest) {
     if (!out_manifest || !pso || !jobs_capture_on(sh)) return;
+    bs_core_hw_scope_t hs;
+    core_shader_copy_hw_scope(sh, &hs);
     MTLRenderPipelineReflection *ref = pso.reflection ? pso.reflection
                                                       : (base_pso ? base_pso.reflection : nil);
     core_shader_extract_render_manifest(
-        ref, &sh->hw_scope, jobs_pso_did_slot(sh, pso_flags, draw_id_buf_slot), out_manifest);
+        ref, &hs, jobs_pso_did_slot(&hs, pso_flags, draw_id_buf_slot), out_manifest);
 }
 
 static void jobs_note_compile_fail(bs_core_shader_t *sh, uint32_t kind, const char *fn_name,
@@ -973,9 +981,13 @@ id<MTLRenderPipelineState> NS_RETURNS_RETAINED core_shader_exec_mesh_pso(
 
 static int cpso_dedup_match(const core_cpso_dedup_entry_t *de, uint64_t chash,
                             const void *lptr, const bs_core_compute_pso_desc_t *pkt) {
-    return (de->hash == chash && de->lib_ptr == lptr && de->pso != nil &&
-            de->wg[0] == pkt->wg_x && de->wg[1] == pkt->wg_y && de->wg[2] == pkt->wg_z &&
-            strncmp(de->entry, pkt->cs_entry, sizeof(de->entry)) == 0) ? 1 : 0;
+    if (de->hash != chash || de->lib_ptr != lptr || de->pso == nil ||
+        de->wg[0] != pkt->wg_x || de->wg[1] != pkt->wg_y || de->wg[2] != pkt->wg_z) {
+        return 0;
+    }
+    size_t n = jobs_cstr_len(pkt->cs_entry, sizeof(pkt->cs_entry));
+    return (n < sizeof(de->entry) && de->entry[n] == '\0' &&
+            (n == 0u || bs_mem_cmp(de->entry, pkt->cs_entry, n) == 0)) ? 1 : 0;
 }
 
 static id<MTLComputePipelineState> NS_RETURNS_RETAINED cpso_dedup_lookup(
@@ -1038,8 +1050,10 @@ static void cpso_dedup_store(core_shader_jobs_t *cc, uint64_t chash, const void 
     dst->wg[0]    = pkt->wg_x;
     dst->wg[1]    = pkt->wg_y;
     dst->wg[2]    = pkt->wg_z;
-    strncpy(dst->entry, pkt->cs_entry, sizeof(dst->entry) - 1u);
-    dst->entry[sizeof(dst->entry) - 1u] = '\0';
+    size_t elen = jobs_cstr_len(pkt->cs_entry, sizeof(pkt->cs_entry));
+    if (elen >= sizeof(dst->entry)) elen = sizeof(dst->entry) - 1u;
+    if (elen > 0u) (void)bs_mem_copy(NULL, dst->entry, sizeof(dst->entry) - 1u, pkt->cs_entry, elen);
+    dst->entry[elen] = '\0';
     dst->lib_ref  = [clib retain];
     dst->pso      = [pso retain];
     bs_lock_unlock(&cc->dedup_lock);
@@ -1066,6 +1080,7 @@ id<MTLComputePipelineState> NS_RETURNS_RETAINED core_shader_exec_cpso(
     }
     id<MTLComputePipelineState> pso = nil;
     @autoreleasepool {
+        if (cc) __atomic_fetch_add(&cc->stat_total, 1u, __ATOMIC_RELAXED);
         const void *lptr = (const void *)clib;
         uint64_t chash = BS_HASH_FNV64_SEED;
         chash = bs_hash_fnv64_u64(chash, (uint64_t)(uintptr_t)lptr);
@@ -1102,7 +1117,9 @@ id<MTLComputePipelineState> NS_RETURNS_RETAINED core_shader_exec_cpso(
             }
         }
         if (jobs_capture_on(sh) && out_manifest && pso) {
-            core_shader_extract_compute_manifest(pso.reflection, &sh->hw_scope, out_manifest);
+            bs_core_hw_scope_t hs;
+            core_shader_copy_hw_scope(sh, &hs);
+            core_shader_extract_compute_manifest(pso.reflection, &hs, out_manifest);
         }
     }
     return pso;

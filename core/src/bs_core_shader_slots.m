@@ -65,7 +65,7 @@ static bs_lock_t *sh_stripe_lock(const core_shader_slots_t *st, uint32_t slot) {
 static bs_core_pso_manifest_t *sh_manifest_prealloc(bs_core_pso_manifest_t *const *slot_ptr,
                                                     const bs_core_pso_manifest_t *mf) {
     if (!mf || (!mf->valid && !mf->pass_sig.valid)) return NULL;
-    if (__atomic_load_n(slot_ptr, __ATOMIC_RELAXED) != NULL) return NULL;
+    if (__atomic_load_n(slot_ptr, __ATOMIC_ACQUIRE) != NULL) return NULL;
     return (bs_core_pso_manifest_t *)bs_mem_host_calloc(NULL, 1u, sizeof(bs_core_pso_manifest_t));
 }
 
@@ -415,7 +415,7 @@ void core_shader_slots_set_pso_meta(core_shader_slots_t *st, bs_pso_id pid,
         e->uses_disc_ts = uses_ts;
         if (mf && (mf->valid || mf->pass_sig.valid)) {
             if (!e->manifest && fresh) {
-                e->manifest = fresh;
+                __atomic_store_n(&e->manifest, fresh, __ATOMIC_RELEASE);
                 fresh = NULL;
             }
             if (e->manifest) {
@@ -684,7 +684,7 @@ void core_shader_slots_set_cpso_meta(core_shader_slots_t *st, bs_cpso_id cid,
     if (e->gen == gen) {
         if (mf && (mf->valid || mf->pass_sig.valid)) {
             if (!e->manifest && fresh) {
-                e->manifest = fresh;
+                __atomic_store_n(&e->manifest, fresh, __ATOMIC_RELEASE);
                 fresh = NULL;
             }
             if (e->manifest) {

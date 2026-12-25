@@ -32,7 +32,9 @@ bs_core_shader_t *core_shader_create(id<MTLDevice> device,
     sh->res             = res;
     sh->nibbler         = nibbler;
     sh->pso_cache_epoch = cfg ? cfg->pso_cache_epoch : 0u;
-    if (cfg) sh->hw_scope = cfg->hw_scope;
+    sh->hw_scope_lock   = (bs_lock_t)BS_LOCK_INIT;
+    if (cfg) (void)bs_mem_copy(NULL, &sh->hw_scope, sizeof(sh->hw_scope),
+                               &cfg->hw_scope, sizeof(cfg->hw_scope));
     sh->build           = core_shader_build_create(device, nibbler, cfg);
     sh->jobs            = sh->build
         ? core_shader_jobs_create(cfg ? (int)cfg->no_specialize : 0,
@@ -54,7 +56,10 @@ void core_shader_apply_temper_fence(bs_core_shader_t *sh, const bs_temper_profil
         bs_core_caps_t caps;
         (void)bs_mem_zero(NULL, &caps, sizeof(caps));
         bs_core_resource_get_contract_v1()->get_caps(sh->res, &caps);
-        sh->hw_scope = caps.hw_scope;
+        bs_lock_lock(&sh->hw_scope_lock);
+        (void)bs_mem_copy(NULL, &sh->hw_scope, sizeof(sh->hw_scope),
+                          &caps.hw_scope, sizeof(caps.hw_scope));
+        bs_lock_unlock(&sh->hw_scope_lock);
     }
     if (sh->pool) core_shader_pool_apply_temper(sh->pool, profile);
 }

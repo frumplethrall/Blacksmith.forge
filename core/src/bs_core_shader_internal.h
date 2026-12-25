@@ -16,6 +16,7 @@
 #include "bs_core_sync_lane.h"
 #include "bs_core_sync_pool.h"
 #include "bs_bellows_futex.h"
+#include "bs_bellows_lock.h"
 
 typedef struct core_shader_build   core_shader_build_t;
 typedef struct core_shader_flush   core_shader_flusher_t;
@@ -30,6 +31,7 @@ struct bs_core_shader {
     bs_nibbler_t        *nibbler;
     uint32_t             pso_cache_epoch;
     volatile int         stop_requested;
+    bs_lock_t            hw_scope_lock;
     bs_core_hw_scope_t   hw_scope;
     core_shader_build_t *build;
     core_shader_jobs_t  *jobs;
@@ -57,6 +59,10 @@ enum core_sh_lib_state {
     CORE_SH_LIB_FAILED    = 4u,
     CORE_SH_LIB_DEAD      = 5u,
 };
+
+/* bs_core_shader_reflect.m leaf thread-safe hw_scope snapshot helper */
+void                 core_shader_copy_hw_scope(const bs_core_shader_t *sh,
+                                               bs_core_hw_scope_t *out);
 
 /* bs_core_shader_build.m lifecycle & contract hooks (called by bs_core_shader.m) */
 core_shader_build_t *core_shader_build_create(id<MTLDevice> device,

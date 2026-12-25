@@ -31,6 +31,18 @@ uint8_t core_shader_map_mtl_data_type(MTLDataType dt) {
     return (v < 56u) ? kMtlDataTypeToDtype[v] : BS_CORE_DT_ANY;
 }
 
+void core_shader_copy_hw_scope(const bs_core_shader_t *sh, bs_core_hw_scope_t *out) {
+    if (!out) return;
+    if (!sh) {
+        (void)bs_mem_zero(NULL, out, sizeof(*out));
+        return;
+    }
+    bs_lock_t *lk = (bs_lock_t *)&sh->hw_scope_lock;
+    bs_lock_lock(lk);
+    (void)bs_mem_copy(NULL, out, sizeof(*out), &sh->hw_scope, sizeof(sh->hw_scope));
+    bs_lock_unlock(lk);
+}
+
 void core_shader_pass_sig_finalize(bs_pass_sig_t *sig) {
     if (!sig) return;
     if (sig->sample_count == 0u) sig->sample_count = 1u;
@@ -56,11 +68,17 @@ static void pass_sig_populate_common(bs_pass_sig_t *out, int no_rast,
         out->color_fmts[0] = (color_format != 0xFFFFFFFFu) ? (uint16_t)color_format : 0u;
         uint32_t ec = extra_count;
         if (ec > BS_CORE_MAX_COLOR_ATTS - 1u) ec = BS_CORE_MAX_COLOR_ATTS - 1u;
-        for (uint32_t i = 0u; i < ec; i++) out->color_fmts[i + 1u] = (uint16_t)extra_formats[i];
+        for (uint32_t i = 0u; i < ec; i++) {
+            uint32_t ef = extra_formats[i];
+            out->color_fmts[i + 1u] = (ef != 0xFFFFFFFFu) ? (uint16_t)ef : 0u;
+        }
     }
-    out->depth_fmt    = (depth_format == (uint32_t)MTLPixelFormatStencil8) ? 0u : (uint16_t)depth_format;
-    out->stencil_fmt  = (depth_format == (uint32_t)MTLPixelFormatDepth32Float_Stencil8 ||
-                         depth_format == (uint32_t)MTLPixelFormatStencil8) ? (uint16_t)depth_format : 0u;
+    uint32_t df = (depth_format != 0xFFFFFFFFu) ? depth_format : 0u;
+    int stencil_only = (df == (uint32_t)MTLPixelFormatStencil8 ||
+                        df == (uint32_t)MTLPixelFormatX32_Stencil8) ? 1 : 0;
+    out->depth_fmt    = stencil_only ? 0u : (uint16_t)df;
+    out->stencil_fmt  = (stencil_only || df == (uint32_t)MTLPixelFormatDepth32Float_Stencil8)
+                            ? (uint16_t)df : 0u;
     out->sample_count = (uint8_t)(sample_count ? sample_count : 1u);
     core_shader_pass_sig_finalize(out);
 }
@@ -78,7 +96,9 @@ void core_shader_pass_sig_from_mesh_pso(const bs_core_mesh_pso_desc_t *pkt, bs_p
     if (!out) return;
     (void)bs_mem_zero(NULL, out, sizeof(*out));
     if (!pkt) return;
-    int no_rast = (pkt->raster_discard != 0u || pkt->fs_entry[0] == '\0') ? 1 : 0;
+    int no_rast = (pkt->raster_discard != 0u ||
+                   (pkt->pso_flags & BS_CORE_PSO_FLAG_RASTER_DISCARD) != 0u ||
+                   pkt->fs_entry[0] == '\0') ? 1 : 0;
     pass_sig_populate_common(out, no_rast, pkt->color_format, pkt->extra_color_count,
                              pkt->extra_color_formats, pkt->depth_format, pkt->sample_count);
 }

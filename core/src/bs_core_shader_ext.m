@@ -259,7 +259,9 @@ id<MTLDepthStencilState> NS_RETURNS_RETAINED core_shader_copy_ds(
     bs_lock_lock(lk);
     if (e->gen == gen && e->obj) {
         id<MTLDepthStencilState> pick = e->obj;
-        if (aspect_mask == 1u) {
+        if (aspect_mask == 0u) {
+            pick = ext->ds_noop;
+        } else if (aspect_mask == 1u) {
             if (e->stencil_active) pick = e->depth_only ? e->depth_only : ext->ds_noop;
         } else if (aspect_mask == 2u) {
             if (e->depth_active) pick = e->stencil_only ? e->stencil_only : ext->ds_noop;
@@ -457,12 +459,14 @@ static bs_pso_id install_sync_render_pso(bs_core_shader_t *sh, const bs_core_pso
     if (!sh || !pkt || !pso) return (bs_pso_id){ 0ull };
     bs_core_pso_manifest_t mf;
     (void)bs_mem_zero(NULL, &mf, sizeof(mf));
-    uint32_t max_bufs = sh->hw_scope.max_arg_buf_binds ? sh->hw_scope.max_arg_buf_binds : 31u;
+    bs_core_hw_scope_t hs;
+    core_shader_copy_hw_scope(sh, &hs);
+    uint32_t max_bufs = hs.max_arg_buf_binds ? hs.max_arg_buf_binds : 31u;
     uint8_t did_slot = ((pkt->pso_flags & BS_CORE_PSO_FLAG_USES_DRAW_ID) != 0u &&
                         pkt->draw_id_buf_slot < max_bufs)
                            ? (uint8_t)pkt->draw_id_buf_slot : BS_CORE_SLOT_UNSET;
     if (sh_ext_capture_on(sh)) {
-        core_shader_extract_render_manifest(pso.reflection, &sh->hw_scope, (uint32_t)did_slot, &mf);
+        core_shader_extract_render_manifest(pso.reflection, &hs, (uint32_t)did_slot, &mf);
     }
     core_shader_pass_sig_from_pso(pkt, &mf.pass_sig);
     int no_rast = ((pkt->pso_flags & BS_CORE_PSO_FLAG_RASTER_DISCARD) != 0u) ? 1 : 0;
@@ -634,7 +638,9 @@ bs_cpso_id core_shader_ext_vt_create_linked_cpso(
     bs_core_pso_manifest_t mf;
     (void)bs_mem_zero(NULL, &mf, sizeof(mf));
     if (sh_ext_capture_on(sh)) {
-        core_shader_extract_compute_manifest(cpso.reflection, &sh->hw_scope, &mf);
+        bs_core_hw_scope_t hs;
+        core_shader_copy_hw_scope(sh, &hs);
+        core_shader_extract_compute_manifest(cpso.reflection, &hs, &mf);
     }
     bs_cpso_id cid = core_shader_install_sync_cpso(sh, cpso, &mf);
     [cpso release];
@@ -892,7 +898,9 @@ bs_vft_id core_shader_ext_vt_create_vft(bs_core_shader_t *sh,
                                         const bs_core_vis_func_table_desc_t *desc,
                                         bs_pso_id rpso_id, bs_cpso_id cpso_id,
                                         const bs_bin_func_id *bins, uint32_t bin_cnt) {
-    uint32_t max_fc = (desc && desc->bin_slots_ptr) ? BS_CORE_MAX_LINKED_FUNCS : 16u;
+    int has_opt_a_bins = (bins && bin_cnt > 0u) ? 1 : 0;
+    uint32_t max_fc = (desc && (desc->bin_slots_ptr || has_opt_a_bins))
+                          ? BS_CORE_MAX_LINKED_FUNCS : 16u;
     if (!sh || !sh->ext || !desc || desc->func_count == 0u || desc->func_count > max_fc) {
         return (bs_vft_id){ 0ull };
     }
@@ -917,9 +925,11 @@ bs_vft_id core_shader_ext_vt_create_vft(bs_core_shader_t *sh,
         if (vft) {
             for (uint32_t i = 0u; i < desc->func_count; i++) {
                 bs_bin_func_id bid = (bins && i < bin_cnt) ? bins[i] : (bs_bin_func_id){ 0ull };
-                const char *nm = fnames ? fnames[i] : NULL;
+                const char *nm = (fnames && i < 16u) ? fnames[i] : NULL;
+                uint32_t raw_slot = (raw_bslots && (desc->bin_slots_ptr || i < 16u))
+                                        ? raw_bslots[i] : 0u;
                 id<MTLFunctionHandle> fh = resolve_one_func_handle(sh, cpso, rpso, stg, bid, nm);
-                int requested = ((raw_bslots && raw_bslots[i] != 0u) ||
+                int requested = (raw_slot != 0u ||
                                  BS_BIN_FUNC_ID_IS_VALID(bid) || (nm && nm[0] != '\0')) ? 1 : 0;
                 if (fh) {
                     [vft setFunction:fh atIndex:i];

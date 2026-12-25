@@ -198,6 +198,7 @@ static void sh_flusher_run_rotation(core_shader_flusher_t *fl) {
         fl->flush_requested = 0;
         __atomic_store_n(&fl->flush_in_flight, 0, __ATOMIC_RELEASE);
         bs_lock_unlock(&fl->lock);
+        if (fl->pool_wake_ww) bs_waitword_wake_all(fl->pool_wake_ww);
         return;
     }
 
@@ -208,6 +209,7 @@ static void sh_flusher_run_rotation(core_shader_flusher_t *fl) {
         __atomic_store_n(&fl->flush_in_flight, 0, __ATOMIC_RELEASE);
         bs_lock_unlock(&fl->lock);
         sh_compiler_gen_destroy(next_gen);
+        if (fl->pool_wake_ww) bs_waitword_wake_all(fl->pool_wake_ww);
         return;
     }
     old_gen             = fl->cur_gen;
@@ -367,7 +369,6 @@ void core_shader_flusher_shutdown(core_shader_flusher_t *fl, uint32_t main_captu
     core_shader_release_archive(sh);
     if (!core_shader_cache_path(sh)) return;
 
-    int flushed_any = (fl->flushed_shards > 0u) ? 1 : 0;
     sh_compiler_gen_t *g = fl->cur_gen;
     if (g && g->serializer != nil) {
         uint32_t pending = __atomic_load_n(&g->captured_cold, __ATOMIC_ACQUIRE);
@@ -377,10 +378,9 @@ void core_shader_flusher_shutdown(core_shader_flusher_t *fl, uint32_t main_captu
         }
         if (pending > 0u && core_shader_flush_serializer(sh, g->serializer)) {
             fl->flushed_shards++;
-            flushed_any = 1;
         }
     }
-    if (!flushed_any && main_captured > 0u && !had_existing_archive) {
+    if (main_captured > 0u) {
         (void)core_shader_flush_main_serializer(sh);
     }
     core_shader_prune_shards(sh);

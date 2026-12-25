@@ -29,7 +29,9 @@
 
 @interface CoreShaderLogGate : NSObject {
 @public
-    bs_lock_t          lock;
+    bs_lock_t               lock;
+    bs_waitword_t           drain_ww;
+    uint32_t                inflight;
     int                     stopped;
     bs_core_shader_log_fn_t cb;
     void                   *ctx;
@@ -38,6 +40,19 @@
 
 @implementation CoreShaderLogGate
 @end
+
+static int sh_log_gate_drained_pred(void *p) {
+    CoreShaderLogGate *g = (CoreShaderLogGate *)p;
+    bs_lock_lock(&g->lock);
+    int done = (g->inflight == 0u) ? 1 : 0;
+    bs_lock_unlock(&g->lock);
+    return done;
+}
+
+static void sh_log_gate_drain(CoreShaderLogGate *g) {
+    if (!g) return;
+    (void)bs_waitword_wait(&g->drain_ww, sh_log_gate_drained_pred, g, BS_FUTEX_INFINITE);
+}
 
 struct core_shader_build {
     id<MTL4Compiler>                  compiler;
@@ -203,8 +218,10 @@ core_shader_build_t *core_shader_build_create(id<MTLDevice> device,
         bs_mem_host_free(NULL, b);
         return NULL;
     }
-    b->log_gate->lock    = (bs_lock_t)BS_LOCK_INIT;
-    b->log_gate->stopped = 0;
+    b->log_gate->lock     = (bs_lock_t)BS_LOCK_INIT;
+    b->log_gate->drain_ww = (bs_waitword_t)BS_WAITWORD_INIT;
+    b->log_gate->inflight = 0u;
+    b->log_gate->stopped  = 0;
 
     if (cfg && cfg->pso_cache_path && cfg->pso_cache_path[0]) {
         size_t len = strlen(cfg->pso_cache_path);
@@ -263,6 +280,7 @@ void core_shader_build_destroy(core_shader_build_t *b) {
             b->log_gate->cb      = NULL;
             b->log_gate->ctx     = NULL;
             bs_lock_unlock(&b->log_gate->lock);
+            sh_log_gate_drain(b->log_gate);
         }
         bs_lock_lock(&b->log_state_lock);
         id<MTLLogState> old_ls = b->log_state;
@@ -735,10 +753,10 @@ static void core_configure_extra_color_atts(MTL4RenderPipelineColorAttachmentDes
 
 static MTLVertexDescriptor *NS_RETURNS_RETAINED core_build_vtx_desc(
     const bs_core_shader_t *sh, const bs_core_vtx_desc_t *src) {
-    uint32_t max_attrs = (sh && sh->hw_scope.max_vtx_attrs)
-                             ? sh->hw_scope.max_vtx_attrs : BS_CORE_MAX_VTX_ATTRS;
-    uint32_t max_binds = (sh && sh->hw_scope.max_vtx_buf_layouts)
-                             ? sh->hw_scope.max_vtx_buf_layouts : BS_CORE_MAX_VTX_BINDS;
+    bs_core_hw_scope_t hs;
+    core_shader_copy_hw_scope(sh, &hs);
+    uint32_t max_attrs = hs.max_vtx_attrs ? hs.max_vtx_attrs : BS_CORE_MAX_VTX_ATTRS;
+    uint32_t max_binds = hs.max_vtx_buf_layouts ? hs.max_vtx_buf_layouts : BS_CORE_MAX_VTX_BINDS;
     if (max_attrs > BS_CORE_MAX_VTX_ATTRS) max_attrs = BS_CORE_MAX_VTX_ATTRS;
     if (max_binds > BS_CORE_MAX_VTX_BINDS) max_binds = BS_CORE_MAX_VTX_BINDS;
     MTLVertexDescriptor *vd = [[MTLVertexDescriptor alloc] init];
@@ -921,9 +939,20 @@ MTL4ComputePipelineDescriptor *NS_RETURNS_RETAINED core_shader_build_comp_desc(
 
 id<MTLLibrary> NS_RETURNS_RETAINED core_shader_new_air_lib(
     id<MTLDevice> dev, const uint8_t *air_bytes, uint32_t air_len, NSError **out_err) {
-    if (!dev || !air_bytes || air_len == 0u) return nil;
-    dispatch_data_t data = dispatch_data_create(air_bytes, (size_t)air_len,
-                                                dispatch_get_global_queue(0, 0), ^{});
+    if (!dev || !air_bytes || air_len < 4u ||
+        air_bytes[0] != 'M' || air_bytes[1] != 'T' || air_bytes[2] != 'L' || air_bytes[3] != 'B') {
+        return nil;
+    }
+    NSData *imm = [[NSData alloc] initWithBytes:air_bytes length:(NSUInteger)air_len];
+    if (!imm || imm.length == 0u) {
+        [imm release];
+        return nil;
+    }
+    dispatch_data_t data = dispatch_data_create(imm.bytes, imm.length,
+                                                dispatch_get_global_queue(0, 0), ^{
+        (void)imm;
+    });
+    [imm release];
     if (!data) return nil;
     id<MTLLibrary> lib = [dev newLibraryWithData:data error:out_err];
     dispatch_release(data);
@@ -964,6 +993,7 @@ int core_shader_build_vt_set_log_cb(bs_core_shader_t *sh, bs_core_shader_log_fn_
         b->log_gate->cb  = NULL;
         b->log_gate->ctx = NULL;
         bs_lock_unlock(&b->log_gate->lock);
+        sh_log_gate_drain(b->log_gate);
         bs_lock_lock(&b->log_state_lock);
         id<MTLLogState> old_ls = b->log_state;
         b->log_state = nil;
@@ -993,9 +1023,10 @@ int core_shader_build_vt_set_log_cb(bs_core_shader_t *sh, bs_core_shader_log_fn_
                         bs_core_shader_log_fn_t fn = NULL;
                         void *ctx = NULL;
                         bs_lock_lock(&gate->lock);
-                        if (!gate->stopped) {
+                        if (!gate->stopped && gate->cb) {
                             fn  = gate->cb;
                             ctx = gate->ctx;
+                            gate->inflight++;
                         }
                         bs_lock_unlock(&gate->lock);
                         if (fn) {
@@ -1003,6 +1034,11 @@ int core_shader_build_vt_set_log_cb(bs_core_shader_t *sh, bs_core_shader_log_fn_
                                sub ? [sub UTF8String] : "",
                                cat ? [cat UTF8String] : "",
                                message ? [message UTF8String] : "");
+                            int wake_drain = 0;
+                            bs_lock_lock(&gate->lock);
+                            if (gate->inflight > 0u && --gate->inflight == 0u) wake_drain = 1;
+                            bs_lock_unlock(&gate->lock);
+                            if (wake_drain) bs_waitword_wake_all(&gate->drain_ww);
                         }
                     }
                 }];
