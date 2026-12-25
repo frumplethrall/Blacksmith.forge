@@ -64,6 +64,7 @@ typedef struct bs_wine_unix_state {
 /* Single Wine-mandated process boundary state */
 static bs_wine_unix_state_t g_wine_unix = {
     .mtx     = PTHREAD_MUTEX_INITIALIZER,
+    .rt_refs = BS_WINE_RT_STOPPING_BIT,
     .stop_ww = BS_WAITWORD_INIT,
 };
 
@@ -156,6 +157,18 @@ static bs_ingress_rt_t *unix_rt_acquire_kind(int is_waiter) {
         return NULL;
     }
     return rt;
+}
+
+static int unix_rt_try_add_reg_ref_locked(void) {
+    uint64_t cur = __atomic_load_n(&g_wine_unix.rt_refs, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if ((cur & BS_WINE_RT_STOPPING_BIT) != 0ull) return 0;
+        if ((cur & BS_WINE_RT_REG_MASK) == BS_WINE_RT_REG_MASK) return 0;
+        if (__atomic_compare_exchange_n(&g_wine_unix.rt_refs, &cur, cur + 1ull,
+                                        1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 1;
+        }
+    }
 }
 
 static int unix_rt_reg_idle_pred(void *p) {
@@ -407,8 +420,8 @@ static uint32_t unix_upgrade_existing_locked(bs_ingress_rt_t *existing,
     unix_cursor_replay_t rep;
     int hold_replay_ref = (cur_mode == BS_INGRESS_WINDOW_FULL)
                               ? unix_take_pending_cursor_locked(&rep) : 0;
-    if (hold_replay_ref) {
-        __atomic_fetch_add(&g_wine_unix.rt_refs, 1ull, __ATOMIC_ACQ_REL);
+    if (hold_replay_ref && !unix_rt_try_add_reg_ref_locked()) {
+        hold_replay_ref = 0;
     }
     pthread_mutex_unlock(&g_wine_unix.mtx);
 
@@ -783,6 +796,7 @@ static uint32_t unix_dispatch_impl(void *p_args, int is_wow64) {
         }
         __atomic_store_n(&g_wine_unix.dedicated_waiter_active, 1, __ATOMIC_RELEASE);
         da->out_status = bs_ingress_dispatch(rt, da->op, dispatch_dw);
+        unix_rt_release_kind(1);
         if (da->out_status == BS_INGRESS_OK && dispatch_dw &&
             dispatch_dw->out_count > 0u && dispatch_dw->out_cmds_ptr) {
             bs_wine_hw_input_sink_fn_t sink =
@@ -794,7 +808,6 @@ static uint32_t unix_dispatch_impl(void *p_args, int is_wow64) {
             }
         }
         if (is_wow64 && dw) dw->out_count = dw_copy.out_count;
-        unix_rt_release_kind(1);
         return 0u;
     }
     if (da->op == BS_INGRESS_OP_DISP_WAKE) {
@@ -834,42 +847,35 @@ int bs_wine_unixlib_has_dedicated_waiter(void) {
     return __atomic_load_n(&g_wine_unix.dedicated_waiter_active, __ATOMIC_ACQUIRE);
 }
 
+static int unix_dispatch_or_cache_cursor(uint32_t op, void *args) {
+    if (!args) return BS_INGRESS_ERR_INVALID;
+    pthread_mutex_lock(&g_wine_unix.mtx);
+    bs_ingress_rt_t *rt = g_wine_unix.rt;
+    uint32_t mode = __atomic_load_n(&g_wine_unix.win_mode, __ATOMIC_ACQUIRE);
+    if (!rt || mode != BS_INGRESS_WINDOW_FULL) {
+        if (op == BS_INGRESS_OP_DISP_SET_CURSOR) {
+            unix_store_pending_cursor_locked((const bs_ingress_disp_cursor_t *)args);
+        } else {
+            g_wine_unix.has_pending_clip  = 1;
+            g_wine_unix.pending_clip_mode = ((const bs_ingress_disp_cursor_clip_t *)args)->mode;
+        }
+        pthread_mutex_unlock(&g_wine_unix.mtx);
+        return BS_INGRESS_OK;
+    }
+    int acquired = unix_rt_try_add_reg_ref_locked();
+    pthread_mutex_unlock(&g_wine_unix.mtx);
+    if (!acquired) return BS_INGRESS_ERR_INVALID;
+    int rc = bs_ingress_dispatch(rt, op, args);
+    unix_rt_release_kind(0);
+    return rc;
+}
+
 __attribute__((visibility("default")))
 int bs_wine_unixlib_ensure_and_dispatch(uint32_t op, void *args, uint32_t default_windowed) {
     /* Shot 77: Cursor updates before Vulkan/GDI runtime startup must cache without
      * prematurely creating a runtime, then replay automatically on unix_start(). */
-    if (op == BS_INGRESS_OP_DISP_SET_CURSOR) {
-        const bs_ingress_disp_cursor_t *c = (const bs_ingress_disp_cursor_t *)args;
-        if (!c) return BS_INGRESS_ERR_INVALID;
-        pthread_mutex_lock(&g_wine_unix.mtx);
-        bs_ingress_rt_t *rt = g_wine_unix.rt;
-        if (!rt || __atomic_load_n(&g_wine_unix.win_mode, __ATOMIC_ACQUIRE) != BS_INGRESS_WINDOW_FULL) {
-            unix_store_pending_cursor_locked(c);
-            pthread_mutex_unlock(&g_wine_unix.mtx);
-            return BS_INGRESS_OK;
-        }
-        __atomic_fetch_add(&g_wine_unix.rt_refs, 1ull, __ATOMIC_ACQ_REL);
-        pthread_mutex_unlock(&g_wine_unix.mtx);
-        int rc = bs_ingress_dispatch(rt, op, args);
-        unix_rt_release_kind(0);
-        return rc;
-    }
-    if (op == BS_INGRESS_OP_DISP_SET_CURSOR_CLIP) {
-        const bs_ingress_disp_cursor_clip_t *c = (const bs_ingress_disp_cursor_clip_t *)args;
-        if (!c) return BS_INGRESS_ERR_INVALID;
-        pthread_mutex_lock(&g_wine_unix.mtx);
-        bs_ingress_rt_t *rt = g_wine_unix.rt;
-        if (!rt || __atomic_load_n(&g_wine_unix.win_mode, __ATOMIC_ACQUIRE) != BS_INGRESS_WINDOW_FULL) {
-            g_wine_unix.has_pending_clip  = 1;
-            g_wine_unix.pending_clip_mode = c->mode;
-            pthread_mutex_unlock(&g_wine_unix.mtx);
-            return BS_INGRESS_OK;
-        }
-        __atomic_fetch_add(&g_wine_unix.rt_refs, 1ull, __ATOMIC_ACQ_REL);
-        pthread_mutex_unlock(&g_wine_unix.mtx);
-        int rc = bs_ingress_dispatch(rt, op, args);
-        unix_rt_release_kind(0);
-        return rc;
+    if (op == BS_INGRESS_OP_DISP_SET_CURSOR || op == BS_INGRESS_OP_DISP_SET_CURSOR_CLIP) {
+        return unix_dispatch_or_cache_cursor(op, args);
     }
 
     bs_ingress_rt_t *rt = unix_rt_acquire_kind(0);
