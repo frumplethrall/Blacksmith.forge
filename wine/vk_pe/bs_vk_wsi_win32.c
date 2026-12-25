@@ -589,10 +589,11 @@ static DWORD WINAPI wsi_input_thread_main(LPVOID arg) {
 static void wsi_start_input_thread(bs_vk_wsi_t *wsi) {
     if (!wsi || wsi->force_headless || !wsi->hwnd || !wsi->cli || wsi->thread_timed_out) return;
     if (wsi->in_cs_init) bs_vk_rmutex_lock(&wsi->in_cs);
-    if (!wsi->in_thread) {
+    if (!__atomic_load_n(&wsi->in_thread, __ATOMIC_ACQUIRE)) {
         vk_relay_start_kbd_thread(&wsi->relay);
         __atomic_store_n(&wsi->in_thread_stop, 0, __ATOMIC_RELEASE);
-        wsi->in_thread = CreateThread(NULL, 0, wsi_input_thread_main, wsi, 0, NULL);
+        HANDLE th = CreateThread(NULL, 0, wsi_input_thread_main, wsi, 0, NULL);
+        __atomic_store_n(&wsi->in_thread, th, __ATOMIC_RELEASE);
     }
     if (wsi->in_cs_init) bs_vk_rmutex_unlock(&wsi->in_cs);
 }
@@ -602,8 +603,7 @@ static int wsi_stop_input_threads(bs_vk_wsi_t *wsi) {
     HANDLE th = NULL;
     if (wsi->in_cs_init) bs_vk_rmutex_lock(&wsi->in_cs);
     __atomic_store_n(&wsi->in_thread_stop, 1, __ATOMIC_RELEASE);
-    th = wsi->in_thread;
-    wsi->in_thread = NULL;
+    th = __atomic_exchange_n(&wsi->in_thread, NULL, __ATOMIC_ACQ_REL);
     if (wsi->in_cs_init) bs_vk_rmutex_unlock(&wsi->in_cs);
 
     int clean = 1;
@@ -626,8 +626,10 @@ static int wsi_stop_input_threads(bs_vk_wsi_t *wsi) {
 bs_vk_wsi_t *bs_vk_wsi_create(bs_vk_client_t *cli, int force_headless) {
     bs_vk_wsi_t *wsi = (bs_vk_wsi_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*wsi));
     if (!wsi) return NULL;
+    if (cli) bs_vk_client_retain(cli);
     wsi->cli            = cli;
     wsi->force_headless = force_headless;
+    InitOnceInitialize(&wsi->relay.init_once);
     bs_vk_rmutex_init(&wsi->in_cs);
     wsi->in_cs_init     = 1;
     return wsi;
@@ -646,6 +648,10 @@ void bs_vk_wsi_stop_input(bs_vk_wsi_t *wsi) {
 void bs_vk_wsi_destroy(bs_vk_wsi_t *wsi) {
     if (!wsi) return;
     if (!wsi_stop_input_threads(wsi)) return;
+    if (wsi->cli) {
+        bs_vk_client_destroy(wsi->cli);
+        wsi->cli = NULL;
+    }
     if (wsi->in_cs_init) {
         bs_vk_rmutex_destroy(&wsi->in_cs);
         wsi->in_cs_init = 0;
@@ -667,7 +673,7 @@ void bs_vk_wsi_on_present(bs_vk_wsi_t *wsi) {
 }
 
 void bs_vk_wsi_nudge(bs_vk_wsi_t *wsi) {
-    if (!wsi || !wsi->cli || wsi->in_thread) return;
+    if (!wsi || !wsi->cli || __atomic_load_n(&wsi->in_thread, __ATOMIC_ACQUIRE)) return;
     (void)wsi_pump_host_events(wsi);
 }
 
@@ -1027,8 +1033,8 @@ void bs_vk_wsi_extmem_destroy(bs_vk_wsi_extmem_t *em) {
     bs_mem_host_free(NULL, em);
 }
 
-static void wsi_extmem_fill_oa(bs_nt_obj_attr_t *oa, bs_nt_unicode_str_t *us,
-                               const void *sec_attr, const uint16_t *name) {
+static int wsi_extmem_fill_oa(bs_nt_obj_attr_t *oa, bs_nt_unicode_str_t *us,
+                              const void *sec_attr, const uint16_t *name) {
     (void)bs_mem_zero(NULL, oa, sizeof(*oa));
     oa->Length = (uint32_t)sizeof(*oa);
     if (sec_attr) {
@@ -1038,12 +1044,14 @@ static void wsi_extmem_fill_oa(bs_nt_obj_attr_t *oa, bs_nt_unicode_str_t *us,
     }
     if (name && name[0] != 0u) {
         size_t wlen = 0u;
-        while (wlen < 255u && name[wlen] != 0u) wlen++;
+        while (wlen < 32766u && name[wlen] != 0u) wlen++;
+        if (name[wlen] != 0u) return 0;
         us->Length        = (uint16_t)(wlen * 2u);
         us->MaximumLength = (uint16_t)((wlen + 1u) * 2u);
         us->Buffer        = (uint16_t *)(uintptr_t)name;
         oa->ObjectName    = us;
     }
+    return 1;
 }
 
 int bs_vk_wsi_extmem_alloc(bs_vk_wsi_extmem_t *em, uint64_t byte_size, int is_nt,
@@ -1059,6 +1067,7 @@ int bs_vk_wsi_extmem_alloc(bs_vk_wsi_extmem_t *em, uint64_t byte_size, int is_nt
     if (ok && is_nt && !em->pShareObjects) ok = 0;
     if (!ok) { ReleaseSRWLockExclusive(&em->lock); return 0; }
 
+    if (byte_size > UINT64_MAX - 4095ull) { ReleaseSRWLockExclusive(&em->lock); return 0; }
     uint64_t psz = byte_size ? ((byte_size + 4095ull) & ~4095ull) : 4096ull;
     if (sizeof(size_t) == 4u && psz > 0x7FFF0000ull) psz = 0x7FFF0000ull;
 
@@ -1087,9 +1096,9 @@ int bs_vk_wsi_extmem_alloc(bs_vk_wsi_extmem_t *em, uint64_t byte_size, int is_nt
     if (is_nt) {
         bs_nt_obj_attr_t oa;
         bs_nt_unicode_str_t us;
-        wsi_extmem_fill_oa(&oa, &us, sec_attr, name);
+        int oa_ok = wsi_extmem_fill_oa(&oa, &us, sec_attr, name);
         DWORD want_acc = access ? (DWORD)access : GENERIC_ALL;
-        st = em->pShareObjects(1u, &ca.h_resource, &oa, want_acc, &nt_h);
+        st = oa_ok ? em->pShareObjects(1u, &ca.h_resource, &oa, want_acc, &nt_h) : -1;
         if (st != 0 || !nt_h) {
             if (em->pDestroyAllocation2) {
                 bs_d3dkmt_destroy_alloc2_t da = { em->h_device, ca.h_resource, NULL, 0u, 0u };
