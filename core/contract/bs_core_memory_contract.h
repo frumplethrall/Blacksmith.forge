@@ -68,6 +68,9 @@ typedef struct bs_core_memory_contract_v1 {
     int        (*heap_plan_lifetimes)(const bs_polish_pfx_heap_req_t *reqs, uint32_t count,
                                       bs_polish_pfx_heap_plan_t *out_plan);
     uint32_t   (*fmt_strip_srgb)(uint32_t mtl_fmt);
+    int        (*heap_plan_intervals)(const bs_core_heap_interval_t *reqs, uint32_t count,
+                                      uint64_t *out_offsets, uint8_t *out_aliases,
+                                      uint64_t *out_total_bytes, uint32_t *out_aliased_count);
 } bs_core_memory_contract_v1_t;
 
 const bs_core_memory_contract_v1_t *bs_core_memory_get_contract_v1(void);

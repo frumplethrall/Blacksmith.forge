@@ -58,6 +58,7 @@ struct bs_core {
     bs_core_present_cb_t present_cb;
     void                *present_ctx;
 
+    bs_lock_t            caps_lock;
     bs_core_caps_t       caps;
     bs_core_cfg_t        cfg;
 
@@ -338,6 +339,7 @@ static void core_audit_teardown(bs_core_t *c) {
 bs_core_t *bs_core_create(const bs_core_create_info_t *info) {
     bs_core_t *c = (bs_core_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*c));
     if (!c) return NULL;
+    c->caps_lock  = (bs_lock_t)BS_LOCK_INIT;
     c->queue_lock = (bs_lock_t)BS_LOCK_INIT;
     c->host_mem   = bs_mem_host_ctx_create();
     if (!c->host_mem) {
@@ -408,7 +410,7 @@ void bs_core_destroy(bs_core_t *c) {
     if (!c) return;
     @autoreleasepool {
         if (c->display) (void)bs_core_display_get_contract_v1()->capture_end(c->display);
-        __atomic_store_n(&c->stop_requested, 1, __ATOMIC_RELEASE);
+        bs_core_request_stop(c);
         if (c->primary_enc) core_cmd_enc_close_encoders(c->primary_enc);
         if (c->display) core_display_drain_probe(c->display, 1);
         if (c->cmd) core_cmd_set_drawable_ops(c->cmd, NULL);
@@ -430,11 +432,11 @@ void bs_core_destroy(bs_core_t *c) {
             core_cmd_destroy(c->cmd);
             c->cmd = NULL;
         }
-        core_audit_teardown(c);
         if (c->polish) {
             core_polish_destroy(c->polish);
             c->polish = NULL;
         }
+        core_audit_teardown(c);
         if (c->shader) {
             core_shader_destroy(c->shader);
             c->shader = NULL;
@@ -465,15 +467,24 @@ void bs_core_destroy(bs_core_t *c) {
 }
 
 void bs_core_get_caps(const bs_core_t *c, bs_core_caps_t *out_caps) {
-    if (c && out_caps) *out_caps = c->caps;
+    if (!c || !out_caps) return;
+    bs_core_t *mc = (bs_core_t *)c;
+    bs_lock_lock(&mc->caps_lock);
+    (void)bs_mem_copy(NULL, out_caps, sizeof(*out_caps), &c->caps, sizeof(c->caps));
+    bs_lock_unlock(&mc->caps_lock);
 }
 
 int bs_core_apply_temper_fence(bs_core_t *c, const bs_temper_profile_t *profile) {
     if (!c || !c->res || !profile) return BS_CORE_ERR_INVALID;
     int rc = core_resource_apply_temper_fence(c->res, profile);
     if (rc == BS_CORE_OK) {
-        bs_core_resource_get_contract_v1()->get_caps(c->res, &c->caps);
+        bs_core_caps_t updated;
+        bs_core_resource_get_contract_v1()->get_caps(c->res, &updated);
+        bs_lock_lock(&c->caps_lock);
+        (void)bs_mem_copy(NULL, &c->caps, sizeof(c->caps), &updated, sizeof(updated));
+        bs_lock_unlock(&c->caps_lock);
         if (c->shader)  core_shader_apply_temper_fence(c->shader, profile);
+        if (c->cmd)     core_cmd_apply_temper_fence(c->cmd, updated.flags, &updated.hw_scope);
         if (c->display) core_display_apply_temper_fence(c->display, profile);
         if (c->nibbler && profile->chip_name[0] != '\0') {
             bs_nibbler_set_gpu_label(c->nibbler, profile->chip_name);
@@ -491,7 +502,7 @@ void bs_core_request_stop(bs_core_t *c) {
 
 void bs_core_get_stats(const bs_core_t *c, bs_core_stats_t *out_stats) {
     if (!c || !out_stats) return;
-    *out_stats = c->stats;
+    (void)bs_mem_zero(NULL, out_stats, sizeof(*out_stats));
     out_stats->last_done_n = c->sync ? bs_core_sync_get_contract_v1()->done_serial(c->sync) : 0ull;
     if (c->res) {
         bs_core_res_health_t rh;

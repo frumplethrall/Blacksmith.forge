@@ -169,6 +169,7 @@ typedef struct bs_core_cmd_contract_v1 {
     int  (*readback_buffer)(bs_core_cmd_t *cmd, bs_buf_id buf_id, uint64_t src_offset,
                             void *dst_cpu, uint32_t byte_size);
     int  (*enc_profile_frame)(bs_core_cmd_enc_t *enc, const char *out_path, uint32_t precise_disps);
+    int  (*enc_gen_mipmaps)(bs_core_cmd_enc_t *enc, bs_tex_id tex_id);
 } bs_core_cmd_contract_v1_t;
 
 const bs_core_cmd_contract_v1_t *bs_core_cmd_get_contract_v1(void);

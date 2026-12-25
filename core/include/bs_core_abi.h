@@ -137,7 +137,9 @@ enum bs_core_slot_kind {
 #define BS_CORE_NO_COLOR_SLOT        0xFFFFFFFFu /* Explicit depth-only / attachmentless color0 sentinel */
 #define BS_CORE_TEX_USAGE_SWIZZLE_BGRA 64u       /* Hardware (B,G,R,A) base texture swizzle (e.g. B4G4R4A4 on ABGR4) */
 #define BS_CORE_TEX_USAGE_NO_GPU_OPT   128u      /* Opt out of Metal GPU texture compression (allowGPUOptimizedContents = NO) */
+#define BS_CORE_TEX_USAGE_LOSSY        (1u << 12)/* Opt-in Apple8+ MTLTextureCompressionTypeLossy (Private + GPU-opt color) */
 #define BS_CORE_MAX_COLOR_ATTS       8u
+#define BS_CORE_COLOR_MAP_UNUSED     0xFFu /* Sentinel for an unmapped logical color slot in set_color_attachment_map */
 #define BS_CORE_MAX_VTX_ATTRS        BS_ABI_MAX_VTX_ATTRS
 #define BS_CORE_MAX_VTX_BINDS        BS_ABI_MAX_VTX_BINDS
 
@@ -200,6 +202,7 @@ enum bs_core_slot_kind {
 #define BS_CORE_HW_FEAT_ALPHA0_BORDER_ERRATA (1u << 14) /* Apple7+ AGX: A8/A1BGR5/ABGR4 incompatible with OpaqueBlack */
 #define BS_CORE_HW_FEAT_ATOMIC_FLOAT         (1u << 15) /* Apple7+: hardware device atomic_float */
 #define BS_CORE_HW_FEAT_ATOMIC_U64_MINMAX    (1u << 16) /* Apple8+ macOS: hardware void device atomic_ulong min/max */
+#define BS_CORE_HW_FEAT_LOSSY_COMPRESSION    (1u << 17) /* Apple8+: hardware MTLTextureCompressionTypeLossy */
 
 /* Dynamic Apple GPU hardware scope detected at boot (Apple1..Apple11+ & live MTLDevice limits) */
 typedef struct bs_core_hw_scope {
@@ -643,7 +646,7 @@ typedef struct bs_core_texture_desc {
     uint32_t pixel_format; /* BS_CORE_FMT_* / Apple MTLPixelFormat */
     uint32_t mip_levels;
     uint32_t sample_count;
-    uint32_t usage_flags; /* bit0=Read, bit1=RT, bit2=Write, bit3=Shared, bit4=PFV, bit5=Memless, bit6=BGRA, bit7=NoGpuOpt, bits8..11=type, bits16..31=depth/layers */
+    uint32_t usage_flags; /* bit0=Read, bit1=RT, bit2=Write, bit3=Shared, bit4=PFV, bit5=Memless, bit6=BGRA, bit7=NoGpuOpt, bits8..11=type, bit12=Lossy, bits16..31=depth/layers */
 } bs_core_texture_desc_t;
 
 typedef struct bs_core_upload_tex_desc {
@@ -896,6 +899,15 @@ typedef struct bs_core_size_align {
     uint64_t align;
 } bs_core_size_align_t;
 
+#define BS_CORE_HEAP_MAX_INTERVALS 256u
+
+typedef struct bs_core_heap_interval {
+    uint64_t byte_size;
+    uint64_t align;
+    uint32_t first_pass;
+    uint32_t last_pass;
+} bs_core_heap_interval_t;
+
 typedef struct bs_core_heap_buffer_desc {
     uint32_t slot;
     uint32_t gen;
@@ -1125,6 +1137,10 @@ typedef struct bs_core_vis_func_table_desc {
 #define BS_CORE_DS_RESOLVE_MIN        2u
 #define BS_CORE_DS_RESOLVE_MAX        3u
 
+/* Metal 4 multi-CB render pass stitching flags (MTL4RenderEncoderOptions). */
+#define BS_CORE_PASS_OPT_SUSPENDING   (1u << 0) /* MTL4RenderEncoderOptionSuspending */
+#define BS_CORE_PASS_OPT_RESUMING     (1u << 1) /* MTL4RenderEncoderOptionResuming */
+
 /* bs_core_sample_pos_t lives in abi/bs_abi_gpu_wire.h */
 
 typedef struct bs_core_pass_ext {
@@ -1150,6 +1166,7 @@ typedef struct bs_core_pass_ext {
     uint32_t             depth_resolve_level;
     uint32_t             depth_resolve_slice;
     uint32_t             support_color_attachment_map; /* 1 = MTL4RenderPassDescriptor.supportColorAttachmentMapping */
+    uint32_t             render_encoder_options;       /* BS_CORE_PASS_OPT_{SUSPENDING,RESUMING} */
 } bs_core_pass_ext_t;
 
 /* ============================================================================
