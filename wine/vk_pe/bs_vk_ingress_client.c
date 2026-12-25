@@ -510,9 +510,9 @@ uint64_t bs_vk_client_last_forge_seq(const bs_vk_client_t *cli) {
 void bs_vk_client_destroy(bs_vk_client_t *cli) {
     if (!cli) return;
     if (__atomic_sub_fetch(&cli->ref_cnt, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    __atomic_store_n(&cli->uma_base, NULL, __ATOMIC_RELEASE);
     void *t_ctx = __atomic_exchange_n(&cli->t_ctx, NULL, __ATOMIC_ACQ_REL);
     if (cli->t_ops.close && t_ctx) cli->t_ops.close(t_ctx);
-    cli->uma_base  = NULL;
     cli->uma_bytes = 0u;
     cli_free_pools(cli);
     bs_vk_rmutex_destroy(&cli->port_mtx);
@@ -522,6 +522,7 @@ void bs_vk_client_destroy(bs_vk_client_t *cli) {
 
 void bs_vk_client_shutdown_for_exit(bs_vk_client_t *cli) {
     if (!cli) return;
+    __atomic_store_n(&cli->uma_base, NULL, __ATOMIC_RELEASE);
     void *t_ctx = __atomic_exchange_n(&cli->t_ctx, NULL, __ATOMIC_ACQ_REL);
     if (!t_ctx) return;
     if (cli->t_ops.shutdown_for_exit) {
@@ -529,15 +530,23 @@ void bs_vk_client_shutdown_for_exit(bs_vk_client_t *cli) {
     } else if (cli->t_ops.close) {
         cli->t_ops.close(t_ctx);
     }
-    cli->uma_base  = NULL;
     cli->uma_bytes = 0u;
+}
+
+static void *cli_load_tctx(const bs_vk_client_t *cli) {
+    return (cli && cli->t_ops.dispatch) ? __atomic_load_n(&cli->t_ctx, __ATOMIC_ACQUIRE) : NULL;
+}
+
+static uint8_t *cli_load_uma(const bs_vk_client_t *cli) {
+    return cli ? __atomic_load_n(&cli->uma_base, __ATOMIC_ACQUIRE) : NULL;
 }
 
 static int cli_vk_call(bs_vk_client_t *cli, uint32_t sub_op,
                        const void *in_body, uint32_t in_len,
                        void *out_reply, uint32_t out_cap, uint32_t *out_len,
                        uint32_t ptr_mask) {
-    if (!cli || !cli->t_ops.dispatch || cli->vk_channel_id == 0u) return BS_VK_CLI_ERR_INVALID;
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx || cli->vk_channel_id == 0u) return BS_VK_CLI_ERR_INVALID;
     bs_ingress_patron_call_t c;
     (void)bs_mem_zero(NULL, &c, sizeof(c));
     c.channel_id = cli->vk_channel_id;
@@ -547,7 +556,7 @@ static int cli_vk_call(bs_vk_client_t *cli, uint32_t sub_op,
     c.out_ptr    = (uint64_t)(uintptr_t)out_reply;
     c.out_cap    = out_cap;
     c.ptr_mask   = ptr_mask;
-    int rc = cli->t_ops.dispatch(cli->t_ctx, BS_INGRESS_OP_PATRON_CALL, &c);
+    int rc = cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_PATRON_CALL, &c);
     if (out_len) *out_len = c.out_len;
     return (rc == BS_INGRESS_OK) ? BS_VK_CLI_OK : BS_VK_CLI_ERR_FAILED;
 }
@@ -672,18 +681,20 @@ int bs_vk_client_commit_parallel(bs_vk_client_t *cli, const uint32_t *rec_handle
 }
 
 uint64_t bs_vk_client_done_frame(const bs_vk_client_t *cli) {
-    if (!cli || !cli->t_ops.dispatch) return 0ull;
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx) return 0ull;
     bs_ingress_frame_arg_t a = { 0ull, 0u, 0u };
-    if (cli->t_ops.dispatch(cli->t_ctx, BS_INGRESS_OP_CORE_DONE_FRAME, &a) != BS_INGRESS_OK) return 0ull;
+    if (cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_CORE_DONE_FRAME, &a) != BS_INGRESS_OK) return 0ull;
     return a.frame_n;
 }
 
 int bs_vk_client_wait_frame_ex(bs_vk_client_t *cli, uint64_t target_frame_n,
                                uint32_t timeout_ms, uint32_t *out_flags) {
     if (out_flags) *out_flags = 0u;
-    if (!cli || !cli->t_ops.dispatch) return BS_VK_CLI_ERR_INVALID;
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx) return BS_VK_CLI_ERR_INVALID;
     bs_ingress_frame_arg_t a = { target_frame_n, timeout_ms, 0u };
-    int rc = cli->t_ops.dispatch(cli->t_ctx, BS_INGRESS_OP_CORE_WAIT_FRAME, &a);
+    int rc = cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_CORE_WAIT_FRAME, &a);
     if (out_flags) *out_flags = a.reserved;
     return (rc == BS_INGRESS_OK) ? BS_VK_CLI_OK : BS_VK_CLI_ERR_FAILED;
 }
@@ -692,45 +703,50 @@ int bs_vk_client_wait_frame(bs_vk_client_t *cli, uint64_t target_frame_n, uint32
     return bs_vk_client_wait_frame_ex(cli, target_frame_n, timeout_ms, NULL);
 }
 
-void bs_vk_client_wait_idle(bs_vk_client_t *cli, uint32_t timeout_ms) {
-    if (!cli || !cli->t_ops.dispatch) return;
+int bs_vk_client_wait_idle(bs_vk_client_t *cli, uint32_t timeout_ms) {
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx) return BS_VK_CLI_ERR_INVALID;
     bs_ingress_wait_idle_t a = { timeout_ms };
-    (void)cli->t_ops.dispatch(cli->t_ctx, BS_INGRESS_OP_CORE_WAIT_IDLE, &a);
+    return (cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_CORE_WAIT_IDLE, &a) == BS_INGRESS_OK)
+               ? BS_VK_CLI_OK : BS_VK_CLI_ERR_FAILED;
 }
 
 void bs_vk_client_disp_surface(bs_vk_client_t *cli, uint32_t hwnd, uint32_t facts) {
-    if (!cli || !cli->t_ops.dispatch) return;
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx) return;
     bs_ingress_disp_surface_t a = { hwnd, facts };
-    (void)cli->t_ops.dispatch(cli->t_ctx, BS_INGRESS_OP_DISP_SURFACE, &a);
+    (void)cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_DISP_SURFACE, &a);
 }
 
 void bs_vk_client_disp_swapchain(bs_vk_client_t *cli, uint32_t width, uint32_t height) {
-    if (!cli || !cli->t_ops.dispatch) return;
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx) return;
     bs_ingress_disp_swapchain_t a = { width, height };
-    (void)cli->t_ops.dispatch(cli->t_ctx, BS_INGRESS_OP_DISP_SWAPCHAIN, &a);
+    (void)cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_DISP_SWAPCHAIN, &a);
 }
 
 void bs_vk_client_disp_present(bs_vk_client_t *cli, uint32_t sdl_relative) {
-    if (!cli || !cli->t_ops.dispatch) return;
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx) return;
     bs_ingress_disp_present_t a = { sdl_relative, 0u };
-    (void)cli->t_ops.dispatch(cli->t_ctx, BS_INGRESS_OP_DISP_PRESENT, &a);
+    (void)cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_DISP_PRESENT, &a);
 }
 
 uint32_t bs_vk_client_disp_drain(bs_vk_client_t *cli, struct bs_display_cmd *out_cmds, uint32_t max_cmds) {
-    if (!cli || !cli->t_ops.dispatch || !out_cmds || max_cmds == 0u) return 0u;
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx || !out_cmds || max_cmds == 0u) return 0u;
     bs_ingress_disp_drain_t a;
     a.out_cmds_ptr = (uint64_t)(uintptr_t)out_cmds;
     a.max_cmds     = max_cmds;
     a.out_count    = 0u;
-    if (cli->t_ops.dispatch(cli->t_ctx, BS_INGRESS_OP_DISP_DRAIN_CMDS, &a) != BS_INGRESS_OK) return 0u;
+    if (cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_DISP_DRAIN_CMDS, &a) != BS_INGRESS_OK) return 0u;
     return a.out_count;
 }
 
 int bs_vk_client_disp_wait(bs_vk_client_t *cli, struct bs_display_cmd *out_cmds,
                            uint32_t max_cmds, uint32_t timeout_ms) {
-    if (!cli || !cli->t_ops.dispatch || !out_cmds || max_cmds == 0u) return BS_VK_CLI_ERR_INVALID;
-    void *t_ctx = __atomic_load_n(&cli->t_ctx, __ATOMIC_ACQUIRE);
-    if (!t_ctx) return BS_VK_CLI_ERR_INVALID;
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx || !out_cmds || max_cmds == 0u) return BS_VK_CLI_ERR_INVALID;
     bs_ingress_disp_wait_t a;
     a.out_cmds_ptr = (uint64_t)(uintptr_t)out_cmds;
     a.max_cmds     = max_cmds;
@@ -744,8 +760,9 @@ int bs_vk_client_disp_wait(bs_vk_client_t *cli, struct bs_display_cmd *out_cmds,
 }
 
 void bs_vk_client_disp_wake(bs_vk_client_t *cli) {
-    if (!cli || !cli->t_ops.dispatch) return;
-    (void)cli->t_ops.dispatch(cli->t_ctx, BS_INGRESS_OP_DISP_WAKE, NULL);
+    void *t_ctx = cli_load_tctx(cli);
+    if (!t_ctx) return;
+    (void)cli->t_ops.dispatch(t_ctx, BS_INGRESS_OP_DISP_WAKE, NULL);
 }
 
 static void cli_emit_staging_oom(bs_vk_client_t *cli, uint32_t bytes, uint32_t reason_code) {
@@ -826,19 +843,22 @@ static void *cli_alloc_staging_ring_locked(bs_vk_client_t *cli, uint32_t bytes, 
             *out_pin = seq;
         }
     }
+    uint8_t *uma = cli_load_uma(cli);
+    if (!uma) { *out_fail_reason = 2u; return NULL; }
     uint32_t pool_off  = cli->stg_base + off;
     out_ref->region_id = 0u;
     out_ref->offset    = pool_off;
     out_ref->length    = bytes;
     out_ref->flags     = 0u;
-    return cli->uma_base + pool_off;
+    return uma + pool_off;
 }
 
 static void *cli_alloc_staging_impl(bs_vk_client_t *cli, uint32_t bytes, uint32_t align,
                                     uint64_t retire_frame, bs_vk_bulk_ref_t *out_ref,
                                     uint64_t *out_pin) {
     if (out_pin) *out_pin = 0ull;
-    if (!cli || !cli->uma_base || bytes == 0u || !out_ref) return NULL;
+    uint8_t *uma = cli_load_uma(cli);
+    if (!uma || bytes == 0u || !out_ref) return NULL;
     if (align < 16u) align = 16u;
     uint32_t asz = 0u;
     if ((align & (align - 1u)) != 0u || !align_up_u32_checked(bytes, 16u, &asz)) {
@@ -863,7 +883,7 @@ static void *cli_alloc_staging_impl(bs_vk_client_t *cli, uint32_t bytes, uint32_
                 out_ref->flags     = 0u;
                 *out_pin           = BS_CLI_STG_SYNC_PIN_BIT | ((uint64_t)node_idx + 1ull);
                 bs_vk_rmutex_unlock(&cli->uma_mtx);
-                return cli->uma_base + pool_off;
+                return uma + pool_off;
             }
         }
         if (asz <= cli->stg_size) {
@@ -939,7 +959,8 @@ void bs_vk_client_unpin_staging(bs_vk_client_t *cli, uint64_t pin) {
 
 void *bs_vk_client_alloc_persistent(bs_vk_client_t *cli, uint32_t bytes, uint32_t align,
                                     bs_vk_bulk_ref_t *out_ref) {
-    if (!cli || !cli->uma_base || bytes == 0u || !out_ref) return NULL;
+    uint8_t *uma = cli_load_uma(cli);
+    if (!uma || bytes == 0u || !out_ref) return NULL;
     if (align < 16u) align = 16u;
     if ((align & (align - 1u)) != 0u) return NULL;
 
@@ -952,7 +973,7 @@ void *bs_vk_client_alloc_persistent(bs_vk_client_t *cli, uint32_t bytes, uint32_
             out_ref->length    = bytes;
             out_ref->flags     = 0u;
             bs_vk_rmutex_unlock(&cli->uma_mtx);
-            return cli->uma_base + pool_off;
+            return uma + pool_off;
         }
         if (pass == 0) {
             bs_vk_rmutex_unlock(&cli->uma_mtx);
@@ -974,13 +995,14 @@ void bs_vk_client_retire_persistent(bs_vk_client_t *cli, const bs_vk_bulk_ref_t 
 }
 
 int bs_vk_client_acquire_chunk(bs_vk_client_t *cli, bs_vk_uma_chunk_t *out_chunk) {
-    if (!cli || !cli->uma_base || !out_chunk) return BS_VK_CLI_ERR_INVALID;
+    uint8_t *uma = cli_load_uma(cli);
+    if (!uma || !out_chunk) return BS_VK_CLI_ERR_INVALID;
     bs_vk_rmutex_lock(&cli->uma_mtx);
     for (int pass = 0; pass < 2; pass++) {
         for (uint32_t i = 0u; i < cli->chunk_count; i++) {
             if (cli->chunks[i].state == 0u) {
                 cli->chunks[i].state = 1u;
-                out_chunk->base        = cli->uma_base + cli->chunks[i].pool_offset;
+                out_chunk->base        = uma + cli->chunks[i].pool_offset;
                 out_chunk->pool_offset = cli->chunks[i].pool_offset;
                 out_chunk->capacity    = cli->chunks[i].capacity;
                 out_chunk->cursor      = 0u;

@@ -118,7 +118,7 @@ uint64_t bs_vk_client_done_frame(const bs_vk_client_t *cli);
 int      bs_vk_client_wait_frame(bs_vk_client_t *cli, uint64_t target_frame_n, uint32_t timeout_ms);
 int      bs_vk_client_wait_frame_ex(bs_vk_client_t *cli, uint64_t target_frame_n,
                                     uint32_t timeout_ms, uint32_t *out_flags);
-void     bs_vk_client_wait_idle(bs_vk_client_t *cli, uint32_t timeout_ms);
+int      bs_vk_client_wait_idle(bs_vk_client_t *cli, uint32_t timeout_ms);
 
 /* Direct display subsystem notifications & Win32 command drain */
 void     bs_vk_client_disp_surface(bs_vk_client_t *cli, uint32_t hwnd, uint32_t facts);
