@@ -1099,6 +1099,223 @@ static int test_concurrent_capture_dir_no_clobber(void) {
     return 0;
 }
 
+/* T22: Non-tail .nibble entry replacement must compact cleanly (zero truncation/bloat)
+ * and extract must reject tampered oversized uncomp_size headers. */
+static int test_nibble_archive_nontail_replace_and_bounds(void) {
+    char root[256], ar_path[320];
+    (void)snprintf(root, sizeof(root), "/tmp/bs_nib_t22_%d", (int)getpid());
+    (void)bs_os_remove_tree(root);
+    (void)bs_os_mkdir_p(root);
+    (void)snprintf(ar_path, sizeof(ar_path), "%s/nontail.nibble", root);
+
+    const char *m1 = "{\"v\":1}\n";
+    const char *m2 = "{\"v\":2,\"msg\":\"replaced_nontail_entry_payload\"}\n";
+    const char *mid = "middle_payload_keep_intact_0123456789";
+    const char *t1 = "initial_tail_log_line_0123456789\n";
+    const char *t2 = "updated_tail_after_nontail_replace\n";
+
+    bs_nibbler_archive_t *ar = bs_nibbler_archive_open(nullptr, ar_path);
+    int ok = (ar != nullptr);
+    if (ar) {
+        ok = ok && (bs_nibbler_archive_add_bytes(ar, "manifest.json", m1, strlen(m1)) == 0);
+        ok = ok && (bs_nibbler_archive_add_bytes(ar, "middle.bin", mid, strlen(mid)) == 0);
+        ok = ok && (bs_nibbler_archive_add_bytes(ar, "nibble128.log", t1, strlen(t1)) == 0);
+        ok = ok && (bs_nibbler_archive_commit(ar) == 0);
+        /* Replace non-tail entry 0, then replace tail entry */
+        ok = ok && (bs_nibbler_archive_add_bytes(ar, "manifest.json", m2, strlen(m2)) == 0);
+        ok = ok && (bs_nibbler_archive_add_bytes(ar, "nibble128.log", t2, strlen(t2)) == 0);
+        ok = ok && (bs_nibbler_archive_commit(ar) == 0);
+        bs_nibbler_archive_close(ar);
+    }
+
+    const char *uz[4] = { "/usr/bin/unzip", "-t", ar_path, nullptr };
+    int uz_rc = bs_os_run_quiet(uz);
+    bs_nibbler_archive_t *rd = bs_nibbler_archive_read_open(nullptr, ar_path);
+    ok = ok && (uz_rc == 0) && (rd != nullptr && bs_nibbler_archive_entry_count(rd) == 3u);
+    if (rd) {
+        void *dm = nullptr, *dmid = nullptr, *dt = nullptr;
+        size_t lm = 0u, lmid = 0u, lt = 0u;
+        ok = ok && (bs_nibbler_archive_extract(rd, "manifest.json", nullptr, &dm, &lm) == 0 &&
+                    lm == strlen(m2) && strcmp((const char *)dm, m2) == 0);
+        ok = ok && (bs_nibbler_archive_extract(rd, "middle.bin", nullptr, &dmid, &lmid) == 0 &&
+                    lmid == strlen(mid) && strcmp((const char *)dmid, mid) == 0);
+        ok = ok && (bs_nibbler_archive_extract(rd, "nibble128.log", nullptr, &dt, &lt) == 0 &&
+                    lt == strlen(t2) && strcmp((const char *)dt, t2) == 0);
+        bs_mem_host_free(nullptr, dm);
+        bs_mem_host_free(nullptr, dmid);
+        bs_mem_host_free(nullptr, dt);
+        bs_nibbler_archive_read_close(rd);
+    }
+
+    /* Tamper CD uncomp_size of entry 0 to 0x7FFFFFFF (2 GiB) and confirm extract rejects it */
+    size_t raw_sz = 0u;
+    uint8_t *raw = (uint8_t *)bs_os_read_file_alloc(nullptr, ar_path, 65536u, &raw_sz);
+    int bounds_ok = 0;
+    if (raw && raw_sz > 64u) {
+        for (size_t i = 0u; i + 46u <= raw_sz; i++) {
+            if (raw[i] == 0x50u && raw[i + 1u] == 0x4Bu && raw[i + 2u] == 0x01u && raw[i + 3u] == 0x02u) {
+                raw[i + 24u] = 0xFFu; raw[i + 25u] = 0xFFu; raw[i + 26u] = 0xFFu; raw[i + 27u] = 0x7Fu;
+                break;
+            }
+        }
+        if (bs_os_write_file_atomic(ar_path, raw, raw_sz) == 0) {
+            bs_nibbler_archive_t *trd = bs_nibbler_archive_read_open(nullptr, ar_path);
+            if (trd) {
+                void *bad = nullptr;
+                size_t bad_len = 0u;
+                bounds_ok = (bs_nibbler_archive_extract(trd, "middle.bin", nullptr, &bad, &bad_len) != 0 &&
+                             bad == nullptr);
+                bs_mem_host_free(nullptr, bad);
+                bs_nibbler_archive_read_close(trd);
+            }
+        }
+    }
+    bs_mem_host_free(nullptr, raw);
+    (void)bs_os_remove_tree(root);
+    if (!ok || !bounds_ok) {
+        fprintf(stderr, "[FAIL] T22_ARCHIVE_NONTAIL_AND_BOUNDS: ok=%d uz_rc=%d bounds_ok=%d\n",
+                ok, uz_rc, bounds_ok);
+        return 1;
+    }
+    printf("[PASS] T22_ARCHIVE_NONTAIL_AND_BOUNDS: non-tail replace + tail rewrite + 2GiB guard OK\n");
+    return 0;
+}
+
+typedef struct gpu_lbl_arg {
+    bs_nibbler_t    *nib;
+    _Atomic uint32_t stop;
+} gpu_lbl_arg_t;
+
+static void *gpu_lbl_writer(void *arg) {
+    gpu_lbl_arg_t *a = (gpu_lbl_arg_t *)arg;
+    uint32_t i = 0u;
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        bs_nibbler_set_gpu_label(a->nib, (i++ & 1u) ? "Apple M5 Pro GPU-A" : "Apple M5 Pro GPU-B");
+    }
+    return nullptr;
+}
+
+/* T23: Concurrent bs_nibbler_set_gpu_label while E-core opens session & writes header. */
+static int test_gpu_label_concurrent_race(void) {
+    char cdir[256];
+    (void)snprintf(cdir, sizeof(cdir), "/tmp/bs_nib_t23_%d", (int)getpid());
+    (void)bs_os_remove_tree(cdir);
+    (void)bs_os_mkdir_p(cdir);
+
+    bs_nibbler_create_desc_t cd;
+    (void)bs_mem_zero(nullptr, &cd, sizeof(cd));
+    cd.capture_dir  = cdir;
+    cd.initial_mode = BS_NIBBLER_OFF;
+    bs_nibbler_t *nib = bs_nibbler_create(&cd);
+    if (!nib) { (void)bs_os_remove_tree(cdir); return 1; }
+
+    gpu_lbl_arg_t ga = { nib, 0u };
+    pthread_t th;
+    pthread_create(&th, nullptr, gpu_lbl_writer, &ga);
+    for (int i = 0; i < 6; i++) {
+        bs_nibbler_set_mode(nib, BS_NIBBLER_CAPTURE);
+        bs_nibbler_fault(nib, "dom.t23", BS_NIB_LEVEL_WARN, "lbl_check", __func__, 1u, 1u, BS_NIB_FMT_U32, "i", (uint32_t)i);
+        bs_nibbler_flush(nib);
+        bs_nibbler_set_mode(nib, BS_NIBBLER_OFF);
+    }
+    atomic_store_explicit(&ga.stop, 1u, memory_order_release);
+    pthread_join(th, nullptr);
+    bs_nibbler_destroy(nib);
+    (void)bs_os_remove_tree(cdir);
+    printf("[PASS] T23_GPU_LABEL_CONCURRENT_SNAPSHOT\n");
+    return 0;
+}
+
+typedef struct t24_storm_arg {
+    bs_nibbler_t    *nib;
+    _Atomic uint32_t stop;
+} t24_storm_arg_t;
+
+static void *t24_storm_worker(void *arg) {
+    t24_storm_arg_t *a = (t24_storm_arg_t *)arg;
+    uint32_t i = 0u;
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        bs_nibbler_fault(a->nib, "dom.t24s", BS_NIB_LEVEL_WARN, "storm_fill",
+                         __func__, i & 63u, 1u, BS_NIB_FMT_U32, "k", i);
+        i++;
+    }
+    return nullptr;
+}
+
+/* T24: Recreate u16 saturation, session toggle last_frame_pushed reset, and
+ * lossless CONTROL/TEARDOWN/RECREATE/FRAME delivery under saturated ring storm. */
+static int test_ring_lossless_and_frame_reset(void) {
+    char cdir[256], ar_path[512];
+    (void)snprintf(cdir, sizeof(cdir), "/tmp/bs_nib_t24_%d", (int)getpid());
+    (void)bs_os_remove_tree(cdir);
+    (void)bs_os_mkdir_p(cdir);
+
+    bs_nibbler_create_desc_t cd;
+    (void)bs_mem_zero(nullptr, &cd, sizeof(cd));
+    cd.capture_dir  = cdir;
+    cd.initial_mode = BS_NIBBLER_CAPTURE;
+    bs_nibbler_t *nib = bs_nibbler_create(&cd);
+    if (!nib) { (void)bs_os_remove_tree(cdir); return 1; }
+
+    /* 1. Session 1: high frame_n + >65535 recreate saturation */
+    bs_nibbler_frame_sample_t fs;
+    (void)bs_mem_zero(nullptr, &fs, sizeof(fs));
+    fs.render_w = 1280u; fs.render_h = 720u; fs.frame_ms = 8.0f;
+    fs.frame_n = 1ull;   bs_nibbler_emit_frame(nib, "dom.t24", &fs);
+    fs.frame_n = 200ull; bs_nibbler_emit_frame(nib, "dom.t24", &fs);
+    bs_nibbler_emit_recreate(nib, "dom.t24", BS_NIB_BUILTIN_RECREATE_LOST,
+                             "sat_fn", 1u, 1u, 65536u, 70000u);
+    bs_nibbler_flush(nib);
+
+    /* Toggle OFF -> resets session state including last_frame_pushed */
+    bs_nibbler_set_mode(nib, BS_NIBBLER_OFF);
+
+    /* 2. Session 2: frame counter resets to 1..61, plus saturated-ring storm */
+    bs_nibbler_set_mode(nib, BS_NIBBLER_CAPTURE);
+    t24_storm_arg_t sa = { nib, 0u };
+    pthread_t sth[4];
+    for (int t = 0; t < 4; t++) pthread_create(&sth[t], nullptr, t24_storm_worker, &sa);
+
+    for (uint64_t f = 1ull; f <= 61ull; f++) {
+        fs.frame_n = f;
+        fs.render_w = (uint32_t)f;
+        fs.render_h = (uint32_t)f;
+        bs_nibbler_emit_frame(nib, "dom.t24", &fs);
+    }
+    bs_nibbler_emit_teardown_leak(nib, "dom.t24", BS_NIB_METRIC_PSO, 7u, 10u, 16u);
+    bs_nibbler_emit_recreate(nib, "dom.t24", BS_NIB_BUILTIN_RECREATE_EVICTED,
+                             "storm_evict", 9u, 2u, 320u, 240u);
+    bs_nibbler_request_summary(nib, BS_NIB_SUMMARY_MANUAL);
+
+    atomic_store_explicit(&sa.stop, 1u, memory_order_release);
+    for (int t = 0; t < 4; t++) pthread_join(sth[t], nullptr);
+    bs_nibbler_flush(nib);
+
+    ar_path[0] = '\0';
+    int got_ar = (bs_nibbler_archive_get_session_path(nib, ar_path, sizeof(ar_path)) == 0);
+    bs_nibbler_destroy(nib);
+
+    char log_buf[32768];
+    log_buf[0] = '\0';
+    if (got_ar) read_log_str(ar_path, log_buf, sizeof(log_buf));
+
+    int sat_ok    = (strstr(log_buf, "dims=(65535,65535)") != nullptr);
+    int reset_ok  = (strstr(log_buf, "frames=60") != nullptr ||
+                     strstr(log_buf, "61x61") != nullptr);
+    int td_ok     = (strstr(log_buf, "teardown_leak") != nullptr);
+    int evict_ok  = (strstr(log_buf, "recreate_after_evict") != nullptr);
+    int sum_ok    = (strstr(log_buf, "CAPTURE SESSION SUMMARY (reason=manual") != nullptr);
+
+    (void)bs_os_remove_tree(cdir);
+    if (!got_ar || !sat_ok || !reset_ok || !td_ok || !evict_ok || !sum_ok) {
+        fprintf(stderr, "[FAIL] T24_RING_LOSSLESS_AND_FRAME_RESET: ar=%d sat=%d reset=%d td=%d evict=%d sum=%d\n",
+                got_ar, sat_ok, reset_ok, td_ok, evict_ok, sum_ok);
+        return 1;
+    }
+    printf("[PASS] T24_RING_LOSSLESS_AND_FRAME_RESET: u16 sat, session frame reset, storm teardown/recreate/summary OK\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_matchers();
@@ -1116,6 +1333,9 @@ int main(void) {
     fails += test_named_counters_and_reset();
     fails += test_nibble_archive_roundtrip_and_unzip();
     fails += test_concurrent_capture_dir_no_clobber();
+    fails += test_nibble_archive_nontail_replace_and_bounds();
+    fails += test_gpu_label_concurrent_race();
+    fails += test_ring_lossless_and_frame_reset();
     printf("TEST_BS_NIBBLER: fails=%d\n", fails);
     return fails ? 1 : 0;
 }
