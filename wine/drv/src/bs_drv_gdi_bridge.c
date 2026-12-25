@@ -47,7 +47,6 @@ struct bs_window_surface {
 
 typedef struct bs_drv_bridge_state {
     pthread_mutex_t                   lock;
-    int                               ingress_checked;
     bs_wine_unix_dispatch_fn_t        dispatch_fn;
     bs_wine_set_hw_input_sink_fn_t    set_sink_fn;
     bs_wine_set_cmd_wake_cb_fn_t      set_wake_fn;
@@ -63,7 +62,7 @@ typedef struct bs_drv_bridge_state {
 
 /* Single Wine driver module state (mirrors Wine's process-global user driver) */
 static bs_drv_bridge_state_t g_bridge = {
-    PTHREAD_MUTEX_INITIALIZER, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, 0u, {{0}}
+    .lock = PTHREAD_MUTEX_INITIALIZER,
 };
 
 __attribute__((destructor))
@@ -166,24 +165,39 @@ static void *open_ingress_library(void) {
 
 static bs_wine_unix_dispatch_fn_t resolve_ingress_dispatch(void) {
     pthread_mutex_lock(&g_bridge.lock);
-    if (!g_bridge.ingress_checked) {
-        g_bridge.ingress_checked = 1;
-        void *h = open_ingress_library();
-        if (h) {
-            g_bridge.dispatch_fn   = (bs_wine_unix_dispatch_fn_t)dlsym(h, "bs_wine_unixlib_ensure_and_dispatch");
-            g_bridge.set_sink_fn   = (bs_wine_set_hw_input_sink_fn_t)dlsym(h, "bs_wine_unixlib_set_hw_input_sink");
-            g_bridge.set_wake_fn   = (bs_wine_set_cmd_wake_cb_fn_t)dlsym(h, "bs_wine_unixlib_set_cmd_wake_cb");
-            g_bridge.has_waiter_fn = (bs_wine_has_dedicated_waiter_fn_t)dlsym(h, "bs_wine_unixlib_has_dedicated_waiter");
-            if (g_bridge.set_sink_fn && g_bridge.pending_sink) {
-                g_bridge.set_sink_fn(g_bridge.pending_sink);
-            }
-            if (g_bridge.set_wake_fn && g_bridge.pending_wake) {
-                g_bridge.set_wake_fn(g_bridge.pending_wake);
-            }
-        }
-    }
     bs_wine_unix_dispatch_fn_t fn = g_bridge.dispatch_fn;
     pthread_mutex_unlock(&g_bridge.lock);
+    if (fn) return fn;
+
+    void *h = open_ingress_library();
+    if (!h) return NULL;
+    bs_wine_unix_dispatch_fn_t        disp  = (bs_wine_unix_dispatch_fn_t)dlsym(h, "bs_wine_unixlib_ensure_and_dispatch");
+    bs_wine_set_hw_input_sink_fn_t    ssink = (bs_wine_set_hw_input_sink_fn_t)dlsym(h, "bs_wine_unixlib_set_hw_input_sink");
+    bs_wine_set_cmd_wake_cb_fn_t      swake = (bs_wine_set_cmd_wake_cb_fn_t)dlsym(h, "bs_wine_unixlib_set_cmd_wake_cb");
+    bs_wine_has_dedicated_waiter_fn_t hwait = (bs_wine_has_dedicated_waiter_fn_t)dlsym(h, "bs_wine_unixlib_has_dedicated_waiter");
+    if (!disp) return NULL;
+
+    bs_wine_hw_input_sink_fn_t pending_sink = NULL;
+    bs_wine_cmd_wake_fn_t      pending_wake = NULL;
+    int installed = 0;
+
+    pthread_mutex_lock(&g_bridge.lock);
+    if (!g_bridge.dispatch_fn) {
+        g_bridge.dispatch_fn   = disp;
+        g_bridge.set_sink_fn   = ssink;
+        g_bridge.set_wake_fn   = swake;
+        g_bridge.has_waiter_fn = hwait;
+        pending_sink           = g_bridge.pending_sink;
+        pending_wake           = g_bridge.pending_wake;
+        installed              = 1;
+    }
+    fn = g_bridge.dispatch_fn;
+    pthread_mutex_unlock(&g_bridge.lock);
+
+    if (installed) {
+        if (ssink && pending_sink) ssink(pending_sink);
+        if (swake && pending_wake) swake(pending_wake);
+    }
     return fn;
 }
 
