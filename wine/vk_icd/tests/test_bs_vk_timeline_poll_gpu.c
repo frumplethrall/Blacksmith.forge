@@ -3,6 +3,7 @@
  * Pure-C23 black-box GPU regression tests for Kind #3B timeline semaphore poll throttling.
  */
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,12 +118,76 @@ static VkResult tl_submit_sig(const tl_dev_t *d, VkCommandBuffer cb, uint64_t va
     return d->submit(d->q, 1u, &si, VK_NULL_HANDLE);
 }
 
-static int run_p2_p5(const tl_dev_t *d) {
-    VkCommandBuffer cb = tl_record_fill(d, 0xCAFEBEEFu);
-    if (cb == VK_NULL_HANDLE) return 1;
+typedef struct {
+    PFN_vkGetSemaphoreCounterValue fn; VkDevice dev; VkSemaphore sem;
+    uint64_t target; uint64_t observed; uint64_t polls; int rc;
+} tl_poll_worker_t;
+
+static void *tl_poll_worker(void *arg) {
+    tl_poll_worker_t *w = (tl_poll_worker_t *)arg;
+    uint64_t t0 = tl_now_ns(), cv = 0ull;
+    while (cv < w->target && (tl_now_ns() - t0) < 2000000000ull) {
+        if (w->fn(w->dev, w->sem, &cv) != VK_SUCCESS) { w->rc = 1; return NULL; }
+        w->polls++;
+    }
+    w->observed = cv;
+    w->rc = (cv >= w->target) ? 0 : 1;
+    return NULL;
+}
+
+static int run_p1_midframe(PFN_vkCreateDevice fn_cd, PFN_vkGetDeviceProcAddr fn_gdpa,
+                           const VkPhysicalDeviceMemoryProperties *mp, VkPhysicalDevice pd,
+                           const char *stats_path) {
+    tl_dev_t d = {0};
+    if (!tl_dev_create(&d, fn_cd, fn_gdpa, mp, pd)) return 1;
+    VkSwapchainCreateInfoKHR sci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .minImageCount = 2u,
+                                     .imageFormat = VK_FORMAT_B8G8R8A8_UNORM, .imageExtent = { 256u, 256u },
+                                     .imageArrayLayers = 1u, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    VkCommandBuffer cb = tl_record_fill(&d, 0xCAFEBEEFu);
+    if (d.create_sc(d.dev, &sci, NULL, &sc) != VK_SUCCESS || cb == VK_NULL_HANDLE) { tl_dev_destroy(&d); return 1; }
+    uint32_t idx = 0u; uint64_t sig = 0ull, cv = 0ull;
+    VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &idx };
+    for (uint32_t w = 0u; w < 2u; w++) {
+        (void)tl_submit_sig(&d, cb, ++sig);
+        idx = w & 1u; (void)d.present(d.q, &pi);
+    }
+    for (uint32_t f = 0u; f < 8u; f++) {
+        for (uint32_t s = 0u; s < 4u; s++) {
+            (void)tl_submit_sig(&d, cb, ++sig);
+            for (uint32_t p = 0u; p < 5u; p++) (void)d.get_val(d.dev, d.sem, &cv);
+        }
+        idx = f & 1u; (void)d.present(d.q, &pi);
+    }
+    (void)d.q_idle(d.q);
+    (void)d.get_val(d.dev, d.sem, &cv);
+    uint32_t got = d.mapped[0];
+    d.destroy_sc(d.dev, sc, NULL);
+    tl_dev_destroy(&d);
+    FILE *fp = fopen(stats_path, "rb");
+    char sbuf[2048] = {0};
+    if (fp) { size_t nr = fread(sbuf, 1u, sizeof(sbuf) - 1u, fp); sbuf[nr] = '\0'; fclose(fp); }
+    (void)unlink(stats_path);
+    const char *as = strstr(sbuf, "ask_sync="), *lp = as ? strchr(as, '(') : NULL;
+    double per_f = lp ? strtod(lp + 1, NULL) : 999.0;
+    if (cv != sig || got != 0xCAFEBEEFu || !lp || per_f > 5.5) {
+        fprintf(stderr, "[FAIL] P1 mid-frame suppression: cv=%llu/%llu buf0=0x%08x ask_sync=%.2f/f\n",
+                (unsigned long long)cv, (unsigned long long)sig, got, per_f);
+        return 1;
+    }
+    printf("[PASS] P1 mid-frame suppression: ask_sync=%.2f/f (<= 5.5/f), cv=%llu, buf0=0x%08x\n",
+           per_f, (unsigned long long)cv, got);
+    return 0;
+}
+
+static int run_p2_to_p5(const tl_dev_t *d) {
+    VkCommandBuffer cb2 = tl_record_fill(d, 0xCAFEBEEFu);
+    VkCommandBuffer cb3 = tl_record_fill(d, 0x55AA1234u);
+    VkCommandBuffer cb4 = tl_record_fill(d, 0x13572468u);
+    if (cb2 == VK_NULL_HANDLE || cb3 == VK_NULL_HANDLE || cb4 == VK_NULL_HANDLE) return 1;
     d->mapped[0] = 0u;
     uint64_t t0 = tl_now_ns(), cv = 0ull, polls = 0ull;
-    if (tl_submit_sig(d, cb, 1ull) != VK_SUCCESS) return 1;
+    if (tl_submit_sig(d, cb2, 1ull) != VK_SUCCESS) return 1;
     while (cv < 1ull && (tl_now_ns() - t0) < 2000000000ull) { (void)d->get_val(d->dev, d->sem, &cv); polls++; }
     double ms = (double)(tl_now_ns() - t0) / 1e6;
     if (cv != 1ull || d->mapped[0] != 0xCAFEBEEFu || ms < 1.5 || ms >= 500.0) {
@@ -132,18 +197,52 @@ static int run_p2_p5(const tl_dev_t *d) {
     }
     printf("[PASS] P2 spin-waiter: cv=%llu buf0=0x%08x elapsed=%.3fms polls=%llu\n",
            (unsigned long long)cv, d->mapped[0], ms, (unsigned long long)polls);
+    d->mapped[0] = 0u;
+    uint64_t wval = 2ull;
+    if (tl_submit_sig(d, cb3, wval) != VK_SUCCESS) return 1;
+    (void)d->get_val(d->dev, d->sem, &cv);
+    VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1u,
+                               .pSemaphores = &d->sem, .pValues = &wval };
+    uint64_t wt0 = tl_now_ns();
+    VkResult wr = d->wait_sems(d->dev, &wi, 5000000000ull);
+    double wms = (double)(tl_now_ns() - wt0) / 1e6;
+    (void)d->get_val(d->dev, d->sem, &cv);
+    if (wr != VK_SUCCESS || d->mapped[0] != 0x55AA1234u || cv != 2ull) {
+        fprintf(stderr, "[FAIL] P3 wait bypass: res=%d buf0=0x%08x cv=%llu wait=%.3fms\n",
+                (int)wr, d->mapped[0], (unsigned long long)cv, wms);
+        return 1;
+    }
+    printf("[PASS] P3 wait bypass: buf0=0x%08x cv=%llu wait=%.3fms\n", d->mapped[0], (unsigned long long)cv, wms);
+    d->mapped[0] = 0u;
+    if (tl_submit_sig(d, cb4, 3ull) != VK_SUCCESS) return 1;
+    pthread_t th[4]; tl_poll_worker_t wk[4];
+    for (uint32_t i = 0u; i < 4u; i++) {
+        wk[i] = (tl_poll_worker_t){ d->get_val, d->dev, d->sem, 3ull, 0ull, 0ull, 1 };
+        if (pthread_create(&th[i], NULL, tl_poll_worker, &wk[i]) != 0) return 1;
+    }
+    int p4_bad = 0;
+    for (uint32_t i = 0u; i < 4u; i++) { (void)pthread_join(th[i], NULL); if (wk[i].rc != 0) p4_bad++; }
+    if (p4_bad != 0 || d->mapped[0] != 0x13572468u) {
+        fprintf(stderr, "[FAIL] P4 4-thread poller: bad=%d buf0=0x%08x\n", p4_bad, d->mapped[0]);
+        return 1;
+    }
+    printf("[PASS] P4 4-thread poller: all 4 threads observed cv=3 buf0=0x%08x\n", d->mapped[0]);
     for (uint32_t i = 0u; i < 10000u; i++) {
         uint64_t rv = 0ull;
-        if (d->get_val(d->dev, d->sem, &rv) != VK_SUCCESS || rv != 1ull) return 1;
+        if (d->get_val(d->dev, d->sem, &rv) != VK_SUCCESS || rv != 3ull) return 1;
     }
-    printf("[PASS] P5 retired fast path: 10000 polls returned cv=1\n");
+    printf("[PASS] P5 retired fast path: 10000 polls returned cv=3\n");
     return 0;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s <blacksmith_vk_icd.bsmith>\n", argv[0]); return 2; }
-    char nib_dir[128];
+    char nib_dir[128], stats_path[128];
     if (!vk_icd_nibbler_gate_begin(nib_dir, "timeline_poll")) return 2;
+    (void)snprintf(stats_path, sizeof(stats_path), "/tmp/bs_tl_poll_stats_%d.txt", (int)getpid());
+    (void)setenv("MTLF_VK_STATS", "1", 1);
+    (void)setenv("MTLF_VK_STATS_WARMUP", "2", 1);
+    (void)setenv("MTLF_VK_STATS_PATH", stats_path, 1);
     void *dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     pfn_icd_gipa_t gipa = dl ? (pfn_icd_gipa_t)(uintptr_t)dlsym(dl, "vk_icdGetInstanceProcAddr") : NULL;
     PFN_vkCreateInstance fn_ci = gipa ? (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance") : NULL;
@@ -163,11 +262,27 @@ int main(int argc, char **argv) {
     VkPhysicalDeviceMemoryProperties mp = {0};
     if (!fn_di || !fn_epd || !fn_mp || !fn_cd || !fn_gdpa || fn_epd(inst, &cnt, &pd) != VK_SUCCESS || cnt == 0u) return 2;
     fn_mp(pd, &mp);
+    int fails = run_p1_midframe(fn_cd, fn_gdpa, &mp, pd, stats_path);
     tl_dev_t d2 = {0};
-    int fails = (!tl_dev_create(&d2, fn_cd, fn_gdpa, &mp, pd) || run_p2_p5(&d2) != 0) ? 1 : 0;
+    fails += (!tl_dev_create(&d2, fn_cd, fn_gdpa, &mp, pd) || run_p2_to_p5(&d2) != 0) ? 1 : 0;
     tl_dev_destroy(&d2);
     fn_di(inst, NULL);
     dlclose(dl);
+    (void)unlink(stats_path);
+    char *nlog = vk_icd_nibbler_gate_read_log(nib_dir);
+    uint32_t empty_commits = 0u;
+    if (nlog) {
+        for (const char *p = nlog; (p = strstr(p, "empty_commit")) != NULL; p += 12) empty_commits++;
+        bs_mem_host_free(NULL, nlog);
+    } else {
+        fails++;
+    }
+    if (empty_commits != 0u) {
+        fprintf(stderr, "[FAIL] Nibbler logged %u unexpected empty_commit warning(s)\n", empty_commits);
+        fails++;
+    } else {
+        printf("[PASS] Nibbler empty_commit check: 0 mid-frame empty_commit warnings\n");
+    }
     fails += vk_icd_nibbler_gate_verify_and_clean(nib_dir, "BS_VK_TIMELINE_POLL_GPU");
     printf("BS_VK_TIMELINE_POLL_GPU: fails=%d\n", fails);
     return fails ? 1 : 0;
