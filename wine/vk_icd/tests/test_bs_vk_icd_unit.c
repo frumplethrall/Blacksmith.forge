@@ -97,8 +97,7 @@ static void test_icd_dylib(const char *dylib_path) {
         if (strcmp(exts[i].extensionName, "VK_KHR_surface") == 0) has_surface = 1;
         if (strcmp(exts[i].extensionName, "VK_EXT_metal_surface") == 0) has_metal = 1;
     }
-    CHECK(has_surface == 1 && has_win32 == 0, "ICD7c advertises VK_KHR_surface and excludes VK_KHR_win32_surface");
-    CHECK(has_metal == 1, "ICD7d advertises VK_EXT_metal_surface");
+    CHECK(has_surface && has_metal && !has_win32, "ICD7c advertises VK_KHR_surface + VK_EXT_metal_surface, excludes win32");
 
     VkApplicationInfo app;
     bs_mem_zero(NULL, &app, sizeof(app));
@@ -122,30 +121,17 @@ static void test_icd_dylib(const char *dylib_path) {
         bs_mem_copy(NULL, &inst_magic, sizeof(inst_magic), (const void *)inst1, sizeof(inst_magic));
         CHECK(inst_magic.loaderMagic == ICD_LOADER_MAGIC, "ICD9a inst1 offset-0 VK_LOADER_DATA == ICD_LOADER_MAGIC");
 
-        CHECK(p_gpdpa(VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties") == NULL,
-              "ICD9b GPDPA(NULL, ...) == NULL");
-        CHECK(p_gpdpa(inst1, "vkGetPhysicalDeviceProperties") != NULL,
-              "ICD9c GPDPA(inst1, vkGetPhysicalDeviceProperties) != NULL");
-        CHECK(p_gpdpa(inst1, "vkDestroyInstance") == NULL,
-              "ICD9d GPDPA(inst1, vkDestroyInstance) == NULL");
-        CHECK(p_gpdpa(inst1, "vkCmdDispatch") == NULL,
-              "ICD9e GPDPA(inst1, vkCmdDispatch) == NULL");
-        CHECK(p_gipa(inst1, "vkCreateWin32SurfaceKHR") == NULL,
-              "ICD9f GIPA(inst1, vkCreateWin32SurfaceKHR) == NULL");
-        CHECK(p_gpdpa(inst1, "vkGetPhysicalDeviceWin32PresentationSupportKHR") == NULL,
-              "ICD9g GPDPA(inst1, vkGetPhysicalDeviceWin32PresentationSupportKHR) == NULL");
-        PFN_vkCreateMetalSurfaceEXT p_create_metal =
-            (PFN_vkCreateMetalSurfaceEXT)p_gipa(inst1, "vkCreateMetalSurfaceEXT");
-        CHECK(p_create_metal != NULL, "ICD9h GIPA(inst1, vkCreateMetalSurfaceEXT) != NULL");
-        if (p_create_metal) {
-            VkMetalSurfaceCreateInfoEXT mci;
-            bs_mem_zero(NULL, &mci, sizeof(mci));
-            mci.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
-            VkSurfaceKHR bad_surf = VK_NULL_HANDLE;
-            CHECK(p_create_metal(inst1, &mci, NULL, &bad_surf) == VK_ERROR_INITIALIZATION_FAILED &&
-                  bad_surf == VK_NULL_HANDLE,
-                  "ICD9i vkCreateMetalSurfaceEXT rejects NULL pLayer cleanly");
-        }
+        CHECK(p_gpdpa(VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties") == NULL, "ICD9b GPDPA(NULL, ...) == NULL");
+        CHECK(p_gpdpa(inst1, "vkGetPhysicalDeviceProperties") != NULL, "ICD9c GPDPA(inst1, vkGetPhysicalDeviceProperties) != NULL");
+        CHECK(p_gpdpa(inst1, "vkDestroyInstance") == NULL, "ICD9d GPDPA(inst1, vkDestroyInstance) == NULL");
+        CHECK(p_gpdpa(inst1, "vkCmdDispatch") == NULL, "ICD9e GPDPA(inst1, vkCmdDispatch) == NULL");
+        CHECK(p_gipa(inst1, "vkCreateWin32SurfaceKHR") == NULL, "ICD9f GIPA(inst1, vkCreateWin32SurfaceKHR) == NULL");
+        CHECK(p_gpdpa(inst1, "vkGetPhysicalDeviceWin32PresentationSupportKHR") == NULL, "ICD9g GPDPA(inst1, win32 present) == NULL");
+        PFN_vkCreateMetalSurfaceEXT p_cm = (PFN_vkCreateMetalSurfaceEXT)p_gipa(inst1, "vkCreateMetalSurfaceEXT");
+        VkMetalSurfaceCreateInfoEXT mci = { VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT, NULL, 0u, NULL };
+        VkSurfaceKHR bad_surf = VK_NULL_HANDLE;
+        CHECK(p_cm != NULL && p_cm(inst1, &mci, NULL, &bad_surf) == VK_ERROR_INITIALIZATION_FAILED && bad_surf == VK_NULL_HANDLE,
+              "ICD9h GIPA(inst1, vkCreateMetalSurfaceEXT) resolved and rejects NULL pLayer");
 
         PFN_vkEnumeratePhysicalDevices p_enum_pd =
             (PFN_vkEnumeratePhysicalDevices)p_gipa(inst1, "vkEnumeratePhysicalDevices");
