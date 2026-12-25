@@ -891,10 +891,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t submitCoun
         }
         res = vkQueueSubmit(queue, submitCount, sis, fence);
     }
-    if (sis && sis != si_s) bs_mem_host_free(NULL, sis); if (tss && tss != ts_s) bs_mem_host_free(NULL, tss);
-    if (cbs && cbs != cb_s) bs_mem_host_free(NULL, cbs); if (waits && waits != w_s) bs_mem_host_free(NULL, waits);
-    if (wvals && wvals != wv_s) bs_mem_host_free(NULL, wvals); if (wstgs && wstgs != ws_s) bs_mem_host_free(NULL, wstgs);
-    if (sigs && sigs != sg_s) bs_mem_host_free(NULL, sigs); if (svals && svals != sv_s) bs_mem_host_free(NULL, svals);
+    if (sis   && sis   != si_s) bs_mem_host_free(NULL, sis);
+    if (tss   && tss   != ts_s) bs_mem_host_free(NULL, tss);
+    if (cbs   && cbs   != cb_s) bs_mem_host_free(NULL, cbs);
+    if (waits && waits != w_s)  bs_mem_host_free(NULL, waits);
+    if (wvals && wvals != wv_s) bs_mem_host_free(NULL, wvals);
+    if (wstgs && wstgs != ws_s) bs_mem_host_free(NULL, wstgs);
+    if (sigs  && sigs  != sg_s) bs_mem_host_free(NULL, sigs);
+    if (svals && svals != sv_s) bs_mem_host_free(NULL, svals);
     return res;
 }
 
