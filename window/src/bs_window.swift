@@ -211,7 +211,7 @@ private final class WindowLockedState {
     var firstFrameRaised: Bool = false
     var displayStatePath: String = "", gpuLabel: String = ""
     var onHotkey: bs_window_hotkey_cb_t?, hotkeyCtx: UnsafeMutableRawPointer?, hotkeys = bs_window_hotkey_table_t()
-    var onPatronHotkey: bs_window_patron_hotkey_cb_t?, patronHotkeyCtx: UnsafeMutableRawPointer?, patronHotkeys = bs_window_patron_hotkey_table_t()
+    var onPatronHotkey: bs_window_patron_hotkey_cb_t?, patronHotkeyCtx: UnsafeMutableRawPointer?, patronHotkeys: UnsafeMutablePointer<bs_window_patron_hotkey_table_t>?
 
     // Cursor / clip / relative-hint mailbox (written by worker, applied on Thread 0)
     var cursorPendingSeq: UInt32 = 0, cursorAppliedSeq: UInt32 = 0
@@ -225,9 +225,10 @@ private final class WindowLockedState {
     var relHintPending: Int32 = -1, relHintSeq: UInt32 = 0, relHintAppliedSeq: UInt32 = 0
     var dbg = CursorDebugFields()
 
-    init() { cursorPendingRgba = bs_mem_host_calloc(nil, 1, kCursorRgbaCapBytes); bs_win_hotkeys_init_defaults(&hotkeys); bs_win_patron_hotkeys_init(&patronHotkeys) }
+    init() { cursorPendingRgba = bs_mem_host_calloc(nil, 1, kCursorRgbaCapBytes); bs_win_hotkeys_init_defaults(&hotkeys); patronHotkeys = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_window_patron_hotkey_table_t>.size))?.assumingMemoryBound(to: bs_window_patron_hotkey_table_t.self); bs_win_patron_hotkeys_init(patronHotkeys) }
     deinit {
         if let p = cursorPendingRgba { bs_mem_host_free(nil, p); cursorPendingRgba = nil }
+        if let p = patronHotkeys { bs_mem_host_free(nil, p); patronHotkeys = nil }
     }
 }
 
@@ -1438,11 +1439,13 @@ private final class WindowBox: @unchecked Sendable {
         let bm = bs_win_mods_from_nsevent_flags(mods.rawValue)
         let hk = state.withLock { st -> UInt32 in var t = st.hotkeys; return bs_win_hotkeys_match(&t, kc, bm) }
         if hk != 0 { fireHotkey(hk); return true }
-        var pev = bs_patron_hotkey_event_t()
+        guard let pevRaw = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_patron_hotkey_event_t>.size)) else { return false }
+        defer { bs_mem_host_free(nil, pevRaw) }
+        let pev = pevRaw.assumingMemoryBound(to: bs_patron_hotkey_event_t.self)
         let hit = state.withLock { st -> (Int32, bs_window_patron_hotkey_cb_t?, UnsafeMutableRawPointer?) in
-            var pt = st.patronHotkeys; return (bs_win_patron_hotkeys_match(&pt, kc, bm, &pev), st.onPatronHotkey, st.patronHotkeyCtx)
+            (bs_win_patron_hotkeys_match(st.patronHotkeys, kc, bm, pev), st.onPatronHotkey, st.patronHotkeyCtx)
         }
-        if hit.0 != 0 { if let cb = hit.1 { withUnsafePointer(to: &pev) { cb(hit.2, $0) } }; return true }
+        if hit.0 != 0 { hit.1?(hit.2, pev); return true }
         return false
     }
 
@@ -1732,9 +1735,9 @@ public func bs_window_get_hotkeys(_ win: OpaquePointer?, _ out: UnsafeMutablePoi
 @_cdecl("bs_window_set_patron_hotkey_cb")
 public func bs_window_set_patron_hotkey_cb(_ win: OpaquePointer?, _ cb: bs_window_patron_hotkey_cb_t?, _ ctx: UnsafeMutableRawPointer?) { boxFrom(win)?.state.withLock { $0.onPatronHotkey = cb; $0.patronHotkeyCtx = ctx } }
 @_cdecl("bs_window_set_patron_hotkeys")
-public func bs_window_set_patron_hotkeys(_ win: OpaquePointer?, _ table: UnsafePointer<bs_window_patron_hotkey_table_t>?) { boxFrom(win)?.state.withLock { bs_win_patron_hotkeys_copy_validated(&$0.patronHotkeys, table) } }
+public func bs_window_set_patron_hotkeys(_ win: OpaquePointer?, _ table: UnsafePointer<bs_window_patron_hotkey_table_t>?) { boxFrom(win)?.state.withLock { bs_win_patron_hotkeys_copy_validated($0.patronHotkeys, table) } }
 @_cdecl("bs_window_get_patron_hotkeys")
-public func bs_window_get_patron_hotkeys(_ win: OpaquePointer?, _ out: UnsafeMutablePointer<bs_window_patron_hotkey_table_t>?) { guard let out else { return }; if let box = boxFrom(win) { out.pointee = box.state.withLock { $0.patronHotkeys } } else { bs_win_patron_hotkeys_init(out) } }
+public func bs_window_get_patron_hotkeys(_ win: OpaquePointer?, _ out: UnsafeMutablePointer<bs_window_patron_hotkey_table_t>?) { guard let out else { return }; if let box = boxFrom(win) { box.state.withLock { bs_win_patron_hotkeys_copy_validated(out, $0.patronHotkeys) } } else { bs_win_patron_hotkeys_init(out) } }
 
 @_cdecl("bs_window_overlay_create")
 public func bs_window_overlay_create(_ w: OpaquePointer?, _ d: UnsafePointer<bs_overlay_desc_t>?) -> bs_overlay_id_t { boxFrom(w)?.overlayHost.map { bs_win_ovl_slot_create($0, d) } ?? 0 }
