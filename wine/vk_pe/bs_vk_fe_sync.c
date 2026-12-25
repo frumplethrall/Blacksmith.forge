@@ -76,7 +76,7 @@ typedef struct vk_sync_dev_state {
     bs_vk_cond_t      sem_cv;
     uint64_t          submit_n;
     vk_pend_submit_t *pend_subs;
-    uint32_t          pend_sub_cnt;
+    volatile uint32_t pend_sub_cnt;
     uint32_t          pend_sub_cap;
 } vk_sync_dev_state_t;
 
@@ -146,6 +146,7 @@ static void vk_sync_submit_unlock(VkDevice dev) {
  * ============================================================================ */
 static int vk_sem_retire_locked(vk_sem_obj_t *so, uint64_t dw) {
     uint64_t max_done_val = 0ull;
+    uint64_t rem_max = 0ull;
     int any_done = 0;
     uint32_t keep = 0u;
     for (uint32_t i = 0u; i < so->pend_cnt; i++) {
@@ -153,12 +154,13 @@ static int vk_sem_retire_locked(vk_sem_obj_t *so, uint64_t dw) {
             if (so->pend[i].value > max_done_val) max_done_val = so->pend[i].value;
             any_done = 1;
         } else {
+            if (so->pend[i].target_frame_n > rem_max) rem_max = so->pend[i].target_frame_n;
             if (keep != i) so->pend[keep] = so->pend[i];
             keep++;
         }
     }
     so->pend_cnt = keep;
-    if (keep == 0u) __atomic_store_n(&so->max_pend_fn, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&so->max_pend_fn, rem_max, __ATOMIC_RELEASE);
     if (any_done) {
         uint64_t cur = __atomic_load_n(&so->counter, __ATOMIC_ACQUIRE);
         if (max_done_val > cur) {
@@ -171,6 +173,7 @@ static int vk_sem_retire_locked(vk_sem_obj_t *so, uint64_t dw) {
 
 static void vk_sem_retire_completed(VkDevice dev, vk_sem_obj_t *so) {
     if (!so || (uintptr_t)so < BS_VK_MIN_PTR_HANDLE || !so->is_timeline) return;
+    if (__atomic_load_n(&so->max_pend_fn, __ATOMIC_ACQUIRE) == 0ull) return;
     if (!dev) dev = so->dev;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(dev);
     if (!cli) return;
@@ -625,13 +628,16 @@ static int vk_sync_enqueue_pending_locked(vk_sync_dev_state_t *st, const vk_pend
         st->pend_subs    = na;
         st->pend_sub_cap = ncap;
     }
-    st->pend_subs[st->pend_sub_cnt++] = *in;
+    uint32_t idx = st->pend_sub_cnt;
+    st->pend_subs[idx] = *in;
+    __atomic_store_n(&st->pend_sub_cnt, idx + 1u, __ATOMIC_RELEASE);
     if (in->fence) __atomic_add_fetch(&in->fence->pending_submits, 1u, __ATOMIC_RELEASE);
     return 1;
 }
 
 static int vk_sync_pop_ready_locked(vk_sync_dev_state_t *st, uint64_t dw, vk_pend_submit_t *out) {
-    for (uint32_t i = 0u; i < st->pend_sub_cnt; i++) {
+    uint32_t cnt = st->pend_sub_cnt;
+    for (uint32_t i = 0u; i < cnt; i++) {
         const vk_pend_submit_t *e = &st->pend_subs[i];
         int ready = 1;
         if (e->wait_batch_sn != 0ull) {
@@ -643,8 +649,8 @@ static int vk_sync_pop_ready_locked(vk_sync_dev_state_t *st, uint64_t dw, vk_pen
         }
         if (ready) {
             *out = st->pend_subs[i];
-            for (uint32_t k = i + 1u; k < st->pend_sub_cnt; k++) st->pend_subs[k - 1u] = st->pend_subs[k];
-            st->pend_sub_cnt--;
+            for (uint32_t k = i + 1u; k < cnt; k++) st->pend_subs[k - 1u] = st->pend_subs[k];
+            __atomic_store_n(&st->pend_sub_cnt, cnt - 1u, __ATOMIC_RELEASE);
             return 1;
         }
     }
@@ -653,7 +659,7 @@ static int vk_sync_pop_ready_locked(vk_sync_dev_state_t *st, uint64_t dw, vk_pen
 
 static void vk_sync_pump_pending_submits(VkDevice dev) {
     vk_sync_dev_state_t *st = vk_sync_state(dev);
-    if (!st) return;
+    if (!st || __atomic_load_n(&st->pend_sub_cnt, __ATOMIC_ACQUIRE) == 0u) return;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(dev);
     for (;;) {
         uint64_t dw = cli ? bs_vk_client_done_frame(cli) : 0ull;
@@ -874,14 +880,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(VkDevice device, const VkSemaph
             __atomic_store_n(&s->queued_val, pSignalInfo->value, __ATOMIC_RELEASE);
         }
         uint32_t keep = 0u;
+        uint64_t rem_max = 0ull;
         for (uint32_t i = 0u; i < s->pend_cnt; i++) {
             if (s->pend[i].value > pSignalInfo->value) {
+                if (s->pend[i].target_frame_n > rem_max) rem_max = s->pend[i].target_frame_n;
                 if (keep != i) s->pend[keep] = s->pend[i];
                 keep++;
             }
         }
         s->pend_cnt = keep;
-        if (keep == 0u) __atomic_store_n(&s->max_pend_fn, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->max_pend_fn, rem_max, __ATOMIC_RELEASE);
         if (dev) {
             vk_sync_sem_unlock(dev);
             vk_sync_pump_pending_submits(dev);
