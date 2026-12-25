@@ -113,8 +113,15 @@ printf 'MZ' > "$MOCK_PATRONS/dlss.patron/Contents/Resources/wine/arm64ec/_nvngx.
 printf 'MZ' > "$MOCK_PATRONS/dlss.patron/Contents/Resources/wine/arm64ec/sl.interposer.dll"
 printf '{\n  "sha1": "AABBCCDD11223344",\n  "blob_hex": "01,02,03,04"\n}\n' > "$MOCK_PATRONS/dlss.patron/Contents/Resources/wine/bs_ngx_root.json"
 
+MOCK_DRV="$TMP_DIR/mock_drv"
+mkdir -p "$MOCK_DRV/aarch64-unix" "$MOCK_DRV/aarch64-windows" "$MOCK_DRV/i386-windows"
+printf 'DRVSO' > "$MOCK_DRV/aarch64-unix/wineblacksmith.so"
+printf 'DRV64' > "$MOCK_DRV/aarch64-windows/wineblacksmith.drv"
+printf 'DRV32' > "$MOCK_DRV/i386-windows/wineblacksmith.drv"
+
 env -u BLACKSMITH_WINDOWED -u BLACKSMITH_FULLSCREEN -u BLACKSMITH_HEADLESS -u MTLF_ENABLE_DLSS -u MTLF_FAKE_NV -u BLACKSMITH_DLSS \
     BLACKSMITH_PATRONS_DIR="$MOCK_PATRONS" \
+    BLACKSMITH_DRV_DIR="$MOCK_DRV" \
     STEAM_COMPAT_DATA_PATH="$MOCK_PFX" \
     STEAM_COMPAT_APP_ID="99999" \
     BLACKSMITH_WINE_LOADER="$MOCK_WINE" \
@@ -377,9 +384,9 @@ cp "$BS_ROOT/build/bs_forge_ingress.so" "$MOCK_APP_RT/bin/bs_forge_ingress.so"
 cp "$BS_ROOT/build/bs_display_seed" "$MOCK_APP_RT/bin/bs_display_seed"
 cp "$BS_ROOT/build/arm64ec/vulkan-1.dll" "$MOCK_APP_RT/bin/arm64ec/vulkan-1.dll"
 cp "$BS_ROOT/build/arm64ec/bs_forge_ingress.dll" "$MOCK_APP_RT/bin/arm64ec/bs_forge_ingress.dll"
-cp "$BS_ROOT/wine/drv/aarch64-unix/wineblacksmith.so" "$MOCK_APP_RT/bin/drv/aarch64-unix/wineblacksmith.so"
-cp "$BS_ROOT/wine/drv/aarch64-windows/wineblacksmith.drv" "$MOCK_APP_RT/bin/drv/aarch64-windows/wineblacksmith.drv"
-cp "$BS_ROOT/wine/drv/i386-windows/wineblacksmith.drv" "$MOCK_APP_RT/bin/drv/i386-windows/wineblacksmith.drv"
+printf 'DRVSO' > "$MOCK_APP_RT/bin/drv/aarch64-unix/wineblacksmith.so"
+printf 'DRV64' > "$MOCK_APP_RT/bin/drv/aarch64-windows/wineblacksmith.drv"
+printf 'DRV32' > "$MOCK_APP_RT/bin/drv/i386-windows/wineblacksmith.drv"
 cp -R "$BS_ROOT/shopkeep/runner/shelves/." "$MOCK_APP_DATA_T9/Shelves/"
 cp "$RUN_SH" "$MOCK_COMPAT_T9/run"
 chmod +x "$MOCK_COMPAT_T9/run" "$MOCK_APP_RT/bin/bs_shopkeep_runner"
