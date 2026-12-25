@@ -916,6 +916,8 @@ test-icd-run: vk-icd $(LIB_NIBBLER) $(LIB_BELLOWS) | $(TBIN)
 	BLACKSMITH_PATRONS_DIR="$(BLACKSMITH_PATRONS_DIR)" BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 MTLF_VK_HEADLESS=1 $(TBIN)/test_bs_vk_timeline_poll_gpu $(CURDIR)/$(VK_ICD_DYLIB)
 	$(CC) $(CFLAGS_STRICT) $(INC_BELLOWS) $(VK_ICD_INC) wine/vk_icd/tests/test_bs_vk_spec_contracts.c $(LIB_MEM_HOST) -o $(TBIN)/test_bs_vk_spec_contracts
 	BLACKSMITH_PATRONS_DIR="$(BLACKSMITH_PATRONS_DIR)" BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_vk_spec_contracts $(CURDIR)/$(VK_ICD_DYLIB)
+	$(CC) $(CFLAGS_STRICT) $(INC_BELLOWS) $(VK_ICD_INC) wine/vk_icd/tests/test_bs_vk_fe_hardening.c $(LIB_MEM_HOST) -o $(TBIN)/test_bs_vk_fe_hardening
+	BLACKSMITH_PATRONS_DIR="$(BLACKSMITH_PATRONS_DIR)" BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_vk_fe_hardening $(CURDIR)/$(VK_ICD_DYLIB)
 	$(CC) $(CFLAGS_STRICT) $(INC_NIBBLER) $(VK_ICD_INC) wine/vk_icd/tests/test_bs_vk_driver_audit_gpu.c wine/vk_icd/tests/vk_icd_nibbler_gate.c $(LIB_NIBBLER) $(LIB_BELLOWS) -lz -o $(TBIN)/test_bs_vk_driver_audit_gpu
 	BLACKSMITH_PATRONS_DIR="$(BLACKSMITH_PATRONS_DIR)" BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_vk_driver_audit_gpu $(CURDIR)/$(VK_ICD_DYLIB)
 	@if [ -f "$(VULKAN_SDK_ROOT)/lib/libvulkan.1.dylib" ]; then \
