@@ -784,6 +784,74 @@ static int exec_wine_launch(const bs_runner_req_t *req, bs_runner_paths_t *p,
     return rc;
 }
 
+static int resolve_native_binaries(const bs_runner_req_t *req, bs_runner_paths_t *p,
+                                   const bs_shelf_plan_t *plan, char *err_buf, size_t err_cap) {
+    if (plan->runner_root[0]) {
+        bs_runner_str_copy(p->runner_root, sizeof(p->runner_root), plan->runner_root);
+        bs_runner_canonicalize(p->runner_root, sizeof(p->runner_root));
+    }
+    if (plan->loader_path[0]) {
+        if (!bs_os_path_executable(plan->loader_path)) {
+            if (err_buf && err_cap > 0u) {
+                (void)snprintf(err_buf, err_cap, "native runner loader '%s' is not executable",
+                               plan->loader_path);
+            }
+            return BS_RUNNER_ERR_NO_RUNNER;
+        }
+        bs_runner_str_copy(p->loader_path, sizeof(p->loader_path), plan->loader_path);
+        bs_runner_canonicalize(p->loader_path, sizeof(p->loader_path));
+        bs_runner_str_copy(p->exec_loader, sizeof(p->exec_loader), p->loader_path);
+        return BS_RUNNER_OK;
+    }
+    if (req->target_argc == 0u || !req->target_argv || !req->target_argv[0] ||
+        !bs_os_path_executable(req->target_argv[0])) {
+        if (err_buf && err_cap > 0u) {
+            (void)snprintf(err_buf, err_cap, "native target executable is missing or not executable");
+        }
+        return BS_RUNNER_ERR_NO_RUNNER;
+    }
+    p->exec_loader[0] = '\0';
+    return BS_RUNNER_OK;
+}
+
+static int exec_native_launch(const bs_runner_req_t *req, bs_runner_paths_t *p,
+                              const bs_pe_probe_info_t *pe, const bs_shelf_plan_t *plan,
+                              bs_runner_result_t *out, char *err_buf, size_t err_cap) {
+    bs_runner_resolve_data_and_caches(p);
+    bs_runner_env_list_t *el = (bs_runner_env_list_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*el));
+    if (!el) return BS_RUNNER_ERR_SPAWN;
+    bs_runner_env_init(el);
+    const char *tgt = (req->target_argc > 0u && req->target_argv) ? req->target_argv[0] : NULL;
+    bs_runner_build_native_env(p, plan, tgt, el);
+    prepare_run_log(req, p, pe, el, 0);
+
+    size_t max_argc = (size_t)req->target_argc + 2u;
+    const char **argv = (const char **)bs_mem_host_calloc(NULL, max_argc, sizeof(*argv));
+    if (!argv) {
+        bs_runner_env_destroy(el);
+        bs_mem_host_free(NULL, el);
+        return BS_RUNNER_ERR_SPAWN;
+    }
+    uint32_t ac = 0u;
+    if (p->exec_loader[0]) argv[ac++] = p->exec_loader;
+    for (uint32_t i = 0u; i < req->target_argc; i++) {
+        if (req->target_argv && req->target_argv[i]) argv[ac++] = req->target_argv[i];
+    }
+    argv[ac] = NULL;
+
+    int rc = BS_RUNNER_ERR_INVALID;
+    if (ac > 0u) {
+        rc = spawn_and_wait_with_env(el, argv, p->run_log_path, &out->exit_code, &out->signaled_sig);
+        if (rc != BS_RUNNER_OK && err_buf && err_cap > 0u) {
+            (void)snprintf(err_buf, err_cap, "failed to spawn %s", argv[0]);
+        }
+    }
+    bs_mem_host_free(NULL, argv);
+    bs_runner_env_destroy(el);
+    bs_mem_host_free(NULL, el);
+    return rc;
+}
+
 static void load_launch_policy(const bs_runner_paths_t *paths, bs_shopkeep_policy_t *pol,
                                char *out_conf, size_t cap) {
     if (!pol || !paths || !out_conf || cap == 0u) return;
@@ -843,15 +911,23 @@ int bs_shopkeep_runner_exec(const bs_runner_req_t *req, bs_runner_result_t *out,
     load_launch_policy(paths, pol, paths->patrons_conf, sizeof(paths->patrons_conf));
 
     int rc = plan_launch_state(req, paths, &pe, pol, plan, out, err_buf, err_cap);
-    if (rc == BS_RUNNER_OK) rc = resolve_runner_binaries(paths, plan, err_buf, err_cap);
+    int is_native = ((plan->runner_abi & BS_SHELF_ABI_DARWIN_ARM64) != 0u) ? 1 : 0;
     if (rc == BS_RUNNER_OK) {
-        detect_gfx_driver(paths);
+        rc = is_native ? resolve_native_binaries(req, paths, plan, err_buf, err_cap)
+                       : resolve_runner_binaries(paths, plan, err_buf, err_cap);
+    }
+    if (rc == BS_RUNNER_OK) {
         out->probed_arch  = pe.arch;
         out->dlss_active  = plan->dlss_active;
         out->dxvk_active  = plan->dxvk_active;
         out->vkd3d_active = plan->vkd3d_active;
-        rc = exec_wine_launch(req, paths, &pe, plan, st, out, err_buf, err_cap);
-        bs_runner_unwind_staging(paths, st);
+        if (is_native) {
+            rc = exec_native_launch(req, paths, &pe, plan, out, err_buf, err_cap);
+        } else {
+            detect_gfx_driver(paths);
+            rc = exec_wine_launch(req, paths, &pe, plan, st, out, err_buf, err_cap);
+            bs_runner_unwind_staging(paths, st);
+        }
     }
 
     bs_shopkeep_policy_destroy(pol);
