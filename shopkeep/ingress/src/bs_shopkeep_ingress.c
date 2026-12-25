@@ -590,6 +590,24 @@ static int ingress_op_disp_surface(bs_ingress_rt_t *rt, void *args) {
     return BS_INGRESS_OK;
 }
 
+static int ingress_op_disp_attach_layer(bs_ingress_rt_t *rt, void *args) {
+    bs_ingress_disp_attach_layer_t *a = (bs_ingress_disp_attach_layer_t *)args;
+    if (!a || !rt->host) return BS_INGRESS_ERR_INVALID;
+    a->out_width  = 0u;
+    a->out_height = 0u;
+    if ((a->flags & BS_INGRESS_DISP_LAYER_FLAG_DETACH) != 0u) {
+        int rc = bs_host_attach_external_layer(rt->host, NULL, 0u);
+        return (rc == BS_FORGE_OK) ? BS_INGRESS_OK : BS_INGRESS_ERR_FAILED;
+    }
+    if (a->metal_layer_ptr != 0ull) {
+        void *layer = (void *)(uintptr_t)a->metal_layer_ptr;
+        int rc = bs_host_attach_external_layer(rt->host, layer, a->disable_vsync);
+        if (rc != BS_FORGE_OK) return BS_INGRESS_ERR_FAILED;
+    }
+    (void)bs_host_query_layer_extent(rt->host, &a->out_width, &a->out_height);
+    return BS_INGRESS_OK;
+}
+
 static int ingress_op_disp_swapchain(bs_ingress_rt_t *rt, void *args) {
     bs_ingress_disp_swapchain_t *a = (bs_ingress_disp_swapchain_t *)args;
     if (!a) return BS_INGRESS_ERR_INVALID;
@@ -1195,6 +1213,7 @@ static const ingress_op_fn_t kIngressOps[BS_INGRESS_OP_PATRON_BATCH + 1u] = {
     [BS_INGRESS_OP_CORE_DONE_FRAME]   = ingress_op_core_done_frame,
     [BS_INGRESS_OP_CORE_WAIT_FRAME]   = ingress_op_core_wait_frame,
     [BS_INGRESS_OP_CORE_SET_UMA]      = ingress_op_core_set_uma,
+    [BS_INGRESS_OP_DISP_ATTACH_LAYER] = ingress_op_disp_attach_layer,
     [BS_INGRESS_OP_GDI_CREATE]        = ingress_op_gdi_create,
     [BS_INGRESS_OP_GDI_RESIZE]        = ingress_op_gdi_resize,
     [BS_INGRESS_OP_GDI_FLUSH]         = ingress_op_gdi_flush,
