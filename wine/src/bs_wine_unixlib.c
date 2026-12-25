@@ -347,8 +347,11 @@ static void unix_store_pending_cursor_locked(const bs_ingress_disp_cursor_t *c) 
     }
 }
 
-static int unix_take_pending_cursor_locked(unix_cursor_replay_t *out) {
-    (void)bs_mem_zero(NULL, out, sizeof(*out));
+static unix_cursor_replay_t *unix_take_pending_cursor_locked(void) {
+    if (!g_wine_unix.has_pending_cursor && !g_wine_unix.has_pending_clip) return NULL;
+    unix_cursor_replay_t *out =
+        (unix_cursor_replay_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*out));
+    if (!out) return NULL;
     if (g_wine_unix.has_pending_cursor) {
         out->has_cur       = 1;
         out->cur.mode      = g_wine_unix.pending_cur_mode;
@@ -371,7 +374,7 @@ static int unix_take_pending_cursor_locked(unix_cursor_replay_t *out) {
         out->clip.mode = g_wine_unix.pending_clip_mode;
         g_wine_unix.has_pending_clip = 0;
     }
-    return (out->has_cur || out->has_clip) ? 1 : 0;
+    return out;
 }
 
 static void unix_dispatch_cursor_replay(bs_ingress_rt_t *rt, unix_cursor_replay_t *rep) {
@@ -381,6 +384,7 @@ static void unix_dispatch_cursor_replay(bs_ingress_rt_t *rt, unix_cursor_replay_
     if (rep->has_clip) {
         (void)bs_ingress_dispatch(rt, BS_INGRESS_OP_DISP_SET_CURSOR_CLIP, &rep->clip);
     }
+    bs_mem_host_free(NULL, rep);
     unix_rt_release_kind(0);
 }
 
@@ -417,16 +421,16 @@ static uint32_t unix_upgrade_existing_locked(bs_ingress_rt_t *existing,
         __atomic_store_n(&g_wine_unix.win_mode, cur_mode, __ATOMIC_RELEASE);
         g_wine_unix.windowed = 1;
     }
-    unix_cursor_replay_t rep;
-    int hold_replay_ref = (cur_mode == BS_INGRESS_WINDOW_FULL)
-                              ? unix_take_pending_cursor_locked(&rep) : 0;
-    if (hold_replay_ref && !unix_rt_try_add_reg_ref_locked()) {
-        hold_replay_ref = 0;
+    unix_cursor_replay_t *rep = (cur_mode == BS_INGRESS_WINDOW_FULL)
+                                    ? unix_take_pending_cursor_locked() : NULL;
+    if (rep && !unix_rt_try_add_reg_ref_locked()) {
+        bs_mem_host_free(NULL, rep);
+        rep = NULL;
     }
     pthread_mutex_unlock(&g_wine_unix.mtx);
 
-    if (hold_replay_ref) {
-        unix_dispatch_cursor_replay(existing, &rep);
+    if (rep) {
+        unix_dispatch_cursor_replay(existing, rep);
     }
     return 0u;
 }
@@ -472,9 +476,8 @@ static uint32_t unix_start_impl(void *p_args, int is_wow64) {
         created = bs_ingress_rt_create(&ci);
     }
 
-    unix_cursor_replay_t rep;
-    int hold_replay_ref = (created && ci.windowed == BS_INGRESS_WINDOW_FULL)
-                              ? unix_take_pending_cursor_locked(&rep) : 0;
+    unix_cursor_replay_t *rep = (created && ci.windowed == BS_INGRESS_WINDOW_FULL)
+                                    ? unix_take_pending_cursor_locked() : NULL;
     __atomic_store_n(&g_wine_unix.rt, created, __ATOMIC_RELEASE);
     g_wine_unix.windowed = (created && ci.windowed) ? 1 : 0;
     __atomic_store_n(&g_wine_unix.win_mode,
@@ -483,12 +486,12 @@ static uint32_t unix_start_impl(void *p_args, int is_wow64) {
         if (__atomic_load_n(&g_wine_unix.cmd_wake_cb, __ATOMIC_ACQUIRE) != NULL) {
             bs_ingress_rt_set_cmd_wake_cb(created, unix_cmd_wake_trampoline, NULL);
         }
-        __atomic_store_n(&g_wine_unix.rt_refs, hold_replay_ref ? 1ull : 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_wine_unix.rt_refs, rep ? 1ull : 0ull, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_wine_unix.mtx);
 
-    if (hold_replay_ref) {
-        unix_dispatch_cursor_replay(created, &rep);
+    if (rep) {
+        unix_dispatch_cursor_replay(created, rep);
     }
     return created ? 0u : 1u;
 }
