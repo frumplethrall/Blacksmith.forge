@@ -28,6 +28,8 @@
 
 typedef struct vk_dbg_messenger_node {
     uint32_t                             magic;
+    uint32_t                             in_flight;
+    uint8_t                              removing;
     VkDebugUtilsMessageSeverityFlagsEXT  severity;
     VkDebugUtilsMessageTypeFlagsEXT      types;
     PFN_vkDebugUtilsMessengerCallbackEXT callback;
@@ -51,6 +53,7 @@ _Static_assert(offsetof(vk_dbg_report_node_t, magic) == 0u,
 
 typedef struct vk_dbg_inst_state {
     bs_vk_mutex_t            lock;
+    bs_vk_cond_t             cv;
     vk_dbg_messenger_node_t *head;
     uint32_t                 count;
     vk_dbg_report_node_t    *rep_head;
@@ -88,7 +91,7 @@ typedef struct vk_dbg_dev_state {
 
 static void *vk_dbg_inst_ctor(void) {
     vk_dbg_inst_state_t *st = (vk_dbg_inst_state_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*st));
-    if (st) bs_vk_mutex_init(&st->lock);
+    if (st) { bs_vk_mutex_init(&st->lock); bs_vk_cond_init(&st->cv); }
     return st;
 }
 
@@ -115,6 +118,7 @@ static void vk_dbg_inst_dtor(void *p) {
         bs_mem_host_free(NULL, rc);
         rc = next;
     }
+    bs_vk_cond_destroy(&st->cv);
     bs_vk_mutex_destroy(&st->lock);
     bs_mem_host_free(NULL, st);
 }
@@ -226,14 +230,16 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDebugUtilsMessengerEXT(
     vk_dbg_messenger_node_t *target = (vk_dbg_messenger_node_t *)(uintptr_t)messenger;
     vk_dbg_messenger_node_t *found  = NULL;
     bs_vk_mutex_lock(&st->lock);
+    vk_dbg_messenger_node_t *hit = NULL;
+    for (vk_dbg_messenger_node_t *c = st->head; c; c = c->next) {
+        if (c == target) { hit = c; c->removing = 1u; break; }
+    }
+    while (hit && hit->in_flight > 0u) {
+        (void)bs_vk_cond_timedwait_ms(&st->cv, &st->lock, BS_VK_OS_WAIT_INFINITE);
+    }
     vk_dbg_messenger_node_t **pp = &st->head;
-    while (*pp) {
-        if (*pp == target) {
-            found = *pp;
-            *pp   = found->next;
-            if (st->count > 0u) st->count--;
-            break;
-        }
+    while (hit && *pp) {
+        if (*pp == hit) { found = *pp; *pp = found->next; if (st->count > 0u) st->count--; break; }
         pp = &(*pp)->next;
     }
     bs_vk_mutex_unlock(&st->lock);
@@ -251,26 +257,38 @@ VKAPI_ATTR void VKAPI_CALL vkSubmitDebugUtilsMessageEXT(
     const VkDebugUtilsMessengerCallbackDataEXT *pCallbackData) {
     if (!instance || !pCallbackData) return;
     vk_dbg_inst_state_t *st = vk_dbg_inst_state(instance);
-    struct {
-        PFN_vkDebugUtilsMessengerCallbackEXT cb;
-        void                                *user_data;
-    } snap[VK_DBG_MAX_SNAP];
-    uint32_t snap_n = 0u;
+    vk_dbg_messenger_node_t *snap_s[VK_DBG_MAX_SNAP];
+    vk_dbg_messenger_node_t **snap = snap_s;
+    uint32_t snap_n = 0u, snap_cap = VK_DBG_MAX_SNAP;
     if (st) {
         bs_vk_mutex_lock(&st->lock);
-        for (vk_dbg_messenger_node_t *cur = st->head; cur && snap_n < VK_DBG_MAX_SNAP; cur = cur->next) {
-            if ((cur->severity & (VkDebugUtilsMessageSeverityFlagsEXT)messageSeverity) != 0u &&
+        if (st->count > snap_cap) {
+            vk_dbg_messenger_node_t **dyn = (vk_dbg_messenger_node_t **)bs_mem_host_alloc(NULL, (size_t)st->count * sizeof(*dyn), 16u);
+            if (dyn) { snap = dyn; snap_cap = st->count; }
+        }
+        for (vk_dbg_messenger_node_t *cur = st->head; cur && snap_n < snap_cap; cur = cur->next) {
+            if (!cur->removing && (cur->severity & (VkDebugUtilsMessageSeverityFlagsEXT)messageSeverity) != 0u &&
                 (cur->types & messageTypes) != 0u && cur->callback) {
-                snap[snap_n].cb        = cur->callback;
-                snap[snap_n].user_data = cur->user_data;
-                snap_n++;
+                cur->in_flight++;
+                snap[snap_n++] = cur;
             }
         }
         bs_vk_mutex_unlock(&st->lock);
     }
     for (uint32_t i = 0u; i < snap_n; i++) {
-        (void)snap[i].cb(messageSeverity, messageTypes, pCallbackData, snap[i].user_data);
+        (void)snap[i]->callback(messageSeverity, messageTypes, pCallbackData, snap[i]->user_data);
     }
+    if (st && snap_n > 0u) {
+        bs_vk_mutex_lock(&st->lock);
+        int wake = 0;
+        for (uint32_t i = 0u; i < snap_n; i++) {
+            if (snap[i]->in_flight > 0u) snap[i]->in_flight--;
+            if (snap[i]->removing && snap[i]->in_flight == 0u) wake = 1;
+        }
+        bs_vk_mutex_unlock(&st->lock);
+        if (wake) bs_vk_cond_broadcast(&st->cv);
+    }
+    if (snap != snap_s) bs_mem_host_free(NULL, snap);
     const char *id_name = pCallbackData->pMessageIdName ? pCallbackData->pMessageIdName : "-";
     const char *msg     = pCallbackData->pMessage ? pCallbackData->pMessage : "";
     if ((messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0u) {
