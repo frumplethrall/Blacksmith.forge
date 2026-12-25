@@ -30,9 +30,10 @@ static int cmd_draw_check_pass_sig(bs_core_cmd_enc_t *e, bs_pso_id pid,
                                    uint32_t dslot, uint32_t dgen) {
     if (!e->open_pass_sig.valid || !e->bound_pso_manifest.pass_sig.valid) return 0;
     bs_pass_sig_t eff_sig = e->open_pass_sig;
-    if ((BS_PSO_ID_TBDR_META(pid) & BS_PSO_TBDR_FLAG_FLEX_MAP) != 0u && e->color_map_valid != 0u) {
+    int is_flex = ((BS_PSO_ID_TBDR_META(pid) & BS_PSO_TBDR_FLAG_FLEX_MAP) != 0u) ? 1 : 0;
+    if (e->pass_supports_color_map != 0u) {
         for (uint32_t i = 0u; i < BS_CORE_MAX_COLOR_ATTS; i++) {
-            uint8_t phys = e->color_map[i];
+            uint8_t phys = (is_flex && e->color_map_valid != 0u) ? e->color_map[i] : (uint8_t)i;
             if (e->bound_pso_manifest.pass_sig.color_fmts[i] == 0u) {
                 eff_sig.color_fmts[i] = 0u;
             } else {
@@ -232,12 +233,26 @@ static void cmd_draw_icb_bind_args_cb(void *ctx) {
  * Direct, Indexed, Indirect (ICB + CPU Fallback) & Mesh Draws
  * ============================================================================ */
 
+static int cmd_draw_has_uninheritable_bufs(const bs_core_cmd_enc_t *e, uint32_t s) {
+    for (uint32_t w = 0u; w < e->buf_word_count; w++) {
+        if (CMD_AT_BUF_WORD(e->at_ext_buf_valid, e, s, w) != 0u) return 1;
+        if (w > 0u && CMD_AT_BUF_WORD(e->at_buf_valid, e, s, w) != 0u) return 1;
+    }
+    if (e->max_arg_buf_binds > 31u &&
+        (CMD_AT_BUF_WORD(e->at_buf_valid, e, s, 0u) & (1u << 31)) != 0u) {
+        return 1;
+    }
+    return 0;
+}
+
 static void cmd_draw_indirect_prepass(bs_core_cmd_enc_t *e, bs_buf_id ind_id, bs_buf_id ib_id,
                                       const bs_core_draw_indirect_t *p) {
     bs_core_cmd_t *cmd = e->cmd;
     if (e->render_enc) core_cmd_enc_close_encoders(e);
-    if (!e->icb || p->draw_count < 16u || !BS_BUF_ID_IS_VALID(ind_id)) return;
+    uint32_t min_draws = ((p->prim_type & BS_CORE_DRAW_IND_HAS_COUNT_BIT) != 0u) ? 1u : 16u;
+    if (!e->icb || p->draw_count < min_draws || !BS_BUF_ID_IS_VALID(ind_id)) return;
     core_cmd_enc_ensure_cmdbuf(e);
+    if (!e->cmdbuf_open) return;
     uint32_t s = e->cur_slot;
     id<MTLBuffer> ind = core_resource_copy_buf(cmd->res, ind_id);
     if (!ind || p->ind_byte_offset >= ind.length) {
@@ -293,6 +308,14 @@ static void cmd_draw_indirect_prepass(bs_core_cmd_enc_t *e, bs_buf_id ind_id, bs
         if (hint_did && p->draw_id_buf_slot < e->max_arg_buf_binds) did_slot = p->draw_id_buf_slot;
         else if (pso_did_slot < e->max_arg_buf_binds)               did_slot = pso_did_slot;
         else                                                        did_slot = core_shader_any_draw_id_slot(cmd->shader);
+    }
+    if (did_slot != BS_CORE_SLOT_UNSET && cmd_draw_has_uninheritable_bufs(e, s)) {
+        did_slot = BS_CORE_SLOT_UNSET;
+        if (!want_plain) {
+            [ib release];
+            [ind release];
+            return;
+        }
     }
     int32_t icb_ts_di = bs_core_profiler_begin_disp(
         e->profiler, e->compute_enc,
@@ -414,6 +437,11 @@ void core_cmd_enc_draw_indexed(bs_core_cmd_enc_t *e, bs_buf_id ib_id,
                             ? (NSUInteger)((m.byte_len - (uint64_t)p->ib_byte_offset) &
                                            ~(uint64_t)(idx_sz - 1u))
                             : 0u;
+    if (__builtin_expect(rem == 0u, 0)) {
+        core_cmd_enc_report(e, BS_CORE_CONTRACT_MALFORMED_STATE, p->ib_slot, p->ib_gen,
+                            BS_CORE_MALF_DETAIL(BS_CORE_MALF_IB_OOB, p->ib_byte_offset), __func__);
+        return;
+    }
     if (__builtin_expect(core_cmd_nibbler_capture_on(cmd) &&
                          (uint64_t)p->index_count * (uint64_t)idx_sz > (uint64_t)rem, 0)) {
         core_cmd_enc_report(e, BS_CORE_CONTRACT_MALFORMED_STATE, p->ib_slot, p->ib_gen,
@@ -453,11 +481,15 @@ void core_cmd_enc_draw_indirect(bs_core_cmd_enc_t *e, bs_buf_id ind_id, bs_buf_i
         return;
     }
 
-    if (p->draw_count >= 16u && e->icb) {
+    int has_cnt = ((p->prim_type & BS_CORE_DRAW_IND_HAS_COUNT_BIT) != 0u) ? 1 : 0;
+    if ((p->draw_count >= 16u || has_cnt) && e->icb) {
         if (!cmd_draw_prepare(e, 0)) return;
         uint32_t pso_did_slot = e->bound_pso_draw_id_slot;
-        int at_dirty          = 0;
-        if (core_cmd_icb_try_execute(e->icb, e->cur_slot, e->render_enc, ind_id, ib_id, p,
+        int skip_did_icb = (pso_did_slot != BS_CORE_SLOT_UNSET &&
+                            cmd_draw_has_uninheritable_bufs(e, e->cur_slot)) ? 1 : 0;
+        int at_dirty     = 0;
+        if (!skip_did_icb &&
+            core_cmd_icb_try_execute(e->icb, e->cur_slot, e->render_enc, ind_id, ib_id, p,
                                      pso_did_slot,
                                      (int)e->bound_pso_icb_ok,
                                      (int)e->bound_pso_uses_disc_ts,
@@ -473,6 +505,11 @@ void core_cmd_enc_draw_indirect(bs_core_cmd_enc_t *e, bs_buf_id ind_id, bs_buf_i
             return;
         }
         core_cmd_icb_note_cpu_fallback(e->icb, p->draw_count);
+    }
+    if (has_cnt) {
+        bs_nibbler_fault(cmd->nibbler, "core.command", BS_NIB_LEVEL_WARN,
+                         "draw_indirect_count_cpu_fallback", __func__,
+                         p->ind_slot, p->draw_count, BS_NIB_FMT_U32, "prim_type", p->prim_type);
     }
 
     bs_core_res_meta_t ind_m;
@@ -884,6 +921,17 @@ static void cmd_stage_bar_compute(bs_core_cmd_enc_t *e, MTLStages after, MTLStag
     }
 }
 
+static void cmd_clear_synced_hazard(bs_core_cmd_enc_t *e, MTLStages after, MTLStages render_mask) {
+    if (e->last_written_tex_cnt == 0u) return;
+    int synced = (e->last_written_stage == 1u && (after & render_mask) != 0) ||
+                 (e->last_written_stage == 2u && (after & MTLStageDispatch) != 0) ||
+                 (e->last_written_stage == 3u && (after & MTLStageBlit) != 0);
+    if (synced) {
+        e->last_written_tex_cnt = 0u;
+        e->last_written_stage   = 0u;
+    }
+}
+
 void core_cmd_enc_stage_barrier(bs_core_cmd_enc_t *e, const bs_core_stage_barrier_t *p) {
     if (!e || !p || !e->cmd) return;
     MTLStages render_mask = core_cmd_enc_render_stages(e);
@@ -902,6 +950,7 @@ void core_cmd_enc_stage_barrier(bs_core_cmd_enc_t *e, const bs_core_stage_barrie
         e->pending_before_stages   |= (uint32_t)before;
         e->cross_frame_frag_swapped = 0u;
     }
+    cmd_clear_synced_hazard(e, after, render_mask);
 }
 
 void core_cmd_enc_set_visibility_mode(bs_core_cmd_enc_t *e, uint32_t mode, uint64_t byte_offset) {
@@ -934,18 +983,31 @@ void core_cmd_enc_intrapass_barrier(bs_core_cmd_enc_t *e, uint32_t after_stages,
 
 void core_cmd_enc_producer_barrier(bs_core_cmd_enc_t *e, uint32_t after_stages,
                                    uint32_t before_queue_stages, uint32_t visibility_opts) {
-    if (!e) return;
-    MTLStages a = cmd_map_stages(after_stages);
-    MTLStages b = cmd_map_stages(before_queue_stages);
+    if (!e || !e->cmd) return;
+    MTLStages render_mask = core_cmd_enc_render_stages(e);
+    MTLStages valid_mask  = render_mask | MTLStageDispatch | MTLStageBlit |
+                            MTLStageAccelerationStructure | MTLStageResourceState |
+                            MTLStageTile | MTLStageMachineLearning;
+    MTLStages a = cmd_map_stages(after_stages) & valid_mask;
+    MTLStages b = cmd_map_stages(before_queue_stages) & valid_mask;
     if (a == 0 || b == 0) return;
     MTL4VisibilityOptions v = cmd_map_vis_opts(visibility_opts);
     if (e->render_enc) {
         [e->render_enc barrierAfterStages:a beforeQueueStages:b visibilityOptions:v];
         e->enc_barriers_comp++;
     } else if (e->compute_enc) {
+        if ((v & MTL4VisibilityOptionResourceAlias) != 0) {
+            [e->compute_enc barrierAfterQueueStages:a beforeStages:b visibilityOptions:v];
+        }
         [e->compute_enc barrierAfterStages:a beforeQueueStages:b visibilityOptions:v];
         e->enc_barriers_comp++;
+    } else {
+        core_cmd_enc_pending_or(e, (uint32_t)a);
+        e->pending_before_stages   |= (uint32_t)b;
+        e->pending_vis_opts        |= (uint32_t)v;
+        e->cross_frame_frag_swapped = 0u;
     }
+    cmd_clear_synced_hazard(e, a, render_mask);
 }
 
 void core_cmd_enc_set_tile_pso(bs_core_cmd_enc_t *e, bs_tile_pso_id tile_pso) {
@@ -1026,21 +1088,45 @@ void core_cmd_enc_set_color_attachment_map(bs_core_cmd_enc_t *e, uint32_t count,
                             __func__);
         return;
     }
+    uint8_t used_phys = 0u;
     for (uint32_t i = 0u; i < count; i++) {
-        if (__builtin_expect(logical_to_physical[i] >= BS_CORE_MAX_COLOR_ATTS, 0)) {
-            uint32_t p = 0x400u | ((i & 0xFu) << 12) | (uint32_t)logical_to_physical[i];
+        uint8_t p = logical_to_physical[i];
+        if (p == BS_CORE_COLOR_MAP_UNUSED) continue;
+        if (__builtin_expect(p >= BS_CORE_MAX_COLOR_ATTS, 0)) {
+            uint32_t code = 0x400u | ((i & 0xFu) << 12) | (uint32_t)p;
             core_cmd_enc_report(e, BS_CORE_CONTRACT_MALFORMED_STATE,
                                 e->pass_key.diag_color_slot, e->pass_key.diag_color_gen,
-                                BS_CORE_MALF_DETAIL(BS_CORE_MALF_COLOR_MAP, p), __func__);
+                                BS_CORE_MALF_DETAIL(BS_CORE_MALF_COLOR_MAP, code), __func__);
             return;
         }
+        uint8_t bit = (uint8_t)(1u << p);
+        if (__builtin_expect((used_phys & bit) != 0u, 0)) {
+            uint32_t code = 0x500u | ((i & 0xFu) << 12) | (uint32_t)p;
+            core_cmd_enc_report(e, BS_CORE_CONTRACT_MALFORMED_STATE,
+                                e->pass_key.diag_color_slot, e->pass_key.diag_color_gen,
+                                BS_CORE_MALF_DETAIL(BS_CORE_MALF_COLOR_MAP, code), __func__);
+            return;
+        }
+        used_phys |= bit;
     }
     [e->reusable_color_map reset];
-    for (uint32_t i = 0u; i < BS_CORE_MAX_COLOR_ATTS; i++) e->color_map[i] = (uint8_t)i;
-    for (uint32_t i = 0u; i < count; i++) {
-        [e->reusable_color_map setPhysicalIndex:(NSUInteger)logical_to_physical[i]
+    uint32_t next_free = 0u;
+    for (uint32_t i = 0u; i < BS_CORE_MAX_COLOR_ATTS; i++) {
+        uint8_t req = (i < count) ? logical_to_physical[i] : BS_CORE_COLOR_MAP_UNUSED;
+        e->color_map[i] = req;
+        uint8_t mtl_phys;
+        if (req != BS_CORE_COLOR_MAP_UNUSED) {
+            mtl_phys = req;
+        } else {
+            while (next_free < BS_CORE_MAX_COLOR_ATTS &&
+                   (used_phys & (uint8_t)(1u << next_free)) != 0u) {
+                next_free++;
+            }
+            mtl_phys = (uint8_t)((next_free < BS_CORE_MAX_COLOR_ATTS) ? next_free : i);
+            if (next_free < BS_CORE_MAX_COLOR_ATTS) used_phys |= (uint8_t)(1u << next_free);
+        }
+        [e->reusable_color_map setPhysicalIndex:(NSUInteger)mtl_phys
                                 forLogicalIndex:(NSUInteger)i];
-        e->color_map[i] = logical_to_physical[i];
     }
     [e->render_enc setColorAttachmentMap:e->reusable_color_map];
     e->color_map_valid = 1u;

@@ -37,10 +37,22 @@ enum bs_core_malformed_kind {
     BS_CORE_MALF_IB_OOB       = 4u,
     BS_CORE_MALF_ZERO_BUF     = 5u,
     BS_CORE_MALF_ZERO_TEX     = 6u,
-    BS_CORE_MALF_INLINE_MT    = 7u,
-    BS_CORE_MALF_DEPTH_BOUNDS = 8u,
-    BS_CORE_MALF_COLOR_MAP    = 9u
+    BS_CORE_MALF_INLINE_MT      = 7u,
+    BS_CORE_MALF_DEPTH_BOUNDS   = 8u,
+    BS_CORE_MALF_COLOR_MAP      = 9u,
+    BS_CORE_MALF_SUSPEND_RESUME = 10u
 };
+
+/* Per-CB Metal 4 Suspending/Resuming render-encoder stitch state (Rule 1..6 checks). */
+typedef struct core_cmd_stitch_state {
+    uint8_t  starts_resuming;
+    uint8_t  ends_suspending;
+    uint8_t  has_non_render;
+    uint8_t  has_violation;
+    uint32_t pass_count;
+    uint64_t first_resuming_hash;
+    uint64_t last_suspending_hash;
+} core_cmd_stitch_state_t;
 
 #define BS_CORE_MALF_DETAIL(kind, payload) \
     ((((uint32_t)(kind) & 0xFu) << 28) | ((uint32_t)(payload) & 0x0FFFFFFFu))
@@ -213,6 +225,8 @@ void           core_cmd_set_drawable_ops(bs_core_cmd_t *cmd, const core_cmd_draw
 void           core_cmd_set_primary_enc(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *primary);
 bs_core_cmd_enc_t *core_cmd_primary_enc(const bs_core_cmd_t *cmd);
 void           core_cmd_bump_tex_epoch(bs_core_cmd_t *cmd);
+void           core_cmd_apply_temper_fence(bs_core_cmd_t *cmd, uint32_t cap_flags,
+                                           const bs_core_hw_scope_t *hw_scope);
 void           core_cmd_destroy(bs_core_cmd_t *cmd);
 
 bs_core_cmd_enc_t *core_cmd_enc_create(bs_core_cmd_t *cmd, uint32_t enc_stats_enable);
@@ -227,6 +241,8 @@ void               core_cmd_enc_note_present_swap(bs_core_cmd_enc_t *enc, bs_tex
 id<MTL4CommandBuffer> NS_RETURNS_NOT_RETAINED core_cmd_enc_take_ready_cb(bs_core_cmd_enc_t *enc,
                                                                          uint64_t frame_n);
 void               core_cmd_enc_mark_slot_committed(bs_core_cmd_enc_t *enc, uint64_t frame_n);
+void               core_cmd_enc_get_stitch_state(const bs_core_cmd_enc_t *enc,
+                                                 core_cmd_stitch_state_t *out);
 void               core_cmd_enc_mark_slot_committed_compute(bs_core_cmd_enc_t *enc, uint64_t compute_seq);
 void               core_cmd_enc_signal_profiler_async(bs_core_cmd_enc_t *enc, id<MTL4CommandQueue> queue);
 void               core_cmd_enc_begin_external_profiler_pass(bs_core_cmd_enc_t *enc,

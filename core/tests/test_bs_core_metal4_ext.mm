@@ -735,17 +735,17 @@ static int test_shot83_binary_linking_and_stitching_gpu(core_test_ctx_t *tc) {
                                                    NULL, 0u, NULL, 0u, NULL, 0u, fs_bins, 2u);
     CHECK(BS_PSO_ID_IS_VALID(pso_link), "create_linked_pso failed");
 
+    bs_bin_func_id vft_bins[20];
+    for (uint32_t i = 0u; i < 20u; i++) vft_bins[i] = (i & 1u) ? bf2 : bf1;
     bs_core_vis_func_table_desc_t vfd = {};
     vfd.is_compute = 0u; vfd.stage_mask = BS_CORE_STAGE_FRAGMENT_BIT;
-    vfd.func_count = 2u;
-    bs_vft_id vft1 = tc->sv->create_vft(tc->sh, &vfd, pso_link, no_cpso, fs_bins, 2u);
-    CHECK(BS_VFT_ID_IS_VALID(vft1), "create_vft failed");
-
+    vfd.func_count = 20u;
+    bs_vft_id vft1 = tc->sv->create_vft(tc->sh, &vfd, pso_link, no_cpso, vft_bins, 20u);
+    CHECK(BS_VFT_ID_IS_VALID(vft1), "create_vft(20 bins) failed");
     bs_lib_id libC = tc->sv->submit_lib(tc->sh, BS_CORE_LIB_FLAG_AIR_BINARY, 0u,
                                         test_core_m4ext_stitch_air_bytes(), test_core_m4ext_stitch_air_len());
     CHECK(BS_LIB_ID_IS_VALID(libC), "libC failed");
     tc->sv->flush_compiles(tc->sh);
-
     bs_core_pso_desc_t sp_base = {};
     sp_base.color_format = BS_CORE_FMT_RGBA8_UNORM; sp_base.sample_count = 1u;
     snprintf(sp_base.vs_entry, sizeof(sp_base.vs_entry), "st_vs");

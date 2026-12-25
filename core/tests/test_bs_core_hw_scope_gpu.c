@@ -504,9 +504,12 @@ static int test_t5_core_temper_fence_gpu(core_test_ctx_t *tc) {
           "Core Temper heap fence mismatch (ok=%d big=%d sp=%d)",
           BS_HEAP_ID_IS_VALID(h_ok), BS_HEAP_ID_IS_VALID(h_big), BS_HEAP_ID_IS_VALID(h_sp));
     tc->mv->destroy_heap(tc->res, h_ok, 0ull);
+    bs_core_cmd_enc_t *t_enc = tc->cv->enc_create(tc->cmd, 0u);
+    CHECK(t_enc != NULL, "T5 post-Temper enc_create failed");
+    tc->cv->enc_destroy(t_enc);
     core_test_reap(tc, UINT64_MAX);
 
-    printf("  [PASS] T5_CORE_TEMPER_FENCE_GPU (downward clamp 64K/256 + heap/sparse fence exact)\n");
+    printf("  [PASS] T5_CORE_TEMPER_FENCE_GPU (downward clamp 64K/256 + heap/sparse/cmd fence exact)\n");
     return 0;
 }
 
@@ -562,6 +565,127 @@ static int test_t6_dual_src_mrt_blend_legality_gpu(core_test_ctx_t *tc) {
     return 0;
 }
 
+static int test_t7_kind3a_rt_oob_draw_and_extra_clear_gpu(core_test_ctx_t *tc) {
+    /* (A) Stale dst_as in enc_rt_refit_as must return BS_CORE_ERR_INVALID (no silent in-place refit) */
+    bs_core_caps_t caps;
+    (void)bs_mem_zero(NULL, &caps, sizeof(caps));
+    tc->rv->get_caps(tc->res, &caps);
+    if ((caps.flags & BS_CORE_CAP_RT) != 0u) {
+        static const float verts[9] = { 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f };
+        bs_buf_id vb = tc->mv->create_buf(tc->res, 4096u, verts, (uint32_t)sizeof(verts));
+        bs_core_rt_build_ids_t bd;
+        (void)bs_mem_zero(NULL, &bd, sizeof(bd));
+        bd.geom_count = 1u; bd.usage_flags = 1u;
+        bd.geoms[0].vb_id = vb; bd.geoms[0].vb_stride = 12u;
+        bd.geoms[0].triangle_count = 1u; bd.geoms[0].opaque = 1u;
+        bs_core_rt_as_sizes_t sz;
+        (void)bs_mem_zero(NULL, &sz, sizeof(sz));
+        CHECK(tc->rv->rt_get_sizes(tc->res, &bd, &sz) == BS_CORE_OK && sz.as_bytes > 0ull,
+              "T7 rt_get_sizes failed");
+        bs_as_id src_as = tc->rv->create_as(tc->res, sz.as_bytes);
+        bs_as_id dst_as = tc->rv->create_as(tc->res, sz.as_bytes);
+        tc->rv->destroy_as(tc->res, dst_as, 0ull);
+        uint64_t ssz = (sz.build_scratch_bytes > sz.refit_scratch_bytes
+                            ? sz.build_scratch_bytes : sz.refit_scratch_bytes) + 4096ull;
+        bs_buf_id sb = tc->mv->create_buf(tc->res, ssz, NULL, 0u);
+        bs_core_cmd_enc_t *enc = tc->cv->enc_primary(tc->cmd);
+        tc->cv->enc_begin(enc);
+        CHECK(tc->cv->enc_rt_build_as(enc, src_as, &bd, sb, 0ull) == BS_CORE_OK, "T7 build_as failed");
+        CHECK(tc->cv->enc_rt_refit_as(enc, src_as, dst_as, &bd, sb, 0ull) == BS_CORE_ERR_INVALID,
+              "T7 stale dst_as refit must reject");
+        tc->cv->enc_end(enc);
+        core_test_end_primary(tc, 30ull);
+        CHECK(tc->yv->wait_frame(tc->sync, 30ull, 5000u) == BS_CORE_OK, "T7 RT wait failed");
+        tc->mv->destroy_buf(tc->res, sb, 30ull);
+        tc->rv->destroy_as(tc->res, src_as, 30ull);
+        tc->mv->destroy_buf(tc->res, vb, 30ull);
+    }
+
+    /* (B) OOB indexed draw (ib_byte_offset >= byte_len -> rem == 0) must drop, not encode,
+     * and (C) extra_colors[0].load_action with flag bits (BS_CORE_LOAD_CLEAR | NO_AUTO_BARRIER)
+     * must break pass coalescing and execute the clear. */
+    bs_core_set_nibbler_mode(tc->core, BS_NIBBLER_CAPTURE);
+    bs_core_texture_desc_t rtd;
+    (void)bs_mem_zero(NULL, &rtd, sizeof(rtd));
+    rtd.width = 4u; rtd.height = 4u; rtd.pixel_format = BS_CORE_FMT_RGBA8_UNORM;
+    rtd.mip_levels = 1u; rtd.sample_count = 1u; rtd.usage_flags = 1u | 2u;
+    bs_tex_id rt0 = tc->mv->create_tex(tc->res, &rtd);
+    bs_tex_id rt1 = tc->mv->create_tex(tc->res, &rtd);
+    bs_buf_id ib  = tc->mv->create_buf(tc->res, 16u, NULL, 0u);
+    bs_lib_id lib = tc->sv->submit_lib(tc->sh, BS_CORE_LIB_FLAG_AIR_BINARY, 0u,
+                                       test_core_m4ext_air_bytes(), test_core_m4ext_air_len());
+    tc->sv->flush_compiles(tc->sh);
+    bs_core_pso_desc_t pd;
+    (void)bs_mem_zero(NULL, &pd, sizeof(pd));
+    snprintf(pd.vs_entry, sizeof(pd.vs_entry), "vs_dual_src_tri");
+    snprintf(pd.fs_entry, sizeof(pd.fs_entry), "fs_mrt_2");
+    pd.color_format = BS_CORE_FMT_RGBA8_UNORM; pd.color_write_mask = 0xFu; pd.sample_count = 1u;
+    pd.extra_color_count = 1u; pd.extra_color_formats[0] = BS_CORE_FMT_RGBA8_UNORM;
+    pd.extra_write_mask[0] = 0xFu;
+    bs_pso_id pso = tc->sv->submit_pso(tc->sh, &pd, lib, lib, NULL, 0u, NULL, 0u);
+    tc->sv->flush_compiles(tc->sh);
+    CHECK(BS_TEX_ID_IS_VALID(rt0) && BS_TEX_ID_IS_VALID(rt1) &&
+          BS_BUF_ID_IS_VALID(ib) && BS_PSO_ID_IS_VALID(pso), "T7 setup failed");
+
+    bs_core_pass_desc_t p1;
+    (void)bs_mem_zero(NULL, &p1, sizeof(p1));
+    p1.load_action = BS_CORE_LOAD_CLEAR; p1.store_action = BS_CORE_STORE_STORE;
+    p1.clear_rgba[0] = 1.0f; p1.clear_rgba[3] = 1.0f;
+    p1.extra_color_count = 1u;
+    p1.extra_colors[0].load_action = BS_CORE_LOAD_CLEAR;
+    p1.extra_colors[0].store_action = BS_CORE_STORE_STORE;
+    p1.extra_colors[0].clear_rgba[0] = 1.0f; p1.extra_colors[0].clear_rgba[3] = 1.0f;
+
+    bs_core_cmd_pass_ids_t pids;
+    (void)bs_mem_zero(NULL, &pids, sizeof(pids));
+    pids.color_id = rt0; pids.extra_ids[0] = rt1;
+
+    bs_core_cmd_enc_t *enc = tc->cv->enc_primary(tc->cmd);
+    bs_core_enc_receipts_t r0, r1;
+    tc->cv->enc_begin(enc);
+    tc->cv->enc_begin_pass(enc, &p1, NULL, &pids);
+    core_test_enc_set_pso(tc, enc, pso);
+    tc->cv->enc_get_receipts(enc, &r0);
+    bs_core_draw_indexed_t di;
+    (void)bs_mem_zero(NULL, &di, sizeof(di));
+    di.prim_type = BS_CORE_PRIM_TRIANGLE; di.index_count = 3u;
+    di.index_type = BS_CORE_INDEX_U16; di.ib_byte_offset = 16u; /* OOB -> rem == 0 */
+    tc->cv->enc_draw_indexed(enc, ib, &di);
+    tc->cv->enc_get_receipts(enc, &r1);
+    CHECK(r1.draws_indexed == r0.draws_indexed && r1.contract_violations == r0.contract_violations + 1ull,
+          "T7 OOB draw_indexed expected drop+1 viol (draws=%llu->%llu viol=%llu->%llu)",
+          (unsigned long long)r0.draws_indexed, (unsigned long long)r1.draws_indexed,
+          (unsigned long long)r0.contract_violations, (unsigned long long)r1.contract_violations);
+
+    /* Second pass on identical attachments with flag bit on extra_colors[0].load_action must NOT coalesce */
+    bs_core_pass_desc_t p2 = p1;
+    p2.load_action = BS_CORE_LOAD_LOAD;
+    p2.extra_colors[0].load_action = BS_CORE_LOAD_CLEAR | BS_CORE_LOAD_NO_AUTO_BARRIER;
+    p2.extra_colors[0].clear_rgba[0] = 0.0f; p2.extra_colors[0].clear_rgba[1] = 1.0f;
+    tc->cv->enc_begin_pass(enc, &p2, NULL, &pids);
+    tc->cv->enc_end_pass(enc);
+    tc->cv->enc_end(enc);
+    core_test_end_primary(tc, 31ull);
+    CHECK(tc->yv->wait_frame(tc->sync, 31ull, 5000u) == BS_CORE_OK, "T7 pass wait failed");
+
+    uint8_t px[4u * 4u * 4u];
+    CHECK(tc->cv->readback_texture(tc->cmd, rt1, 0u, 0u, 0u, 4u, 4u, 16u, px, sizeof(px)) == BS_CORE_OK,
+          "T7 rt1 readback failed");
+    CHECK(px[0] == 0u && px[1] == 255u && px[2] == 0u && px[3] == 255u,
+          "T7 extra_color flagged CLEAR dropped by coalescer got=(%u,%u,%u,%u)",
+          px[0], px[1], px[2], px[3]);
+
+    bs_core_set_nibbler_mode(tc->core, BS_NIBBLER_OFF);
+    tc->sv->destroy_pso(tc->sh, pso, 31ull);
+    tc->sv->destroy_lib(tc->sh, lib, 31ull);
+    tc->mv->destroy_buf(tc->res, ib, 31ull);
+    tc->mv->destroy_tex(tc->res, rt1, 31ull);
+    tc->mv->destroy_tex(tc->res, rt0, 31ull);
+    tc->yv->poll_done(tc->sync);
+    printf("  [PASS] T7_KIND3A_RT_OOB_DRAW_AND_EXTRA_CLEAR_GPU (stale refit rejected, OOB IB dropped, flagged extra clear honored)\n");
+    return 0;
+}
+
 int main(void) {
     core_test_ctx_t tc;
     CHECK(core_test_init(&tc, NULL) == 1, "core_test_init failed");
@@ -571,6 +695,7 @@ int main(void) {
     if (rc == 0) rc |= test_t3_dynamic_vtx_31_and_bindless_scope_gpu(&tc);
     if (rc == 0) rc |= test_t4_dynamic_handle_pool_growth_gpu(&tc);
     if (rc == 0) rc |= test_t6_dual_src_mrt_blend_legality_gpu(&tc);
+    if (rc == 0) rc |= test_t7_kind3a_rt_oob_draw_and_extra_clear_gpu(&tc);
     if (rc == 0) rc |= test_t5_core_temper_fence_gpu(&tc);
     core_test_destroy(&tc);
     if (rc == 0) printf("=== test_bs_core_hw_scope_gpu: ALL TESTS PASSED ===\n");

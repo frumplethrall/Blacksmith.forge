@@ -16,6 +16,7 @@
 
 #include "bs_core_command_lane.h"
 #include "bs_core_sync_profiler.h"
+#include "bs_bellows_futex.h"
 #include "bs_bellows_mem_ops.h"
 
 #define CORE_CMD_MAX_IN_FLIGHT     3u
@@ -45,9 +46,11 @@ typedef struct core_cmd_cb_gate {
 
 /* Refcounted readback feedback state (outlives core_cmd_enc_destroy safely). */
 typedef struct core_cmd_rb_fb {
-    int32_t  refcnt;
-    uint64_t fb_err_val;
-    uint32_t err_log_cnt;
+    int32_t       refcnt;
+    bs_waitword_t fb_ww;
+    uint64_t      fb_done_val;
+    uint64_t      fb_err_val;
+    uint32_t      err_log_cnt;
 } core_cmd_rb_fb_t;
 
 #define CORE_CMD_AS_OP_CAP 16u
@@ -158,6 +161,7 @@ struct bs_core_cmd {
     bs_core_res_t          *res;
     bs_core_shader_t       *shader;
     bs_nibbler_t           *nibbler;
+    bs_lock_t               cfg_lock;
     core_cmd_cfg_t          cfg;
     core_cmd_drawable_ops_t dops;
     bs_core_cmd_enc_t      *primary_enc;
@@ -197,8 +201,10 @@ struct bs_core_cmd_enc {
     uint8_t                                 rpd_ds_state_dirty;
     core_cmd_pass_key_t                     pass_key;
     uint8_t                                 pass_supports_color_map;
+    uint8_t                                 pass_is_stitched;
     uint8_t                                 color_map_valid;
     uint8_t                                 color_map[BS_CORE_MAX_COLOR_ATTS];
+    core_cmd_stitch_state_t                 cb_stitch;
     uint32_t                      arg_table_dirty;
     bs_pso_id                     pending_pso_id;
     bs_pso_id                     pending_standin_id;
@@ -207,6 +213,7 @@ struct bs_core_cmd_enc {
     uint32_t                      pso_dirty;
     uint32_t                      pending_stages;
     uint32_t                      pending_before_stages;
+    uint32_t                      pending_vis_opts;
     uint32_t                      render_consumed_comp_blit;
     uint8_t                       pending_icb_encode;
     uint8_t                       non_icb_disp_pending;
@@ -368,6 +375,7 @@ void            core_cmd_enc_queue_ds_resolve(bs_core_cmd_enc_t *enc, id<MTLText
 int             core_cmd_enc_bind_buf_addr(bs_core_cmd_enc_t *enc, uint32_t binding_index,
                                            uint64_t addr, int mark_dirty);
 void            core_cmd_enc_note_compute_work(bs_core_cmd_enc_t *enc, MTLStages stage);
+void            core_cmd_enc_note_non_render(bs_core_cmd_enc_t *enc);
 void            core_cmd_enc_note_blit_hazard(bs_core_cmd_enc_t *enc,
                                               uint32_t src_key, uint32_t src_start, uint32_t src_end,
                                               uint32_t dst_key, uint32_t dst_start, uint32_t dst_end);
@@ -444,6 +452,7 @@ int  core_cmd_enc_upload_buffer(bs_core_cmd_enc_t *enc, bs_buf_id dst_buf, uint3
                                 const void *src, uint32_t byte_size);
 int  core_cmd_enc_copy_tex_bounce(bs_core_cmd_enc_t *enc, bs_tex_id src_tex, bs_tex_id dst_tex,
                                   const bs_core_tex_bounce_t *desc);
+int  core_cmd_enc_gen_mipmaps(bs_core_cmd_enc_t *enc, bs_tex_id tex_id);
 int  core_cmd_enc_rt_build_as_ids(bs_core_cmd_enc_t *enc, bs_as_id dst_as,
                                   const bs_core_rt_build_ids_t *desc,
                                   bs_buf_id scratch_buf, uint64_t scratch_offset);

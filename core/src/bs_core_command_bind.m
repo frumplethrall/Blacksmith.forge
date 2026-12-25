@@ -465,6 +465,7 @@ void core_cmd_enc_set_inline_bytes(bs_core_cmd_enc_t *e, uint32_t binding_index,
         return;
     }
     core_cmd_enc_ensure_cmdbuf(e);
+    if (!e->cmdbuf_open) return;
     core_res_staging_slice_t sl;
     (void)bs_mem_zero(NULL, &sl, sizeof(sl));
     if (!core_resource_mem_lane_alloc_inline(e->mem_lane, e->cur_slot, data, byte_len, &sl)) {

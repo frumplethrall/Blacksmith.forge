@@ -784,6 +784,10 @@ int core_cmd_enc_upload_buffer(bs_core_cmd_enc_t *e, bs_buf_id dst_buf, uint32_t
         return BS_CORE_ERR_INVALID;
     }
     core_cmd_enc_ensure_cmdbuf(e);
+    if (!e->cmdbuf_open) {
+        [dst release];
+        return BS_CORE_ERR_DEVICE;
+    }
     core_res_staging_slice_t stg;
     (void)bs_mem_zero(NULL, &stg, sizeof(stg));
     if (!core_resource_mem_lane_stage_copy(e->mem_lane, e->cur_slot, src, byte_size, 16u, &stg)) {
@@ -943,6 +947,11 @@ int core_cmd_enc_copy_tex_bounce(bs_core_cmd_enc_t *e, bs_tex_id src_id, bs_tex_
         return vrc;
     }
     core_cmd_enc_ensure_cmdbuf(e);
+    if (!e->cmdbuf_open) {
+        [src_tex release];
+        [dst_tex release];
+        return BS_CORE_ERR_DEVICE;
+    }
     core_res_staging_slice_t stg;
     (void)bs_mem_zero(NULL, &stg, sizeof(stg));
     if (!core_resource_mem_lane_alloc(e->mem_lane, e->cur_slot, d->byte_size, 256u, &stg)) {
@@ -967,6 +976,37 @@ int core_cmd_enc_copy_tex_bounce(bs_core_cmd_enc_t *e, bs_tex_id src_id, bs_tex_
     [src_tex release];
     [dst_tex release];
     return rc;
+}
+
+int core_cmd_enc_gen_mipmaps(bs_core_cmd_enc_t *e, bs_tex_id tex_id) {
+    if (!e || !e->cmd || !e->cmd->res || !BS_TEX_ID_IS_VALID(tex_id)) return BS_CORE_ERR_INVALID;
+    id<MTLTexture> tex = core_resource_copy_tex(e->cmd->res, tex_id);
+    if (!tex) return BS_CORE_ERR_INVALID;
+    if (tex.storageMode == MTLStorageModeMemoryless || tex.mipmapLevelCount <= 1u ||
+        tex.sampleCount > 1u || tex.framebufferOnly) {
+        [tex release];
+        return BS_CORE_ERR_INVALID;
+    }
+    core_cmd_enc_ensure_cmdbuf(e);
+    uint32_t dslot = CORE_CMD_ID_SLOT(tex_id.raw);
+    if (!core_cmd_enc_ensure_unified_compute(e, MTLStageBlit, BS_CORE_PROF_KIND_BLIT,
+                                             dslot, dslot, 9u,
+                                             (uint32_t)tex.width, (uint32_t)tex.height, 0)) {
+        [tex release];
+        return BS_CORE_ERR_INVALID;
+    }
+    uint32_t key = 0x80000000u | dslot;
+    core_cmd_enc_note_blit_hazard(e, key, 0u, UINT32_MAX, key, 0u, UINT32_MAX);
+    int32_t ts_di = bs_core_profiler_begin_disp(e->profiler, e->compute_enc,
+                                                BS_CORE_TS_PSO_BLIT, 9u);
+    [e->compute_enc generateMipmapsForTexture:tex];
+    bs_core_profiler_end_disp(e->profiler, e->compute_enc, ts_di);
+    core_resource_tex_mark_written(e->cmd->res, tex_id);
+    e->receipts.blits++;
+    core_cmd_enc_note_compute_work(e, MTLStageBlit);
+    core_cmd_enc_trace_blit(e);
+    [tex release];
+    return BS_CORE_OK;
 }
 
 /* ============================================================================
@@ -1058,7 +1098,8 @@ static int cmd_rt_encode_refit(bs_core_cmd_enc_t *e, bs_as_id src_as, bs_as_id d
     id<MTLAccelerationStructure> src = core_resource_copy_as(e->cmd->res, src_as);
     id<MTLAccelerationStructure> dst = BS_AS_ID_IS_VALID(dst_as)
                                            ? core_resource_copy_as(e->cmd->res, dst_as) : nil;
-    if (!src) {
+    if (!src || (BS_AS_ID_IS_VALID(dst_as) && !dst)) {
+        [src release];
         [dst release];
         return BS_CORE_ERR_INVALID;
     }
@@ -1240,22 +1281,64 @@ int core_cmd_enc_rt_compact_as(bs_core_cmd_enc_t *e, bs_as_id src_as, bs_as_id d
     return BS_CORE_OK;
 }
 
+static void cmd_ml_release_tensors(id<MTLTensor> *tensors, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        [tensors[i] release];
+        tensors[i] = nil;
+    }
+}
+
 static int cmd_ml_encode_network(bs_core_cmd_enc_t *e, id<MTL4CommandBuffer> cb,
                                  id<MTL4MachineLearningPipelineState> pso, id<MTLHeap> heap,
                                  const bs_core_cmd_ml_dispatch_t *desc) {
     bs_core_cmd_t *cmd = e->cmd;
     uint32_t pso_tag = desc->diag_pso_slot ? desc->diag_pso_slot
                                            : CORE_CMD_ID_SLOT(desc->ml_pso_id.raw);
+    uint32_t s = e->cur_slot;
+    uint32_t max_ml_bufs = e->max_arg_buf_binds ? e->max_arg_buf_binds : 31u;
+    id<MTLTensor> tensors[16];
+    (void)bs_mem_zero(NULL, tensors, sizeof(tensors));
+    for (uint32_t i = 0u; i < desc->binding_count; i++) {
+        bs_tensor_id tid = desc->tensor_ids[i];
+        id<MTLTensor> t = BS_TENSOR_ID_IS_VALID(tid)
+                              ? core_resource_copy_tensor(cmd->res, tid) : nil;
+        if (!t || desc->buf_indices[i] >= max_ml_bufs) {
+            bs_nibbler_fault(cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
+                             "ml_invalid_tensor_binding", __func__, i, desc->buf_indices[i],
+                             BS_NIB_FMT_U32, "has_tensor", t ? 1u : 0u);
+            [t release];
+            cmd_ml_release_tensors(tensors, i);
+            return BS_CORE_ERR_INVALID;
+        }
+        tensors[i] = t;
+    }
+    if (__builtin_expect(e->ml_arg_tables[s] == nil, 0)) {
+        MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
+        atd.maxBufferBindCount           = max_ml_bufs;
+        atd.initializeBindings           = YES;
+        NSError *err                     = nil;
+        e->ml_arg_tables[s] = [cmd->device newArgumentTableWithDescriptor:atd error:&err];
+        [atd release];
+        if (!e->ml_arg_tables[s]) {
+            bs_nibbler_fault(cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
+                             "ml_argtable_alloc_fail", __func__, pso_tag, 0u,
+                             BS_NIB_FMT_I32, "err_code", (uint32_t)(err ? err.code : 0));
+            cmd_ml_release_tensors(tensors, desc->binding_count);
+            return BS_CORE_ERR_DEVICE;
+        }
+    }
     if (e->profiler) {
         bs_core_profiler_begin_pass(e->profiler, cb, BS_CORE_PROF_KIND_ML,
                                     pso_tag, 0u, 0u, 0u, 0u, 0u, 0u);
     }
+    core_cmd_enc_note_non_render(e);
     id<MTL4MachineLearningCommandEncoder> ml_enc = [cb machineLearningCommandEncoder];
     if (!ml_enc) {
         bs_nibbler_fault(cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
                          "ml_encoder_nil", __func__, pso_tag, 0u,
                          BS_NIB_FMT_U32, "pso", pso_tag);
         if (e->profiler) bs_core_profiler_end_pass(e->profiler, cb, 0u);
+        cmd_ml_release_tensors(tensors, desc->binding_count);
         return BS_CORE_ERR_DEVICE;
     }
     uint32_t ps_raw = core_cmd_enc_pending_load(e);
@@ -1271,41 +1354,11 @@ static int cmd_ml_encode_network(bs_core_cmd_enc_t *e, id<MTL4CommandBuffer> cb,
     e->render_consumed_comp_blit = 0u;
     e->cross_frame_frag_swapped  = 0u;
 
-    uint32_t s = e->cur_slot;
-    uint32_t max_ml_bufs = e->max_arg_buf_binds ? e->max_arg_buf_binds : 31u;
-    if (__builtin_expect(e->ml_arg_tables[s] == nil, 0)) {
-        MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
-        atd.maxBufferBindCount           = max_ml_bufs;
-        atd.initializeBindings           = YES;
-        NSError *err                     = nil;
-        e->ml_arg_tables[s] = [cmd->device newArgumentTableWithDescriptor:atd error:&err];
-        [atd release];
-        if (!e->ml_arg_tables[s]) {
-            bs_nibbler_fault(cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
-                             "ml_argtable_alloc_fail", __func__, pso_tag, 0u,
-                             BS_NIB_FMT_I32, "err_code", (uint32_t)(err ? err.code : 0));
-            [ml_enc endEncoding];
-            if (e->profiler) bs_core_profiler_end_pass(e->profiler, cb, 0u);
-            return BS_CORE_ERR_DEVICE;
-        }
-    }
     id<MTL4ArgumentTable> at = e->ml_arg_tables[s];
     for (uint32_t i = 0u; i < desc->binding_count; i++) {
-        bs_tensor_id tid = desc->tensor_ids[i];
-        id<MTLTensor> t = BS_TENSOR_ID_IS_VALID(tid)
-                              ? core_resource_copy_tensor(cmd->res, tid) : nil;
-        if (!t || desc->buf_indices[i] >= max_ml_bufs) {
-            bs_nibbler_fault(cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
-                             "ml_invalid_tensor_binding", __func__, i, desc->buf_indices[i],
-                             BS_NIB_FMT_U32, "has_tensor", t ? 1u : 0u);
-            [t release];
-            [ml_enc endEncoding];
-            if (e->profiler) bs_core_profiler_end_pass(e->profiler, cb, 0u);
-            return BS_CORE_ERR_INVALID;
-        }
-        [at setResource:t.gpuResourceID atBufferIndex:desc->buf_indices[i]];
-        [t release];
+        [at setResource:tensors[i].gpuResourceID atBufferIndex:desc->buf_indices[i]];
     }
+    cmd_ml_release_tensors(tensors, desc->binding_count);
     [ml_enc setPipelineState:pso];
     [ml_enc setArgumentTable:at];
     [ml_enc dispatchNetworkWithIntermediatesHeap:heap];
@@ -1324,12 +1377,18 @@ int core_cmd_enc_dispatch_ml(bs_core_cmd_enc_t *e, const bs_core_cmd_ml_dispatch
     if (!pso) return BS_CORE_ERR_INVALID;
     id<MTLHeap> heap = BS_HEAP_ID_IS_VALID(desc->intermediates_heap)
                            ? core_resource_copy_heap(cmd->res, desc->intermediates_heap) : nil;
-    if (!heap && pso.intermediatesHeapSize > 0u) {
+    if (pso.intermediatesHeapSize > 0u &&
+        (!heap || (NSUInteger)heap.size < pso.intermediatesHeapSize)) {
         [heap release];
         [pso release];
         return BS_CORE_ERR_INVALID;
     }
     core_cmd_enc_ensure_cmdbuf(e);
+    if (!e->cmdbuf_open) {
+        [heap release];
+        [pso release];
+        return BS_CORE_ERR_DEVICE;
+    }
     core_cmd_enc_close_encoders(e);
     id<MTL4CommandBuffer> cb = e->cmd_bufs[e->cur_slot];
     if (!cb) {
@@ -1409,4 +1468,85 @@ int core_cmd_readback_buffer(bs_core_cmd_t *cmd, bs_buf_id buf_id, uint64_t src_
                                            src_offset, dst_cpu, byte_size);
     [src_buf release];
     return rc;
+}
+
+/* ============================================================================
+ * Present Blit / Opaque Alpha-Fix Compute Passes (Called by core_display)
+ * ============================================================================ */
+
+static id<MTL4ComputeCommandEncoder> NS_RETURNS_NOT_RETAINED cmd_comp_open_present_enc(
+    bs_core_cmd_enc_t *e, NSUInteger w, NSUInteger h, MTLStages before_stage,
+    const char *nil_err_tag, uint32_t *out_ps_raw) {
+    core_cmd_enc_ensure_cmdbuf(e);
+    core_cmd_enc_close_encoders(e);
+    core_cmd_enc_note_non_render(e);
+    if (__builtin_expect(bs_core_profiler_is_recording(e->profiler), 0)) {
+        bs_core_profiler_begin_pass(e->profiler, e->cmd_bufs[e->cur_slot],
+                                    BS_CORE_PROF_KIND_BLIT, 0u, 0u, 0u, 0u,
+                                    (uint32_t)w, (uint32_t)h, 0u);
+    }
+    id<MTL4ComputeCommandEncoder> ce = [e->cmd_bufs[e->cur_slot] computeCommandEncoder];
+    if (!ce) {
+        uint32_t dims = (((uint32_t)w & 0xFFFFu) << 16) | ((uint32_t)h & 0xFFFFu);
+        bs_nibbler_fault(e->cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
+                         nil_err_tag, __func__, 0u, 0u, BS_NIB_FMT_U16_PAIR, "dims", dims);
+        if (e->profiler) bs_core_profiler_end_pass(e->profiler, e->cmd_bufs[e->cur_slot], 0u);
+        return nil;
+    }
+    uint32_t ps_raw = core_cmd_enc_pending_load(e);
+    MTLStages p_after = (MTLStages)((ps_raw & ~0x80000000u) |
+                                    MTLStageFragment | MTLStageBlit | MTLStageDispatch);
+    MTL4VisibilityOptions vis = MTL4VisibilityOptionDevice | (MTL4VisibilityOptions)e->pending_vis_opts;
+    [ce barrierAfterQueueStages:p_after beforeStages:before_stage visibilityOptions:vis];
+    *out_ps_raw = ps_raw;
+    return ce;
+}
+
+static void cmd_comp_close_present_enc(bs_core_cmd_enc_t *e, id<MTL4ComputeCommandEncoder> ce,
+                                       uint32_t ps_raw, MTLStages done_stage) {
+    [ce endEncoding];
+    if (e->profiler) bs_core_profiler_end_pass(e->profiler, e->cmd_bufs[e->cur_slot], 1u);
+    e->receipts.blits++;
+    if (ps_raw) core_cmd_enc_pending_and_not(e, ps_raw);
+    core_cmd_enc_pending_or(e, (uint32_t)done_stage);
+    e->pending_before_stages = 0u; e->pending_vis_opts = 0u;
+    e->render_consumed_comp_blit = 0u;
+    e->cross_frame_frag_swapped  = 0u;
+}
+
+void core_cmd_enc_blit_present_tex(bs_core_cmd_enc_t *e, id<MTLTexture> src, id<MTLTexture> dst,
+                                   NSUInteger w, NSUInteger h) {
+    if (!e || !src || !dst || w == 0u || h == 0u) return;
+    @autoreleasepool {
+        uint32_t ps_raw = 0u;
+        id<MTL4ComputeCommandEncoder> ce = cmd_comp_open_present_enc(
+            e, w, h, MTLStageBlit, "present_blit_nil_compute_enc", &ps_raw);
+        if (!ce) return;
+        [ce copyFromTexture:src sourceSlice:0 sourceLevel:0
+               sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                  toTexture:dst destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+        cmd_comp_close_present_enc(e, ce, ps_raw, MTLStageBlit);
+    }
+}
+
+void core_cmd_enc_blit_present_opaque(bs_core_cmd_enc_t *e,
+                                      id<MTLComputePipelineState> pso,
+                                      id<MTL4ArgumentTable> arg_table,
+                                      id<MTLTexture> src, id<MTLTexture> dst,
+                                      NSUInteger w, NSUInteger h) {
+    if (!e || !pso || !arg_table || !src || !dst || w == 0u || h == 0u) return;
+    @autoreleasepool {
+        uint32_t ps_raw = 0u;
+        id<MTL4ComputeCommandEncoder> ce = cmd_comp_open_present_enc(
+            e, w, h, MTLStageDispatch, "present_opaque_nil_compute_enc", &ps_raw);
+        if (!ce) return;
+        [arg_table setTexture:src.gpuResourceID atIndex:0];
+        [arg_table setTexture:dst.gpuResourceID atIndex:1];
+        [ce setComputePipelineState:pso];
+        [ce setArgumentTable:arg_table];
+        [ce dispatchThreadgroups:MTLSizeMake((w + 15u) / 16u, (h + 15u) / 16u, 1u)
+           threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        cmd_comp_close_present_enc(e, ce, ps_raw, MTLStageDispatch);
+    }
 }

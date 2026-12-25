@@ -45,8 +45,23 @@ void core_cmd_cb_gate_close(core_cmd_cb_gate_t *gate) {
 
 static core_cmd_rb_fb_t *cmd_rb_fb_create(void) {
     core_cmd_rb_fb_t *fb = (core_cmd_rb_fb_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*fb));
-    if (fb) fb->refcnt = 1;
+    if (fb) {
+        fb->refcnt = 1;
+        fb->fb_ww  = (bs_waitword_t)BS_WAITWORD_INIT;
+    }
     return fb;
+}
+
+typedef struct cmd_rb_fb_wait_ctx {
+    const core_cmd_rb_fb_t *fb;
+    const volatile int     *stop_flag;
+    uint64_t                target;
+} cmd_rb_fb_wait_ctx_t;
+
+static int cmd_rb_fb_pred(void *p) {
+    const cmd_rb_fb_wait_ctx_t *w = (const cmd_rb_fb_wait_ctx_t *)p;
+    return (__atomic_load_n(&w->fb->fb_done_val, __ATOMIC_ACQUIRE) >= w->target ||
+            (w->stop_flag && __atomic_load_n(w->stop_flag, __ATOMIC_ACQUIRE))) ? 1 : 0;
 }
 
 static void cmd_rb_fb_retain(core_cmd_rb_fb_t *fb) {
@@ -206,7 +221,11 @@ static size_t cmd_align16(size_t n) {
 }
 
 static int cmd_enc_alloc_shadow_tables(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e) {
-    const bs_core_hw_scope_t *hs = &cmd->cfg.hw_scope;
+    bs_core_hw_scope_t hs_copy;
+    bs_lock_lock(&cmd->cfg_lock);
+    (void)bs_mem_copy(NULL, &hs_copy, sizeof(hs_copy), &cmd->cfg.hw_scope, sizeof(hs_copy));
+    bs_lock_unlock(&cmd->cfg_lock);
+    const bs_core_hw_scope_t *hs = &hs_copy;
     e->max_arg_buf_binds = hs->max_arg_buf_binds ? hs->max_arg_buf_binds : 31u;
     e->max_arg_tex_binds = hs->max_arg_tex_binds ? hs->max_arg_tex_binds : 128u;
     e->max_arg_smp_binds = hs->max_arg_smp_binds ? hs->max_arg_smp_binds : 16u;
@@ -569,7 +588,8 @@ int core_cmd_enc_profile_frame(bs_core_cmd_enc_t *e, const char *out_path, uint3
     return BS_CORE_OK;
 }
 
-static void cmd_enc_wait_slot_ready(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e, uint32_t s) {
+static int cmd_enc_wait_slot_ready(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e, uint32_t s) {
+    int ready = 1;
     uint64_t alloc_wait_t0 = bs_nibbler_station_begin(cmd->nibbler);
     if (e->slot_rb_val[s] > 0ull && e->rb_ev) {
         int rb_rc = cmd_wait_rb_ev(cmd, e, e->slot_rb_val[s], 15000u);
@@ -577,11 +597,13 @@ static void cmd_enc_wait_slot_ready(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e, ui
             bs_nibbler_fault(cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
                              "enc_rb_wait_timeout", __func__, s, (uint32_t)e->slot_rb_val[s],
                              BS_NIB_FMT_I32, "rc", (uint32_t)rb_rc);
+            ready = 0;
+        } else {
+            e->slot_rb_val[s] = 0ull;
         }
-        e->slot_rb_val[s] = 0ull;
     }
     uint64_t wait_cn = e->slot_compute_n[s];
-    if (wait_cn > 0ull) {
+    if (ready && wait_cn > 0ull) {
         int comp_rc = cmd->sync
                           ? bs_core_sync_get_contract_v1()->wait_compute(cmd->sync, wait_cn, 5000u)
                           : BS_CORE_ERR_INVALID;
@@ -589,24 +611,35 @@ static void cmd_enc_wait_slot_ready(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e, ui
             bs_nibbler_fault(cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
                              "enc_comp_wait_timeout", __func__, s, (uint32_t)wait_cn,
                              BS_NIB_FMT_I32, "rc", (uint32_t)comp_rc);
+            ready = 0;
+        } else {
+            e->slot_compute_n[s] = 0ull;
         }
-        e->slot_compute_n[s] = 0ull;
     }
     uint64_t wait_n = e->slot_frame_n[s];
-    if (wait_n > 0ull && cmd->sync) {
+    if (ready && wait_n > 0ull && cmd->sync) {
         const bs_core_sync_contract_v1_t *svt = bs_core_sync_get_contract_v1();
-        while (svt->wait_frame(cmd->sync, wait_n, 5000u) != BS_CORE_OK &&
-               !(cmd->cfg.stop_flag && __atomic_load_n(cmd->cfg.stop_flag, __ATOMIC_ACQUIRE))) {}
-        uint64_t done_n = svt->done_serial(cmd->sync);
-        if (cmd->cfg.stat_last_done_n) {
-            __atomic_store_n(cmd->cfg.stat_last_done_n, done_n, __ATOMIC_RELAXED);
+        int wrc = BS_CORE_OK;
+        while ((wrc = svt->wait_frame(cmd->sync, wait_n, 5000u)) != BS_CORE_OK) {
+            if (wrc == BS_CORE_ERR_INVALID || core_sync_is_stopped(cmd->sync) ||
+                (cmd->cfg.stop_flag && __atomic_load_n(cmd->cfg.stop_flag, __ATOMIC_ACQUIRE))) {
+                ready = 0;
+                break;
+            }
         }
-        core_resource_reap_retired(cmd->res, done_n);
+        if (ready) {
+            uint64_t done_n = svt->done_serial(cmd->sync);
+            if (cmd->cfg.stat_last_done_n) {
+                __atomic_store_n(cmd->cfg.stat_last_done_n, done_n, __ATOMIC_RELAXED);
+            }
+            core_resource_reap_retired(cmd->res, done_n);
+        }
     }
     if (__builtin_expect(alloc_wait_t0 != 0ull, 0)) {
         bs_nibbler_station_end(cmd->nibbler, "core.contract", "allocator_wait", 4000u,
                                alloc_wait_t0, s, (uint32_t)wait_n, __func__);
     }
+    return ready;
 }
 
 static void cmd_enc_reprime_inline_slots(bs_core_cmd_enc_t *e, uint32_t s) {
@@ -636,7 +669,7 @@ static void cmd_enc_seed_cb_pending(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e, ui
     if (e != cmd->primary_enc) {
         uint32_t par_after = (uint32_t)(MTLStageFragment | MTLStageBlit | MTLStageDispatch |
                                         MTLStageAccelerationStructure | MTLStageResourceState);
-        if ((cmd->cfg.cap_flags & BS_CORE_CAP_ML_ENCODER) != 0u) {
+        if ((__atomic_load_n(&cmd->cfg.cap_flags, __ATOMIC_ACQUIRE) & BS_CORE_CAP_ML_ENCODER) != 0u) {
             par_after |= (uint32_t)MTLStageMachineLearning;
         }
         core_cmd_enc_pending_or(e, par_after | 0x80000000u);
@@ -658,7 +691,7 @@ void core_cmd_enc_ensure_cmdbuf(bs_core_cmd_enc_t *e) {
 
     if (__builtin_expect(e->profiler != NULL, 0)) cmd_enc_maybe_dump_profiler(e, 0);
     uint32_t s = e->cur_slot;
-    cmd_enc_wait_slot_ready(cmd, e, s);
+    if (!cmd_enc_wait_slot_ready(cmd, e, s)) return;
     if (__builtin_expect(e->profiler != NULL, 0)) cmd_enc_maybe_dump_profiler(e, 0);
 
     [e->allocators[s] reset];
@@ -681,6 +714,7 @@ void core_cmd_enc_ensure_cmdbuf(bs_core_cmd_enc_t *e) {
     }
     e->cmdbuf_open     = 1;
     e->arg_table_dirty = CORE_CMD_DIRTY_ARGS | CORE_CMD_DIRTY_MANIFEST;
+    (void)bs_mem_zero(NULL, &e->cb_stitch, sizeof(e->cb_stitch));
     (void)bs_mem_zero(NULL, &e->cb_trace[s], offsetof(core_cmd_cb_trace_t, disp));
     uint64_t sub_n = cmd->sync ? bs_core_sync_get_contract_v1()->submitted_serial(cmd->sync) : 0ull;
     cmd_enc_seed_cb_pending(cmd, e, sub_n);
@@ -694,19 +728,19 @@ void core_cmd_enc_ensure_cmdbuf(bs_core_cmd_enc_t *e) {
  * ============================================================================ */
 
 MTLStages core_cmd_enc_render_stages(const bs_core_cmd_enc_t *e) {
-    return (e && e->cmd && (e->cmd->cfg.cap_flags & BS_CORE_CAP_MESH))
+    return (e && e->cmd && (__atomic_load_n(&e->cmd->cfg.cap_flags, __ATOMIC_ACQUIRE) & BS_CORE_CAP_MESH))
         ? (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
         : (MTLStageVertex | MTLStageFragment);
 }
 
 MTLStages core_cmd_enc_pre_frag_stages(const bs_core_cmd_enc_t *e) {
-    return (e && e->cmd && (e->cmd->cfg.cap_flags & BS_CORE_CAP_MESH))
+    return (e && e->cmd && (__atomic_load_n(&e->cmd->cfg.cap_flags, __ATOMIC_ACQUIRE) & BS_CORE_CAP_MESH))
         ? (MTLStageVertex | MTLStageObject | MTLStageMesh)
         : MTLStageVertex;
 }
 
 MTLRenderStages core_cmd_enc_arg_render_stages(const bs_core_cmd_enc_t *e) {
-    return (e && e->cmd && (e->cmd->cfg.cap_flags & BS_CORE_CAP_MESH))
+    return (e && e->cmd && (__atomic_load_n(&e->cmd->cfg.cap_flags, __ATOMIC_ACQUIRE) & BS_CORE_CAP_MESH))
         ? (MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh)
         : (MTLRenderStageVertex | MTLRenderStageFragment);
 }
@@ -715,6 +749,23 @@ MTLMultisampleDepthResolveFilter core_cmd_enc_map_dres_filter(uint32_t m) {
     if (m == BS_CORE_DS_RESOLVE_MIN) return MTLMultisampleDepthResolveFilterMin;
     if (m == BS_CORE_DS_RESOLVE_MAX) return MTLMultisampleDepthResolveFilterMax;
     return MTLMultisampleDepthResolveFilterSample0;
+}
+
+void core_cmd_enc_get_stitch_state(const bs_core_cmd_enc_t *e, core_cmd_stitch_state_t *out) {
+    if (!out) return;
+    if (!e) { (void)bs_mem_zero(NULL, out, sizeof(*out)); return; }
+    *out = e->cb_stitch;
+}
+
+void core_cmd_enc_note_non_render(bs_core_cmd_enc_t *e) {
+    if (!e) return;
+    if (e->cb_stitch.ends_suspending) {
+        e->cb_stitch.has_violation   = 1u;
+        e->cb_stitch.ends_suspending = 0u;
+        core_cmd_enc_report(e, BS_CORE_CONTRACT_MALFORMED_STATE, 0u, 0u,
+                            BS_CORE_MALF_DETAIL(BS_CORE_MALF_SUSPEND_RESUME, 5u), __func__);
+    }
+    e->cb_stitch.has_non_render = 1u;
 }
 
 id<MTL4CommandBuffer> NS_RETURNS_NOT_RETAINED core_cmd_enc_take_ready_cb(bs_core_cmd_enc_t *e,
@@ -741,6 +792,7 @@ void core_cmd_enc_mark_slot_committed(bs_core_cmd_enc_t *e, uint64_t frame_n) {
     }
     uint32_t s = e->cur_slot;
     cmd_enc_reset_slot_arg_cache(e, s);
+    (void)bs_mem_zero(NULL, &e->cb_stitch, sizeof(e->cb_stitch));
     e->slot_frame_n[s]   = frame_n;
     e->slot_compute_n[s] = 0ull;
     e->cmdbuf_ready      = 0;
@@ -751,6 +803,7 @@ void core_cmd_enc_mark_slot_committed_compute(bs_core_cmd_enc_t *e, uint64_t com
     if (!e) return;
     uint32_t s = e->cur_slot;
     cmd_enc_reset_slot_arg_cache(e, s);
+    (void)bs_mem_zero(NULL, &e->cb_stitch, sizeof(e->cb_stitch));
     e->slot_frame_n[s]   = 0ull;
     e->slot_compute_n[s] = compute_seq;
     e->cmdbuf_ready      = 0;
@@ -904,7 +957,8 @@ static void cmd_enc_close_render(bs_core_cmd_enc_t *e) {
     [e->render_enc release];
     e->render_enc = nil;
     core_cmd_enc_clear_pass_desc_refs(e);
-    if (e->pass_draw_count == 0u && !e->pass_had_clear && !e->pass_had_resolve) {
+    if (e->pass_draw_count == 0u && !e->pass_had_clear && !e->pass_had_resolve &&
+        !e->pass_is_stitched) {
         e->receipts.empty_passes++;
         uint32_t ep_det = (e->pass_key.extra_count & 0xFu) |
                           (((uint32_t)e->pass_key.color_load  & 3u) << 4) |
@@ -932,9 +986,10 @@ static void cmd_enc_close_render(bs_core_cmd_enc_t *e) {
     e->pass_draw_count    = 0u;
     e->pass_had_clear     = 0u;
     e->pass_had_resolve   = 0u;
+    e->pass_is_stitched   = 0u;
     e->intra_pass_barrier = 0u;
-    if (e->pend_ds_res.active) cmd_flush_pending_ds_resolve(e);
-    if (e->def_uploads.count > 0u) cmd_flush_deferred_uploads(e);
+    if (!e->cb_stitch.ends_suspending && e->pend_ds_res.active) cmd_flush_pending_ds_resolve(e);
+    if (!e->cb_stitch.ends_suspending && e->def_uploads.count > 0u) cmd_flush_deferred_uploads(e);
 }
 
 static void cmd_enc_reset_compute_state(bs_core_cmd_enc_t *e) {
@@ -1086,24 +1141,33 @@ void core_cmd_enc_note_blit_hazard(bs_core_cmd_enc_t *e,
     e->blit_read_bloom |= sbit;
 }
 
+static MTL4VisibilityOptions cmd_enc_vis_opts(const bs_core_cmd_enc_t *e) {
+    return MTL4VisibilityOptionDevice | (MTL4VisibilityOptions)e->pending_vis_opts;
+}
+
 static void cmd_enc_sync_existing_compute(bs_core_cmd_enc_t *e, MTLStages before_stage,
                                           MTLStages render_mask, int no_render_bar) {
     MTLStages req_before = (MTLStages)e->pending_before_stages;
-    if (!no_render_bar || before_stage != MTLStageDispatch || (req_before & MTLStageDispatch) != 0) {
+    MTL4VisibilityOptions vis = cmd_enc_vis_opts(e);
+    int has_alias = ((vis & MTL4VisibilityOptionResourceAlias) != 0) ? 1 : 0;
+    if (has_alias || !no_render_bar || before_stage != MTLStageDispatch ||
+        (req_before & MTLStageDispatch) != 0) {
         uint32_t ps_raw   = core_cmd_enc_pending_load(e);
-        MTLStages q_render = (MTLStages)(ps_raw & ~0x80000000u) & render_mask;
-        if (q_render != 0) {
+        MTLStages q_after = has_alias ? (MTLStages)(ps_raw & ~0x80000000u)
+                                      : ((MTLStages)(ps_raw & ~0x80000000u) & render_mask);
+        if (q_after != 0) {
             MTLStages b_stg = (before_stage == MTLStageBlit)
                                   ? MTLStageBlit
                                   : (before_stage == MTLStageAccelerationStructure
                                          ? (MTLStageAccelerationStructure | MTLStageDispatch | MTLStageBlit)
                                          : (MTLStageDispatch | MTLStageBlit));
-            [e->compute_enc barrierAfterQueueStages:q_render
+            [e->compute_enc barrierAfterQueueStages:q_after
                                        beforeStages:b_stg
-                                  visibilityOptions:MTL4VisibilityOptionDevice];
+                                  visibilityOptions:vis];
             if (before_stage != MTLStageBlit) e->enc_barriers_comp++;
-            core_cmd_enc_pending_and_not(e, (uint32_t)render_mask | 0x80000000u);
+            core_cmd_enc_pending_and_not(e, (uint32_t)(has_alias ? q_after : render_mask) | 0x80000000u);
             e->pending_before_stages &= ~(uint32_t)b_stg;
+            if (e->pending_before_stages == 0u) e->pending_vis_opts = 0u;
         }
     }
     uint32_t *need_bar = (before_stage == MTLStageBlit) ? &e->enc_need_bar_for_blit
@@ -1132,10 +1196,12 @@ static void cmd_enc_emit_open_compute_barriers(bs_core_cmd_enc_t *e, MTLStages b
     uint32_t ps_raw       = core_cmd_enc_pending_load(e);
     int cross_frame       = (ps_raw & 0x80000000u) != 0u;
     MTLStages after       = (MTLStages)(ps_raw & ~0x80000000u);
-    MTLStages req_before  = (MTLStages)e->pending_before_stages;
-    MTLStages keep_before = req_before & ~all_comp_before;
-    if (before_stage == MTLStageDispatch && cross_frame && e->cross_frame_frag_swapped &&
-        (req_before & MTLStageDispatch) == 0) {
+    MTLStages req_before      = (MTLStages)e->pending_before_stages;
+    MTLStages keep_before     = req_before & ~all_comp_before;
+    MTL4VisibilityOptions vis = cmd_enc_vis_opts(e);
+    int has_alias             = ((vis & MTL4VisibilityOptionResourceAlias) != 0) ? 1 : 0;
+    if (!has_alias && before_stage == MTLStageDispatch && cross_frame &&
+        e->cross_frame_frag_swapped && (req_before & MTLStageDispatch) == 0) {
         MTLStages comp_after = (after & ~MTLStageFragment) | (MTLStages)e->render_consumed_comp_blit;
         if (comp_after != 0) {
             [e->compute_enc barrierAfterQueueStages:comp_after
@@ -1146,7 +1212,7 @@ static void cmd_enc_emit_open_compute_barriers(bs_core_cmd_enc_t *e, MTLStages b
         uint32_t consumed = ps_raw & ~((uint32_t)MTLStageFragment | 0x80000000u);
         if (consumed) core_cmd_enc_pending_and_not(e, consumed);
         core_cmd_enc_pending_or(e, (uint32_t)MTLStageFragment | 0x80000000u);
-    } else if (before_stage == MTLStageDispatch && no_render_bar && !cross_frame &&
+    } else if (!has_alias && before_stage == MTLStageDispatch && no_render_bar && !cross_frame &&
                (req_before & MTLStageDispatch) == 0) {
         MTLStages non_render = (after & ~render_mask) | (MTLStages)e->render_consumed_comp_blit;
         if (non_render != 0) {
@@ -1162,10 +1228,11 @@ static void cmd_enc_emit_open_compute_barriers(bs_core_cmd_enc_t *e, MTLStages b
         if (eff_after != 0) {
             [e->compute_enc barrierAfterQueueStages:eff_after
                                        beforeStages:all_comp_before
-                                  visibilityOptions:MTL4VisibilityOptionDevice];
+                                  visibilityOptions:vis];
             if (before_stage != MTLStageBlit) e->enc_barriers_comp++;
         }
         if (ps_raw) core_cmd_enc_pending_and_not(e, ps_raw);
+        if (keep_before == 0) e->pending_vis_opts = 0u;
         e->last_written_tex_cnt = 0u;
         e->last_written_stage   = 0u;
     }
@@ -1178,7 +1245,7 @@ int core_cmd_enc_ensure_unified_compute(bs_core_cmd_enc_t *e, MTLStages before_s
                                         uint32_t ts_kind, uint32_t ts_c0, uint32_t ts_c1,
                                         uint32_t ts_c2, uint32_t ts_w, uint32_t ts_h,
                                         int no_render_bar) {
-    if (!e || !e->cmd) return 0;
+    if (!e || !e->cmd || !e->cmdbuf_open) return 0;
     MTLStages render_mask = core_cmd_enc_render_stages(e);
     if (__builtin_expect(e->compute_enc != nil, 1)) {
         cmd_enc_sync_existing_compute(e, before_stage, render_mask, no_render_bar);
@@ -1186,6 +1253,7 @@ int core_cmd_enc_ensure_unified_compute(bs_core_cmd_enc_t *e, MTLStages before_s
     }
     @autoreleasepool {
         core_cmd_enc_close_encoders(e);
+        core_cmd_enc_note_non_render(e);
         if (ts_kind < BS_CORE_PROF_KIND_COUNT && e->profiler) {
             bs_core_profiler_begin_pass(e->profiler, e->cmd_bufs[e->cur_slot], ts_kind,
                                         ts_c0, ts_c1, ts_c2, 0u, ts_w, ts_h, 0u);
@@ -1228,7 +1296,9 @@ id<MTL4CommandBuffer> NS_RETURNS_NOT_RETAINED core_cmd_enc_prepare_external_pass
     id<MTL4CommandBuffer> cb = nil;
     @autoreleasepool {
         core_cmd_enc_ensure_cmdbuf(e);
+        if (!e->cmdbuf_open) return nil;
         core_cmd_enc_close_encoders(e);
+        core_cmd_enc_note_non_render(e);
         cb = e->cmd_bufs[e->cur_slot];
         if (!cb) return nil;
         uint32_t ps_raw = core_cmd_enc_pending_load(e);
@@ -1239,7 +1309,7 @@ id<MTL4CommandBuffer> NS_RETURNS_NOT_RETAINED core_cmd_enc_prepare_external_pass
             if (ce) {
                 [ce barrierAfterQueueStages:after
                                beforeStages:before_stages
-                          visibilityOptions:MTL4VisibilityOptionDevice];
+                          visibilityOptions:cmd_enc_vis_opts(e)];
                 [ce endEncoding];
                 e->enc_barriers_comp++;
             } else {
@@ -1251,7 +1321,7 @@ id<MTL4CommandBuffer> NS_RETURNS_NOT_RETAINED core_cmd_enc_prepare_external_pass
         }
         if (barrier_ok) {
             if (ps_raw) core_cmd_enc_pending_and_not(e, ps_raw);
-            e->pending_before_stages     = 0u;
+            e->pending_before_stages = 0u; e->pending_vis_opts = 0u;
             e->render_consumed_comp_blit = 0u;
             e->cross_frame_frag_swapped  = 0u;
         }
@@ -1263,85 +1333,8 @@ void core_cmd_enc_finish_external_pass(bs_core_cmd_enc_t *e, MTLStages exit_stag
                                        int count_dispatch) {
     if (!e) return;
     core_cmd_enc_pending_or(e, (uint32_t)exit_stages);
-    e->pending_before_stages = 0u;
+    e->pending_before_stages = 0u; e->pending_vis_opts = 0u;
     if (count_dispatch) e->receipts.dispatches++;
-}
-
-static id<MTL4ComputeCommandEncoder> NS_RETURNS_NOT_RETAINED cmd_enc_open_present_compute(
-    bs_core_cmd_enc_t *e, NSUInteger w, NSUInteger h, MTLStages before_stage,
-    const char *nil_err_tag, uint32_t *out_ps_raw) {
-    core_cmd_enc_ensure_cmdbuf(e);
-    core_cmd_enc_close_encoders(e);
-    if (__builtin_expect(bs_core_profiler_is_recording(e->profiler), 0)) {
-        bs_core_profiler_begin_pass(e->profiler, e->cmd_bufs[e->cur_slot],
-                                    BS_CORE_PROF_KIND_BLIT, 0u, 0u, 0u, 0u,
-                                    (uint32_t)w, (uint32_t)h, 0u);
-    }
-    id<MTL4ComputeCommandEncoder> ce = [e->cmd_bufs[e->cur_slot] computeCommandEncoder];
-    if (!ce) {
-        uint32_t dims = (((uint32_t)w & 0xFFFFu) << 16) | ((uint32_t)h & 0xFFFFu);
-        bs_nibbler_fault(e->cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
-                         nil_err_tag, __func__, 0u, 0u, BS_NIB_FMT_U16_PAIR, "dims", dims);
-        if (e->profiler) bs_core_profiler_end_pass(e->profiler, e->cmd_bufs[e->cur_slot], 0u);
-        return nil;
-    }
-    uint32_t ps_raw = core_cmd_enc_pending_load(e);
-    MTLStages p_after = (MTLStages)((ps_raw & ~0x80000000u) |
-                                    MTLStageFragment | MTLStageBlit | MTLStageDispatch);
-    [ce barrierAfterQueueStages:p_after
-                   beforeStages:before_stage
-              visibilityOptions:MTL4VisibilityOptionDevice];
-    *out_ps_raw = ps_raw;
-    return ce;
-}
-
-static void cmd_enc_close_present_compute(bs_core_cmd_enc_t *e, id<MTL4ComputeCommandEncoder> ce,
-                                          uint32_t ps_raw, MTLStages done_stage) {
-    [ce endEncoding];
-    if (e->profiler) bs_core_profiler_end_pass(e->profiler, e->cmd_bufs[e->cur_slot], 1u);
-    e->receipts.blits++;
-    if (ps_raw) core_cmd_enc_pending_and_not(e, ps_raw);
-    core_cmd_enc_pending_or(e, (uint32_t)done_stage);
-    e->pending_before_stages     = 0u;
-    e->render_consumed_comp_blit = 0u;
-    e->cross_frame_frag_swapped  = 0u;
-}
-
-void core_cmd_enc_blit_present_tex(bs_core_cmd_enc_t *e, id<MTLTexture> src, id<MTLTexture> dst,
-                                   NSUInteger w, NSUInteger h) {
-    if (!e || !src || !dst || w == 0u || h == 0u) return;
-    @autoreleasepool {
-        uint32_t ps_raw = 0u;
-        id<MTL4ComputeCommandEncoder> ce = cmd_enc_open_present_compute(
-            e, w, h, MTLStageBlit, "present_blit_nil_compute_enc", &ps_raw);
-        if (!ce) return;
-        [ce copyFromTexture:src sourceSlice:0 sourceLevel:0
-               sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                  toTexture:dst destinationSlice:0 destinationLevel:0
-          destinationOrigin:MTLOriginMake(0, 0, 0)];
-        cmd_enc_close_present_compute(e, ce, ps_raw, MTLStageBlit);
-    }
-}
-
-void core_cmd_enc_blit_present_opaque(bs_core_cmd_enc_t *e,
-                                      id<MTLComputePipelineState> pso,
-                                      id<MTL4ArgumentTable> arg_table,
-                                      id<MTLTexture> src, id<MTLTexture> dst,
-                                      NSUInteger w, NSUInteger h) {
-    if (!e || !pso || !arg_table || !src || !dst || w == 0u || h == 0u) return;
-    @autoreleasepool {
-        uint32_t ps_raw = 0u;
-        id<MTL4ComputeCommandEncoder> ce = cmd_enc_open_present_compute(
-            e, w, h, MTLStageDispatch, "present_opaque_nil_compute_enc", &ps_raw);
-        if (!ce) return;
-        [arg_table setTexture:src.gpuResourceID atIndex:0];
-        [arg_table setTexture:dst.gpuResourceID atIndex:1];
-        [ce setComputePipelineState:pso];
-        [ce setArgumentTable:arg_table];
-        [ce dispatchThreadgroups:MTLSizeMake((w + 15u) / 16u, (h + 15u) / 16u, 1u)
-           threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
-        cmd_enc_close_present_compute(e, ce, ps_raw, MTLStageDispatch);
-    }
 }
 
 /* ============================================================================
@@ -1382,7 +1375,9 @@ static id<MTL4ComputeCommandEncoder> NS_RETURNS_NOT_RETAINED cmd_enc_readback_op
     id<MTLBuffer> *out_rb_buf, uint32_t *out_ps_raw) {
     bs_core_cmd_t *cmd = e->cmd;
     core_cmd_enc_ensure_cmdbuf(e);
+    if (!e->cmdbuf_open) return nil;
     core_cmd_enc_close_encoders(e);
+    core_cmd_enc_note_non_render(e);
     uint64_t prev_rb = __atomic_load_n(&e->rb_inflight_val, __ATOMIC_ACQUIRE);
     if (prev_rb > 0ull && e->rb_ev) {
         int prc = cmd_wait_rb_ev(cmd, e, prev_rb, timeout_ms);
@@ -1419,7 +1414,7 @@ static id<MTL4ComputeCommandEncoder> NS_RETURNS_NOT_RETAINED cmd_enc_readback_op
     MTLStages rb_after = (MTLStages)((ps_raw & ~0x80000000u) |
                                      MTLStageFragment | MTLStageDispatch | MTLStageBlit);
     [ce barrierAfterQueueStages:rb_after beforeStages:MTLStageBlit
-              visibilityOptions:MTL4VisibilityOptionDevice];
+              visibilityOptions:cmd_enc_vis_opts(e)];
     *out_rb_buf = rb_buf;
     *out_ps_raw = ps_raw;
     return ce;
@@ -1463,10 +1458,10 @@ static void cmd_atomic_max_u64(uint64_t *dst, uint64_t val) {
     while (cur < val && !__atomic_compare_exchange_n(dst, &cur, val, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
 }
 
-static void cmd_enc_commit_readback_cb(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e,
-                                       uint32_t s, uint32_t src_slot,
-                                       const bs_core_cmd_tex_rb_region_t *reg,
-                                       uint32_t byte_size, uint64_t target_val) {
+static uint64_t cmd_enc_commit_readback_cb(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e,
+                                           uint32_t s, uint32_t src_slot,
+                                           const bs_core_cmd_tex_rb_region_t *reg,
+                                           uint32_t byte_size, uint64_t target_val) {
     id<MTL4CommandBuffer> cb = e->cmd_bufs[s];
     uint32_t ndisp = e->cb_trace[s].disp_cnt;
     if (ndisp > CORE_CMD_TRACE_MAX_DISP) ndisp = CORE_CMD_TRACE_MAX_DISP;
@@ -1492,6 +1487,10 @@ static void cmd_enc_commit_readback_cb(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e,
                 if (rb_ev_cap && rb_ev_cap.signaledValue < target_val) rb_ev_cap.signaledValue = target_val;
                 cmd_enc_log_readback_err(err, fb, rb_fb, tr, gate);
             }
+            if (rb_fb) {
+                cmd_atomic_max_u64(&rb_fb->fb_done_val, target_val);
+                bs_waitword_wake_all(&rb_fb->fb_ww);
+            }
         }
         bs_mem_host_free(NULL, tr);
         [rb_ev_cap release];
@@ -1499,11 +1498,13 @@ static void cmd_enc_commit_readback_cb(bs_core_cmd_t *cmd, bs_core_cmd_enc_t *e,
         core_cmd_cb_gate_release(gate);
     }];
     if (cmd->cfg.queue_lock) bs_lock_lock(cmd->cfg.queue_lock);
+    uint64_t rb_sub_n = cmd->sync ? bs_core_sync_get_contract_v1()->submitted_serial(cmd->sync) : 0ull;
     if (cmd->dops.wait_drawable) cmd->dops.wait_drawable(cmd->dops.ctx);
     [cmd->queue commit:&cb count:1 options:rb_co];
     [cmd->queue signalEvent:e->rb_ev value:target_val];
     if (cmd->cfg.queue_lock) bs_lock_unlock(cmd->cfg.queue_lock);
     [rb_co release];
+    return rb_sub_n;
 }
 
 static int cmd_enc_readback_finish_sync(bs_core_cmd_enc_t *e, id<MTLBuffer> rb_buf,
@@ -1518,12 +1519,16 @@ static int cmd_enc_readback_finish_sync(bs_core_cmd_enc_t *e, id<MTLBuffer> rb_b
     uint64_t target_val = ++e->rb_seq;
     e->slot_rb_val[s]   = target_val;
     __atomic_store_n(&e->rb_inflight_val, target_val, __ATOMIC_RELEASE);
-    cmd_enc_commit_readback_cb(cmd, e, s, src_slot, reg, byte_size, target_val);
+    uint64_t rb_sub_n = cmd_enc_commit_readback_cb(cmd, e, s, src_slot, reg, byte_size, target_val);
 
     int ok = 0;
     if (cmd_wait_rb_ev(cmd, e, target_val, timeout_ms) == BS_CORE_OK) {
         e->slot_rb_val[s] = 0ull;
         __atomic_store_n(&e->rb_inflight_val, 0ull, __ATOMIC_RELEASE);
+        if (e->rb_fb && __atomic_load_n(&e->rb_fb->fb_done_val, __ATOMIC_ACQUIRE) < target_val) {
+            cmd_rb_fb_wait_ctx_t fw = { e->rb_fb, cmd->cfg.stop_flag, target_val };
+            (void)bs_waitword_wait(&e->rb_fb->fb_ww, cmd_rb_fb_pred, &fw, timeout_ms);
+        }
         int had_err = (e->rb_fb &&
                        __atomic_load_n(&e->rb_fb->fb_err_val, __ATOMIC_ACQUIRE) >= target_val);
         if (!had_err && cmd_rb_val_done(e, target_val)) {
@@ -1535,12 +1540,10 @@ static int cmd_enc_readback_finish_sync(bs_core_cmd_enc_t *e, id<MTLBuffer> rb_b
                              "rb_sync_failed", __func__, src_slot, (uint32_t)target_val,
                              BS_NIB_FMT_U32, "had_err", (uint32_t)had_err);
         }
-        uint64_t done_n = cmd->sync
-                              ? bs_core_sync_get_contract_v1()->submitted_serial(cmd->sync)
-                              : 0ull;
-        if (done_n > 0ull && cmd->sync) {
-            core_sync_mark_done(cmd->sync, done_n);
-            if (cmd->cfg.done_cb) cmd->cfg.done_cb(cmd->cfg.done_ctx, done_n);
+        if (rb_sub_n > 0ull && cmd->sync) {
+            if (core_sync_mark_done(cmd->sync, rb_sub_n) && cmd->cfg.done_cb) {
+                cmd->cfg.done_cb(cmd->cfg.done_ctx, rb_sub_n);
+            }
         }
         e->slot_frame_n[s] = 0ull;
     } else {
@@ -1550,7 +1553,7 @@ static int cmd_enc_readback_finish_sync(bs_core_cmd_enc_t *e, id<MTLBuffer> rb_b
         e->cur_slot = (s + 1u) % CORE_CMD_MAX_IN_FLIGHT;
     }
     cmd_enc_reset_slot_arg_cache(e, s);
-    e->pending_before_stages     = 0u;
+    e->pending_before_stages = 0u; e->pending_vis_opts = 0u;
     e->render_consumed_comp_blit = 0u;
     e->cross_frame_frag_swapped  = 0u;
     return (!fail_on_timeout || ok) ? BS_CORE_OK : BS_CORE_ERR_DEVICE;
@@ -1718,6 +1721,7 @@ static int cmd_enc_upload_private_tex(bs_core_cmd_enc_t *e, id<MTLTexture> tex, 
         return BS_CORE_ERR_INVALID;
     }
     core_cmd_enc_ensure_cmdbuf(e);
+    if (!e->cmdbuf_open) return BS_CORE_ERR_DEVICE;
     core_res_staging_slice_t stg_sl;
     (void)bs_mem_zero(NULL, &stg_sl, sizeof(stg_sl));
     if (!core_resource_mem_lane_stage_upload(e->mem_lane, e->cur_slot, src, byte_len, 256u, &stg_sl)) {

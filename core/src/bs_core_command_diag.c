@@ -151,19 +151,20 @@ static void fmt_malf_zero_buf(uint32_t p, char *o, size_t c)     { (void)p; (voi
 static void fmt_malf_zero_tex(uint32_t p, char *o, size_t c)     { (void)snprintf(o, c, "texture(zero_dim %ux%u)", p & 0x3FFFu, (p >> 14) & 0x3FFFu); }
 static void fmt_malf_inline_mt(uint32_t p, char *o, size_t c)    { (void)snprintf(o, c, "inline_bytes(empty bind=%u)", p & 0xFFu); }
 static void fmt_malf_depth_bounds(uint32_t p, char *o, size_t c) { (void)snprintf(o, c, "depth_bounds(invalid mask=0x%x)", p & 0x1Fu); }
-static void fmt_malf_color_map(uint32_t p, char *o, size_t c)    { (void)snprintf(o, c, "color_map(invalid code=0x%x)", p); }
-static void fmt_malf_hex(uint32_t p, char *o, size_t c)          { (void)snprintf(o, c, "detail=0x%x", p); }
+static void fmt_malf_color_map(uint32_t p, char *o, size_t c)      { (void)snprintf(o, c, "color_map(invalid code=0x%x)", p); }
+static void fmt_malf_suspend_resume(uint32_t p, char *o, size_t c) { (void)snprintf(o, c, "suspend_resume(rule_code=%u)", p); }
+static void fmt_malf_hex(uint32_t p, char *o, size_t c)            { (void)snprintf(o, c, "detail=0x%x", p); }
 
-static const malf_sub_fmt_fn_t kMalfSubFmtFns[10] = {
+static const malf_sub_fmt_fn_t kMalfSubFmtFns[11] = {
     fmt_malf_hex, fmt_malf_viewport, fmt_malf_bias, fmt_malf_blend,
     fmt_malf_ib_oob, fmt_malf_zero_buf, fmt_malf_zero_tex, fmt_malf_inline_mt,
-    fmt_malf_depth_bounds, fmt_malf_color_map
+    fmt_malf_depth_bounds, fmt_malf_color_map, fmt_malf_suspend_resume
 };
 
 static void fmt_mtl_malformed_state(uint32_t code, uint32_t d, char *out, size_t cap) {
     (void)code;
     uint32_t kind = (d >> 28) & 0xFu;
-    if (kind > 0u && kind < 10u) kMalfSubFmtFns[kind](d & 0x0FFFFFFFu, out, cap);
+    if (kind > 0u && kind < 11u) kMalfSubFmtFns[kind](d & 0x0FFFFFFFu, out, cap);
     else (void)snprintf(out, cap, "detail=0x%x", d);
 }
 

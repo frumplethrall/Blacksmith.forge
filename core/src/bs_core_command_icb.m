@@ -53,6 +53,7 @@ struct core_cmd_icb {
     int                            failed;
     int                            disabled;
     uint32_t                       cap;
+    uint32_t                       pending_grow_cap;
     id<MTLIndirectCommandBuffer>   icb[CORE_ICB_MAX_IN_FLIGHT];
     id<MTLBuffer>                  icb_arg[CORE_ICB_MAX_IN_FLIGHT];
     id<MTLBuffer>                  icb_cur_buf[CORE_ICB_MAX_IN_FLIGHT];
@@ -157,16 +158,22 @@ static id<MTLComputePipelineState> NS_RETURNS_RETAINED icb_build_kernel_pso(
     return pso;
 }
 
-static int icb_grow(core_cmd_icb_t *st, uint32_t need_cmds) {
-    if (need_cmds <= st->cap || st->cap >= CORE_ICB_MAX_CMDS) return 1;
+static int icb_grow(core_cmd_icb_t *st, uint32_t s, uint32_t need_cmds) {
+    if (need_cmds <= st->cap) return 1;
+    if (st->cap >= CORE_ICB_MAX_CMDS) return 0;
+    uint32_t new_cap = icb_pick_cap(need_cmds);
+    if (s < CORE_ICB_MAX_IN_FLIGHT && st->entry_cnt[s] > 0u) {
+        if (new_cap > st->pending_grow_cap) st->pending_grow_cap = new_cap;
+        return 0;
+    }
     @autoreleasepool {
-        uint32_t new_cap = icb_pick_cap(need_cmds);
         MTLIndirectCommandBufferDescriptor *icbd = [[MTLIndirectCommandBufferDescriptor alloc] init];
         icbd.commandTypes               = (MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed);
         icbd.inheritPipelineState       = YES;
         icbd.inheritBuffers             = YES;
-        icbd.maxVertexBufferBindCount   = 0;
-        icbd.maxFragmentBufferBindCount = 0;
+        icbd.maxVertexBufferBindCount      = 0;
+        icbd.maxFragmentBufferBindCount    = 0;
+        icbd.supportColorAttachmentMapping = YES;
 
         id<MTLIndirectCommandBuffer> new_icb[CORE_ICB_MAX_IN_FLIGHT] = { nil, nil, nil };
         id<MTLBuffer>                new_arg[CORE_ICB_MAX_IN_FLIGHT] = { nil, nil, nil };
@@ -181,7 +188,7 @@ static int icb_grow(core_cmd_icb_t *st, uint32_t need_cmds) {
                     icb_free_buf(st->res, &new_arg[j], 0);
                 }
                 [icbd release];
-                return 1;
+                return 0;
             }
             ((uint64_t *)core_resource_buf_contents(new_arg[i]))[0] = new_icb[i].gpuResourceID._impl;
         }
@@ -205,7 +212,8 @@ static int icb_grow(core_cmd_icb_t *st, uint32_t need_cmds) {
             core_resource_add_residency(st->res, st->icb[i]);
             core_resource_add_residency(st->res, st->icb_arg[i]);
         }
-        st->cap = new_cap;
+        st->cap              = new_cap;
+        st->pending_grow_cap = 0u;
     }
     return 1;
 }
@@ -239,8 +247,9 @@ static int icb_alloc_plain_slots(core_cmd_icb_t *st, uint32_t init_cap) {
     icbd.commandTypes               = (MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed);
     icbd.inheritPipelineState       = YES;
     icbd.inheritBuffers             = YES;
-    icbd.maxVertexBufferBindCount   = 0;
-    icbd.maxFragmentBufferBindCount = 0;
+    icbd.maxVertexBufferBindCount      = 0;
+    icbd.maxFragmentBufferBindCount    = 0;
+    icbd.supportColorAttachmentMapping = YES;
 
     MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
     atd.maxBufferBindCount       = 8;
@@ -289,9 +298,9 @@ static int icb_alloc_plain_slots(core_cmd_icb_t *st, uint32_t init_cap) {
     return ok;
 }
 
-static int icb_ensure(core_cmd_icb_t *st, uint32_t need_cmds) {
+static int icb_ensure(core_cmd_icb_t *st, uint32_t s, uint32_t need_cmds) {
     if (!st || !st->device || !st->res || st->disabled || st->failed) return 0;
-    if (st->inited) return icb_grow(st, need_cmds);
+    if (st->inited) return icb_grow(st, s, need_cmds);
     int ok = 0;
     @autoreleasepool {
         uint32_t init_cap = icb_pick_cap(need_cmds);
@@ -328,8 +337,9 @@ static int icb_alloc_did_slots(core_cmd_icb_t *st) {
     icbd.commandTypes               = (MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed);
     icbd.inheritPipelineState       = YES;
     icbd.inheritBuffers             = NO;
-    icbd.maxVertexBufferBindCount   = 31;
-    icbd.maxFragmentBufferBindCount = 31;
+    icbd.maxVertexBufferBindCount      = 31;
+    icbd.maxFragmentBufferBindCount    = 31;
+    icbd.supportColorAttachmentMapping = YES;
 
     MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
     atd.maxBufferBindCount       = 10;
@@ -475,6 +485,9 @@ void core_cmd_icb_on_begin_slot(core_cmd_icb_t *st, uint32_t slot) {
         st->large_scratch_dirty[slot] = 0u;
         st->entry_cnt[slot]           = 0u;
         st->pass_used                 = 0u;
+        if (st->pending_grow_cap > st->cap) {
+            (void)icb_grow(st, slot, st->pending_grow_cap);
+        }
     }
     if (st->did_inited) st->did_gpu_reset[slot] = 1u;
 }
@@ -849,10 +862,11 @@ int core_cmd_icb_encode_prepass(core_cmd_icb_t *st, uint32_t s,
     if (!st || !p || !ind || !comp_enc || s >= CORE_ICB_MAX_IN_FLIGHT) return 0;
     uint32_t lim = (max_buf_binds < 31u) ? max_buf_binds : 31u;
     int want_did = (did_slot < lim && at_buf_addr != NULL) ? 1 : 0;
+    uint32_t min_draws  = has_cnt ? 1u : 16u;
     uint32_t min_stride = (ib != nil) ? 20u : 16u;
     uint32_t stride     = p->stride ? p->stride : min_stride;
-    if (p->draw_count < 16u || stride < min_stride || (stride & 3u) != 0u) return 0;
-    if (!icb_ensure(st, p->draw_count)) return 0;
+    if (p->draw_count < min_draws || stride < min_stride || (stride & 3u) != 0u) return 0;
+    if (!icb_ensure(st, s, p->draw_count)) return 0;
     if (st->entry_cnt[s] >= CORE_ICB_MAX_ENTRIES) {
         st->stats.miss_cap++;
         return 0;
@@ -983,9 +997,14 @@ int core_cmd_icb_try_execute(core_cmd_icb_t *st, uint32_t s,
                              core_cmd_icb_bind_args_fn bind_args_cb, void *bind_args_ctx,
                              int *out_arg_table_dirty) {
     if (out_arg_table_dirty) *out_arg_table_dirty = 0;
-    if (!st || !p || p->draw_count < 16u || s >= CORE_ICB_MAX_IN_FLIGHT) return 0;
+    uint32_t min_draws = (p && (p->prim_type & BS_CORE_DRAW_IND_HAS_COUNT_BIT) != 0u) ? 1u : 16u;
+    if (!st || !p || p->draw_count < min_draws || s >= CORE_ICB_MAX_IN_FLIGHT) return 0;
     if (!pso_supports_icb) { st->stats.miss_no_icb++; return 0; }
     uint32_t lim = (max_buf_binds < 31u) ? max_buf_binds : 31u;
+    if (pso_did_slot != BS_CORE_SLOT_UNSET && pso_did_slot >= lim) {
+        st->stats.did_miss_noent++;
+        return 0;
+    }
     int uses_draw_id = (pso_did_slot < lim) ? 1 : 0;
     if (!st->inited) {
         if (uses_draw_id) st->stats.did_miss_noent++;

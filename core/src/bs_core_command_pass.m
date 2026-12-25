@@ -9,6 +9,7 @@
  * core_resource, and bs_core_profiler (zero bs_core_t, zero C++, zero ARC).
  */
 #include "bs_core_command_internal.h"
+#include "bs_bellows_hash.h"
 
 #include <math.h>
 
@@ -64,7 +65,105 @@ static uint8_t cmd_pass_ext_non_coalescable(const bs_core_pass_ext_t *ext,
     return (ext->sample_pos_count > 0u || ext->depth_resolve_tex_slot > 0u ||
             ext->visibility_buf_slot > 0u ||
             ext->imageblock_sample_length > 0u || ext->tile_width > 0u ||
-            ext->tile_height > 0u || ext->threadgroup_memory_length > 0u) ? 1u : 0u;
+            ext->tile_height > 0u || ext->threadgroup_memory_length > 0u ||
+            ext->render_encoder_options != 0u) ? 1u : 0u;
+}
+
+static uint64_t cmd_pass_stitch_desc_hash(const bs_core_pass_desc_t *p,
+                                          const bs_core_pass_ext_t *ext,
+                                          const bs_core_cmd_pass_ids_t *ids) {
+    struct {
+        uint64_t c0, d, r0, dr, vb, rm;
+        uint64_t ec[BS_CORE_MAX_COLOR_ATTS - 1u];
+        uint64_t er[BS_CORE_MAX_COLOR_ATTS - 1u];
+        uint32_t flags, rms, c0_ls, d_ls, ec_cnt, clear_st;
+        float    c0_clr[4], d_clr;
+        uint32_t e_meta[BS_CORE_MAX_COLOR_ATTS - 1u][4];
+        float    e_clr[BS_CORE_MAX_COLOR_ATTS - 1u][4];
+        uint32_t ext_meta[11];
+        uint8_t  c0_dr;
+    } key;
+    (void)bs_mem_zero(NULL, &key, sizeof(key));
+    key.c0 = ids->color_id.raw; key.d = ids->depth_id.raw; key.r0 = ids->resolve_id.raw;
+    key.dr = ids->depth_resolve_id.raw; key.vb = ids->vis_buf_id.raw; key.rm = ids->rate_map_id.raw;
+    key.c0_dr = ids->color_is_drawable ? 1u : 0u;
+    key.flags = p->flags; key.rms = p->resolve_mip_slice;
+    if (ids->color_id.raw != 0ull || ids->color_is_drawable) {
+        key.c0_ls = (p->load_action & 3u) | ((p->store_action & 3u) << 4);
+        (void)bs_mem_copy(NULL, key.c0_clr, sizeof(key.c0_clr), p->clear_rgba, sizeof(key.c0_clr));
+    }
+    if (ids->depth_id.raw != 0ull) {
+        key.d_ls     = p->depth_load_action & 0x00FF07FFu;
+        key.clear_st = p->depth_store_action & 0x1FFu;
+        key.d_clr    = p->clear_depth;
+    }
+    uint32_t ec = (p->extra_color_count < BS_CORE_MAX_COLOR_ATTS)
+                      ? p->extra_color_count : (BS_CORE_MAX_COLOR_ATTS - 1u);
+    key.ec_cnt = ec;
+    for (uint32_t i = 0u; i < ec; i++) {
+        key.ec[i] = ids->extra_ids[i].raw; key.er[i] = ids->extra_resolve_ids[i].raw;
+        key.e_meta[i][0] = p->extra_colors[i].load_action & 3u;
+        key.e_meta[i][1] = p->extra_colors[i].store_action & 3u;
+        key.e_meta[i][2] = ((uint32_t)p->extra_colors[i].level) | ((uint32_t)p->extra_colors[i].slice << 16);
+        key.e_meta[i][3] = p->extra_colors[i].resolve_mip_slice;
+        (void)bs_mem_copy(NULL, key.e_clr[i], sizeof(key.e_clr[i]),
+                          p->extra_colors[i].clear_rgba, sizeof(key.e_clr[i]));
+    }
+    if (ext) {
+        key.ext_meta[0] = ext->visibility_type;         key.ext_meta[1] = ext->render_target_array_length;
+        key.ext_meta[2] = ext->sample_pos_count;        key.ext_meta[3] = ext->imageblock_sample_length;
+        key.ext_meta[4] = ext->tile_width;              key.ext_meta[5] = ext->tile_height;
+        key.ext_meta[6] = ext->threadgroup_memory_length; key.ext_meta[7] = ext->render_target_width;
+        key.ext_meta[8] = ext->render_target_height;    key.ext_meta[9] = ext->default_raster_sample_count;
+        key.ext_meta[10] = (ext->support_color_attachment_map ? 1u : 0u) |
+                           ((ext->depth_resolve_mode & 3u) << 4) | ((ext->stencil_resolve_mode & 3u) << 8) |
+                           ((ext->depth_resolve_level & 0xFu) << 12) | ((ext->depth_resolve_slice & 0xFFFu) << 16);
+    }
+    uint64_t h = bs_hash_fnv64_bytes(BS_HASH_FNV64_SEED, &key, sizeof(key));
+    return h ? h : 1ull;
+}
+
+static MTL4RenderEncoderOptions cmd_pass_prepare_stitch_opts(bs_core_cmd_enc_t *e,
+                                                             const bs_core_pass_desc_t *p,
+                                                             const bs_core_pass_ext_t *ext,
+                                                             const bs_core_cmd_pass_ids_t *ids) {
+    uint32_t raw = ext ? ext->render_encoder_options : 0u;
+    if (raw & ~(BS_CORE_PASS_OPT_SUSPENDING | BS_CORE_PASS_OPT_RESUMING)) {
+        core_cmd_enc_report(e, BS_CORE_CONTRACT_MALFORMED_STATE, 0u, 0u,
+                            BS_CORE_MALF_DETAIL(BS_CORE_MALF_SUSPEND_RESUME, 1u), __func__);
+        raw &= (BS_CORE_PASS_OPT_SUSPENDING | BS_CORE_PASS_OPT_RESUMING);
+    }
+    int want_susp = (raw & BS_CORE_PASS_OPT_SUSPENDING) != 0u;
+    int want_res  = (raw & BS_CORE_PASS_OPT_RESUMING)   != 0u;
+    if (e->cb_stitch.ends_suspending) {
+        e->cb_stitch.has_violation   = 1u;
+        e->cb_stitch.ends_suspending = 0u;
+        core_cmd_enc_report(e, BS_CORE_CONTRACT_MALFORMED_STATE, 0u, 0u,
+                            BS_CORE_MALF_DETAIL(BS_CORE_MALF_SUSPEND_RESUME, 2u), __func__);
+        want_susp = 0; want_res = 0;
+    }
+    if (want_res && (e->cb_stitch.pass_count > 0u || e->cb_stitch.has_non_render)) {
+        core_cmd_enc_report(e, BS_CORE_CONTRACT_MALFORMED_STATE, 0u, 0u,
+                            BS_CORE_MALF_DETAIL(BS_CORE_MALF_SUSPEND_RESUME, 3u), __func__);
+        want_res = 0; want_susp = 0;
+    }
+    if (want_susp && !want_res && e->cb_stitch.starts_resuming) {
+        core_cmd_enc_report(e, BS_CORE_CONTRACT_MALFORMED_STATE, 0u, 0u,
+                            BS_CORE_MALF_DETAIL(BS_CORE_MALF_SUSPEND_RESUME, 4u), __func__);
+        want_susp = 0;
+    }
+    uint64_t dh = (want_susp || want_res) ? cmd_pass_stitch_desc_hash(p, ext, ids) : 0ull;
+    if (want_res && e->cb_stitch.pass_count == 0u && !e->cb_stitch.has_non_render) {
+        e->cb_stitch.starts_resuming     = 1u;
+        e->cb_stitch.first_resuming_hash = dh;
+    }
+    e->cb_stitch.ends_suspending      = want_susp ? 1u : 0u;
+    e->cb_stitch.last_suspending_hash = want_susp ? dh : 0ull;
+    e->cb_stitch.pass_count++;
+    MTL4RenderEncoderOptions opts = MTL4RenderEncoderOptionNone;
+    if (want_susp) opts |= MTL4RenderEncoderOptionSuspending;
+    if (want_res)  opts |= MTL4RenderEncoderOptionResuming;
+    return opts;
 }
 
 static int cmd_pass_ext_matches(const core_cmd_pass_key_t *k, const bs_core_pass_ext_t *ext,
@@ -108,7 +207,7 @@ static int cmd_pass_try_coalesce(bs_core_cmd_enc_t *e, const bs_core_pass_desc_t
         return 0;
     }
     for (uint32_t i = 0u; i < extra_cnt; i++) {
-        if (p->extra_colors[i].load_action == BS_CORE_LOAD_CLEAR ||
+        if ((p->extra_colors[i].load_action & 3u) == BS_CORE_LOAD_CLEAR ||
             e->pass_key.extra_ids[i].raw != ids->extra_ids[i].raw ||
             e->pass_key.extra_resolve_ids[i].raw != ids->extra_resolve_ids[i].raw ||
             e->pass_key.extra_resolve_mip_slice[i] != p->extra_colors[i].resolve_mip_slice ||
@@ -639,17 +738,20 @@ static void cmd_pass_emit_entry_barrier(bs_core_cmd_enc_t *e, int no_auto_barrie
     int cross_frame       = (ps_raw & 0x80000000u) != 0u;
     MTLStages after       = (MTLStages)(ps_raw & ~0x80000000u);
     MTLStages req_before  = (MTLStages)e->pending_before_stages;
+    MTL4VisibilityOptions vis = MTL4VisibilityOptionDevice | (MTL4VisibilityOptions)e->pending_vis_opts;
+    int has_alias         = ((vis & MTL4VisibilityOptionResourceAlias) != 0) ? 1 : 0;
     MTLStages forced_after = MTLStageBlit | MTLStageDispatch | MTLStageResourceState |
                              MTLStageAccelerationStructure | MTLStageMachineLearning;
-    if (after == 0 || (no_auto_barrier && !cross_frame && (after & forced_after) == 0 &&
-                       req_before == 0)) {
+    if (after == 0 || (!has_alias && no_auto_barrier && !cross_frame &&
+                       (after & forced_after) == 0 && req_before == 0)) {
         return;
     }
     MTLStages rmask    = core_cmd_enc_render_stages(e);
     MTLStages pre_mask = core_cmd_enc_pre_frag_stages(e);
     MTLStages before   = MTLStageFragment | (req_before & rmask);
     uint32_t bar_kind  = 1u;
-    if (((after & forced_after) != 0 &&
+    if (has_alias ||
+        ((after & forced_after) != 0 &&
          (!frag_only_barrier || cross_frame || e->pending_icb_encode ||
           (after & MTLStageResourceState) != 0)) ||
         (before & pre_mask) != 0) {
@@ -664,11 +766,12 @@ static void cmd_pass_emit_entry_barrier(bs_core_cmd_enc_t *e, int no_auto_barrie
     }
     [e->render_enc barrierAfterQueueStages:after
                               beforeStages:before
-                         visibilityOptions:MTL4VisibilityOptionDevice];
+                         visibilityOptions:vis];
     e->render_consumed_comp_blit |= (uint32_t)(after & (MTLStageDispatch | MTLStageBlit |
                                                         MTLStageAccelerationStructure));
     core_cmd_enc_pending_and_not(e, ps_raw);
     e->pending_before_stages = 0u;
+    e->pending_vis_opts      = 0u;
     e->pending_icb_encode    = 0u;
     e->last_written_tex_cnt  = 0u;
     e->last_written_stage    = 0u;
@@ -745,7 +848,7 @@ static void cmd_pass_init_open_encoder(bs_core_cmd_enc_t *e, const bs_core_pass_
     e->pass_had_clear = (c0_load_op == BS_CORE_LOAD_CLEAR || d_load_op == BS_CORE_LOAD_CLEAR ||
                          s_has_clear) ? 1u : 0u;
     for (uint32_t i = 0u; i < extra_cnt; i++) {
-        if (p->extra_colors[i].load_action == BS_CORE_LOAD_CLEAR) e->pass_had_clear = 1u;
+        if ((p->extra_colors[i].load_action & 3u) == BS_CORE_LOAD_CLEAR) e->pass_had_clear = 1u;
     }
 
     cmd_pass_record_key(e, p, ext, ids, extra_cnt, c0_lvl, c0_slc, d_lvl, d_slc,
@@ -808,6 +911,7 @@ void core_cmd_pass_begin(bs_core_cmd_enc_t *e, const bs_core_pass_desc_t *p,
 
     @autoreleasepool {
         core_cmd_enc_ensure_cmdbuf(e);
+        if (!e->cmdbuf_open) return;
         core_cmd_enc_close_encoders(e);
         uint32_t att_w = 0u, att_h = 0u;
         uint8_t sig_sc = 0u;
@@ -843,8 +947,11 @@ void core_cmd_pass_begin(bs_core_cmd_enc_t *e, const bs_core_pass_desc_t *p,
 
         cmd_pass_apply_ext_desc(e, ext, ids);
         cmd_pass_finalize_sig(e, ext, sig_sc);
-        id<MTL4RenderCommandEncoder> renc =
-            [e->cmd_bufs[e->cur_slot] renderCommandEncoderWithDescriptor:e->reusable_pass_desc];
+        MTL4RenderEncoderOptions enc_opts = cmd_pass_prepare_stitch_opts(e, p, ext, ids);
+        id<MTL4RenderCommandEncoder> renc = (enc_opts != MTL4RenderEncoderOptionNone)
+            ? [e->cmd_bufs[e->cur_slot] renderCommandEncoderWithDescriptor:e->reusable_pass_desc
+                                                                   options:enc_opts]
+            : [e->cmd_bufs[e->cur_slot] renderCommandEncoderWithDescriptor:e->reusable_pass_desc];
         core_cmd_enc_clear_pass_desc_refs(e);
         if (ext && (ext->sample_pos_count == 2u || ext->sample_pos_count == 4u ||
                     ext->sample_pos_count == 8u)) {
@@ -856,6 +963,8 @@ void core_cmd_pass_begin(bs_core_cmd_enc_t *e, const bs_core_pass_desc_t *p,
             e->rpd_ds_state_dirty      = 0u;
         }
         if (!renc) {
+            e->cb_stitch.ends_suspending = 0u;
+            e->pass_is_stitched          = 0u;
             bs_nibbler_fault(e->cmd->nibbler, "core.command", BS_NIB_LEVEL_ERROR,
                              "render_encoder_nil", __func__,
                              p->color_tex_slot, p->depth_tex_slot,
@@ -863,6 +972,7 @@ void core_cmd_pass_begin(bs_core_cmd_enc_t *e, const bs_core_pass_desc_t *p,
             if (e->profiler) bs_core_profiler_end_pass(e->profiler, e->cmd_bufs[e->cur_slot], 0u);
             return;
         }
+        e->pass_is_stitched = (enc_opts != MTL4RenderEncoderOptionNone) ? 1u : 0u;
         e->render_enc = [renc retain];
         cmd_pass_init_open_encoder(e, p, ext, ids, extra_cnt, c0_lvl, c0_slc, d_lvl, d_slc,
                                    c0_load_op, d_load_op, s_has_clear,

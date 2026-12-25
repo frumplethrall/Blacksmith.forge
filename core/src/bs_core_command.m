@@ -27,6 +27,7 @@ bs_core_cmd_t *core_cmd_create(id<MTLDevice> device, id<MTL4CommandQueue> queue,
     cmd->res            = res;
     cmd->shader         = shader;
     cmd->nibbler        = nibbler;
+    cmd->cfg_lock       = (bs_lock_t)BS_LOCK_INIT;
     cmd->tex_bind_epoch = 1u;
     if (cfg)  (void)bs_mem_copy(NULL, &cmd->cfg,  sizeof(cmd->cfg),  cfg,  sizeof(*cfg));
     if (dops) (void)bs_mem_copy(NULL, &cmd->dops, sizeof(cmd->dops), dops, sizeof(*dops));
@@ -49,6 +50,18 @@ bs_core_cmd_enc_t *core_cmd_primary_enc(const bs_core_cmd_t *cmd) {
 
 void core_cmd_bump_tex_epoch(bs_core_cmd_t *cmd) {
     if (cmd) (void)__atomic_fetch_add(&cmd->tex_bind_epoch, 1u, __ATOMIC_RELEASE);
+}
+
+void core_cmd_apply_temper_fence(bs_core_cmd_t *cmd, uint32_t cap_flags,
+                                 const bs_core_hw_scope_t *hw_scope) {
+    if (!cmd) return;
+    __atomic_store_n(&cmd->cfg.cap_flags, cap_flags, __ATOMIC_RELEASE);
+    if (hw_scope) {
+        bs_lock_lock(&cmd->cfg_lock);
+        (void)bs_mem_copy(NULL, &cmd->cfg.hw_scope, sizeof(cmd->cfg.hw_scope),
+                          hw_scope, sizeof(*hw_scope));
+        bs_lock_unlock(&cmd->cfg_lock);
+    }
 }
 
 void core_cmd_destroy(bs_core_cmd_t *cmd) {
@@ -129,6 +142,7 @@ static const bs_core_cmd_contract_v1_t kCoreCmdContractV1 = {
     .readback_texture             = core_cmd_readback_texture,
     .readback_buffer              = core_cmd_readback_buffer,
     .enc_profile_frame            = core_cmd_enc_profile_frame,
+    .enc_gen_mipmaps              = core_cmd_enc_gen_mipmaps,
 };
 
 const bs_core_cmd_contract_v1_t *bs_core_cmd_get_contract_v1(void) {
