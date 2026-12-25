@@ -46,6 +46,110 @@ static void tongs_nib_obs_cb(void *ctx, const bs_nibbler_event_t *ev) {
     }
 }
 
+typedef struct tongs_t10_arg {
+    bs_tongs_stream_t *s;
+    uint32_t           tid;
+    int                ok;
+    uint64_t           chk;
+} tongs_t10_arg_t;
+
+static void tongs_t10_worker(void *arg) {
+    tongs_t10_arg_t *a = (tongs_t10_arg_t *)arg;
+    int ok = 1;
+    uint64_t chk = 0ull;
+    for (uint32_t it = 0u; it < 25000u; it++) {
+        uint32_t k = it & 127u;
+        bs_tongs_pass_key_t hitk = { 0x1000ull + k, k * 131ull, 1u, k & 3u, 1u, 1u, 1u, { 0u } };
+        bs_tongs_pass_key_t missk = { 0x99999ull + k, 7ull, 1u, 0u, 1u, 1u, 1u, { 0u } };
+        uint32_t out_off = 0u, alloc_off = 0u;
+        int h = bs_tongs_stream_pass_cache_lookup(a->s, &hitk, &out_off);
+        int m = bs_tongs_stream_pass_cache_lookup(a->s, &missk, &out_off);
+        if (h != 1 || m != 0) ok = 0;
+        if (bs_tongs_stream_alloc(a->s, 32u, &alloc_off, NULL, NULL) != BS_TONGS_OK) ok = 0;
+        chk += out_off + alloc_off;
+    }
+    a->ok  = ok;
+    a->chk = chk;
+}
+
+static int run_t11_tongs_hardening(const bs_tongs_deps_t *deps, bs_tongs_t *tongs) {
+    int ok = 1;
+    /* 1. Writer without writer_begin fails cleanly even past 64 pushes */
+    bs_tongs_stream_t *su = bs_tongs_stream_create(tongs);
+    bs_tongs_entry_t e = { BS_TONGS_KIND_RAW_U64, 0u, 0ull, 7ull, 0u, 0u };
+    for (uint32_t i = 0u; i < 70u; i++) {
+        if (bs_tongs_stream_writer_push(su, &e) != BS_TONGS_ERR_INVALID) ok = 0;
+    }
+    if (bs_tongs_stream_writer_flush(su) != BS_TONGS_ERR_INVALID) ok = 0;
+    bs_tongs_stream_destroy(su);
+
+    /* 2. Deferred double-free rejected and never produces overlapping live offsets */
+    bs_tongs_cfg_t scfg = { 128u, 1024u, 256u, 2u };
+    bs_tongs_t *st = bs_tongs_create(deps, &scfg);
+    uint32_t oa = 0u, ob = 0u, oc = 0u, od = 0u;
+    if (!st || bs_tongs_alloc_static(st, 256u, &oa) != BS_TONGS_OK ||
+        bs_tongs_alloc_static(st, 256u, &ob) != BS_TONGS_OK ||
+        bs_tongs_free_static(st, ob, 256u, 5ull) != BS_TONGS_OK ||
+        bs_tongs_free_static(st, ob, 256u, 5ull) != BS_TONGS_ERR_INVALID ||
+        bs_tongs_free_static(st, ob, 256u, 0ull) != BS_TONGS_ERR_INVALID ||
+        bs_tongs_reclaim_static(st, 5ull) != 256u ||
+        bs_tongs_alloc_static(st, 256u, &oc) != BS_TONGS_OK ||
+        bs_tongs_alloc_static(st, 256u, &od) != BS_TONGS_OK || oc == od) {
+        ok = 0;
+    }
+
+    /* 3. Out-of-order destroy frees stream back to original host_mem; zero-cap stream_begin fails cleanly */
+    bs_tongs_stream_t *so = bs_tongs_stream_create(st);
+    if (!so || bs_tongs_stream_begin(so, 0u, 0u, 32u) != 0u ||
+        bs_tongs_stream_cap_bytes(so) != 0u) {
+        ok = 0;
+    }
+    bs_tongs_destroy(st, 0ull);
+    bs_tongs_stream_destroy(so);
+
+    /* 4. Layout wraparound, invalid kind, oversized size-table, and Core error translation */
+    bs_tongs_binding_decl_t wrap_d[2] = {
+        { BS_TONGS_DECL_RESOURCE, 2u, 0u },
+        { BS_TONGS_DECL_RESOURCE, UINT32_MAX, 0u },
+    };
+    bs_tongs_slot_out_t sl[2];
+    bs_tongs_layout_plan_t pl;
+    (void)bs_tongs_plan_layout(wrap_d, 2u, sl, &pl);
+    if (pl.fits_argbuf != 0u) ok = 0;
+    bs_tongs_binding_decl_t badk = { 99u, 1u, 0u };
+    (void)bs_tongs_plan_layout(&badk, 1u, sl, &pl);
+    if (pl.fits_argbuf != 0u) ok = 0;
+    bs_tongs_binding_decl_t bigsz = {
+        BS_TONGS_DECL_RESOURCE, BS_TONGS_MAX_SIZE_TBL_SLOTS + 1u, BS_TONGS_DECL_FLAG_NEEDS_SIZE_TABLE
+    };
+    (void)bs_tongs_plan_layout(&bigsz, 1u, sl, &pl);
+    if (pl.fits_argbuf != 0u) ok = 0;
+    if (bs_tongs_write_batch(tongs, (bs_buf_id){ 0xDEAD000100000001ull }, &e, 1u) != BS_TONGS_ERR_INVALID) {
+        ok = 0;
+    }
+
+    /* 5. Pass-cache in-place update works when full (128 entries) */
+    bs_tongs_stream_t *sc = bs_tongs_stream_create(tongs);
+    (void)bs_tongs_stream_begin(sc, 0u, 0u, 1u);
+    bs_tongs_stream_pass_cache_begin(sc);
+    for (uint32_t k = 0u; k < 128u; k++) {
+        bs_tongs_pass_key_t pk = { 0x5000ull + k, 0ull, 1u, 0u, 0u, 1u, 1u, { 0u } };
+        bs_tongs_stream_pass_cache_insert(sc, &pk, 64u + k * 16u);
+    }
+    bs_tongs_pass_key_t updk = { 0x5000ull + 7u, 0ull, 1u, 0u, 0u, 1u, 1u, { 0u } };
+    bs_tongs_stream_pass_cache_insert(sc, &updk, 9999u);
+    uint32_t got_off = 0u;
+    if (bs_tongs_stream_pass_cache_lookup(sc, &updk, &got_off) != 1 || got_off != 9999u) ok = 0;
+    bs_tongs_stream_destroy(sc);
+
+    if (!ok) {
+        fprintf(stderr, "[FAIL] T11_TONGS_HARDENING\n");
+        return 1;
+    }
+    printf("[PASS] T11_TONGS_HARDENING: writer bounds, deferred double-free, layout wrap, err translation & full-cache update exact\n");
+    return 0;
+}
+
 extern const uint8_t *test_bs_tongs_read_tbl_air_bytes(void);
 extern uint32_t       test_bs_tongs_read_tbl_air_len(void);
 
@@ -79,7 +183,8 @@ int main(void) {
     nd.cb_ctx       = &obs;
     bs_nibbler_t *nib = bs_nibbler_create(&nd);
 
-    bs_tongs_deps_t deps = { res, mvt, cmd, cvt, nib, NULL };
+    bs_mem_t *hm = bs_mem_host_ctx_create();
+    bs_tongs_deps_t deps = { res, mvt, cmd, cvt, nib, hm };
     bs_tongs_cfg_t  cfg  = { 128u, 1024u, 2048u, 3u };
     bs_tongs_t *tongs = bs_tongs_create(&deps, &cfg);
     if (!tongs) {
@@ -377,34 +482,32 @@ int main(void) {
                 if (!bst[i]) ok10 = 0;
                 else (void)bs_tongs_stream_begin(bst[i], 0u, i, 4u);
             }
-            typedef struct { bs_tongs_stream_t *s; uint32_t tid; uint64_t chk; } t10_arg_t;
-            t10_arg_t args[4];
+            tongs_t10_arg_t args[4];
             bs_os_thread_t *th[4] = { NULL, NULL, NULL, NULL };
             uint64_t t0 = bs_os_uptime_ns();
             for (uint32_t i = 0u; i < 4u; i++) {
-                args[i] = (t10_arg_t){ bst[i], i, 0ull };
+                args[i] = (tongs_t10_arg_t){ bst[i], i, 0, 0ull };
                 bs_tongs_stream_pass_cache_begin(bst[i]);
                 for (uint32_t k = 0u; k < 128u; k++) {
                     bs_tongs_pass_key_t pk = { 0x1000ull + k, k * 131ull, 1u, k & 3u, 1u, 1u, 1u, { 0u } };
                     bs_tongs_stream_pass_cache_insert(bst[i], &pk, 64u + k * 16u);
                 }
             }
-            /* Run 4 parallel streams hitting 128-entry pass cache + ring alloc */
+            /* Spawn 4 real worker threads hitting 128-entry pass cache + ring alloc concurrently */
             for (uint32_t i = 0u; i < 4u; i++) {
-                for (uint32_t it = 0u; it < 25000u; it++) {
-                    uint32_t k = it & 127u;
-                    bs_tongs_pass_key_t hitk = { 0x1000ull + k, k * 131ull, 1u, k & 3u, 1u, 1u, 1u, { 0u } };
-                    bs_tongs_pass_key_t missk = { 0x99999ull + k, 7ull, 1u, 0u, 1u, 1u, 1u, { 0u } };
-                    uint32_t out_off = 0u, alloc_off = 0u;
-                    int h = bs_tongs_stream_pass_cache_lookup(bst[i], &hitk, &out_off);
-                    int m = bs_tongs_stream_pass_cache_lookup(bst[i], &missk, &out_off);
-                    if (h != 1 || m != 0) ok10 = 0;
-                    if (bs_tongs_stream_alloc(bst[i], 32u, &alloc_off, NULL, NULL) != BS_TONGS_OK) ok10 = 0;
-                    args[i].chk += out_off + alloc_off;
-                }
+                th[i] = bs_os_thread_spawn(tongs_t10_worker, &args[i]);
+                if (!th[i]) ok10 = 0;
+            }
+            /* Poll stats concurrently while worker threads record */
+            for (uint32_t p = 0u; p < 64u; p++) {
+                bs_tongs_stats_t poll_st;
+                bs_tongs_get_stats(bt, &poll_st);
+            }
+            for (uint32_t i = 0u; i < 4u; i++) {
+                if (th[i]) bs_os_thread_join(th[i]);
+                if (!args[i].ok) ok10 = 0;
             }
             uint64_t dt_stream = bs_os_uptime_ns() - t0;
-            (void)th;
 
             bs_tongs_stats_t mid_st;
             bs_tongs_get_stats(bt, &mid_st);
@@ -449,7 +552,17 @@ int main(void) {
         }
     }
 
+    fails += run_t11_tongs_hardening(&deps, tongs);
+
     bs_tongs_destroy(tongs, 0ull);
+    bs_mem_host_stats_t hst;
+    bs_mem_host_get_stats(hm, &hst);
+    if (hst.host_bytes_live != 0ull) {
+        fprintf(stderr, "[FAIL] TONGS_HOST_MEM_LEAK: live_bytes=%llu\n",
+                (unsigned long long)hst.host_bytes_live);
+        fails++;
+    }
+    bs_mem_host_ctx_destroy(hm);
     bs_nibbler_destroy(nib);
     bs_core_destroy(core);
 
