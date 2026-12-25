@@ -47,6 +47,7 @@ struct core_res_mem {
     uintptr_t                uma_nocopy_ptr;
     uint64_t                 uma_gpu_base;
     const void              *uma_nocopy_res;
+    uint8_t                  uma_nocopy_ineligible;
     bs_lock_t                lanes_lock;
     core_res_staging_lane_t *lanes_head;
     core_res_staging_stats_t retired_stats;
@@ -73,6 +74,8 @@ struct core_res_staging_lane {
     uint16_t                   inline_gen[CORE_MEM_MAX_IN_FLIGHT];
     struct core_res_inline_ent inline_cache[CORE_MEM_MAX_IN_FLIGHT][CORE_MEM_INLINE_CACHE_SZ];
     struct core_res_buf_vec    slice_overflows[CORE_MEM_MAX_IN_FLIGHT];
+    struct core_res_buf_vec    uma_pins[CORE_MEM_MAX_IN_FLIGHT];
+    id<MTLBuffer>              uma_dst_pin;
     id<MTLBuffer>              ovf_cur_buf[CORE_MEM_MAX_IN_FLIGHT];
     uint8_t                   *ovf_cur_cpu[CORE_MEM_MAX_IN_FLIGHT];
     uint64_t                   ovf_cur_gpu[CORE_MEM_MAX_IN_FLIGHT];
@@ -126,12 +129,18 @@ static void mem_atomic_sub_sat(uint64_t *counter, uint64_t delta) {
                                         1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 }
 
-static uint32_t mem_align_up32(uint32_t v, uint32_t align) {
-    if (align <= 1u) return v;
-    uint32_t mask = align - 1u;
-    if ((align & mask) == 0u) return (v + mask) & ~mask;
-    uint32_t rem = v % align;
-    return rem ? (v + (align - rem)) : v;
+static int mem_align_up32_checked(uint32_t v, uint32_t align, uint32_t *out) {
+    uint64_t a = (align <= 1u) ? 1ull : (uint64_t)align;
+    uint64_t r = 0ull;
+    if ((a & (a - 1ull)) == 0ull) {
+        r = ((uint64_t)v + (a - 1ull)) & ~(a - 1ull);
+    } else {
+        uint64_t rem = (uint64_t)v % a;
+        r = rem ? ((uint64_t)v + (a - rem)) : (uint64_t)v;
+    }
+    if (r > (uint64_t)UINT32_MAX) return 0;
+    *out = (uint32_t)r;
+    return 1;
 }
 
 static int buf_vec_push(struct core_res_buf_vec *v, id<MTLBuffer> buf) {
@@ -171,6 +180,7 @@ void core_res_mem_destroy(bs_core_res_t *res, core_res_mem_t *m) {
         __atomic_store_n(&m->uma_nocopy_res, (const void *)NULL, __ATOMIC_RELAXED);
         __atomic_store_n(&m->uma_pool_base, (const uint8_t *)NULL, __ATOMIC_RELAXED);
         __atomic_store_n(&m->uma_pool_bytes, 0u, __ATOMIC_RELAXED);
+        m->uma_nocopy_ineligible = 0u;
         mem_uma_seq_end_locked(m, s0);
         bs_lock_unlock(&m->uma_lock);
         if (buf) {
@@ -237,6 +247,7 @@ void core_res_mem_vt_set_uma_pool(bs_core_res_t *res, const uint8_t *base, uint3
         __atomic_store_n(&m->uma_nocopy_res, (const void *)NULL, __ATOMIC_RELAXED);
         __atomic_store_n(&m->uma_pool_base, base, __ATOMIC_RELAXED);
         __atomic_store_n(&m->uma_pool_bytes, byte_len, __ATOMIC_RELAXED);
+        m->uma_nocopy_ineligible = 0u;
         mem_uma_seq_end_locked(m, s0);
     }
     bs_lock_unlock(&m->uma_lock);
@@ -285,30 +296,28 @@ const void *core_res_mem_vt_uma_ptr(const bs_core_res_t *res, uint32_t offset, u
     return NULL;
 }
 
-static int mem_ensure_uma_nocopy(bs_core_res_t *res, struct mem_uma_snap *out) {
+static id<MTLBuffer> NS_RETURNS_RETAINED mem_copy_uma_nocopy(bs_core_res_t *res,
+                                                             const uint8_t **out_base,
+                                                             uint32_t *out_bytes,
+                                                             uint64_t *out_gpu_base) {
+    *out_base     = NULL;
+    *out_bytes    = 0u;
+    *out_gpu_base = 0ull;
     core_res_mem_t *m = core_res_mem_sub(res);
     id<MTLDevice> dev = core_res_device(res);
-    if (!m || !dev) {
-        (void)bs_mem_zero(NULL, out, sizeof(*out));
-        return 0;
-    }
+    if (!m || !dev) return nil;
     const void *cur_res = core_resource_residency_token(res);
-    mem_uma_snap_read(m, out);
-    if (!out->base || out->bytes == 0u) return 0;
-    if (__builtin_expect(out->buf != nil && (!cur_res || out->res_tok == cur_res), 1)) {
-        return 1;
-    }
 
     bs_lock_lock(&m->uma_lock);
     const uint8_t *base = m->uma_pool_base;
     uint32_t byte_len   = m->uma_pool_bytes;
     if (!base || byte_len == 0u) {
         bs_lock_unlock(&m->uma_lock);
-        (void)bs_mem_zero(NULL, out, sizeof(*out));
-        return 0;
+        return nil;
     }
-    int need_res = 0;
-    if (!m->uma_nocopy_buf) {
+    *out_base  = base;
+    *out_bytes = byte_len;
+    if (!m->uma_nocopy_buf && !m->uma_nocopy_ineligible) {
         uintptr_t addr = (uintptr_t)base;
         if ((addr & 0x3FFFu) == 0u && (byte_len & 0x3FFFu) == 0u) {
             id<MTLBuffer> nb = [dev newBufferWithBytesNoCopy:(void *)base
@@ -316,30 +325,31 @@ static int mem_ensure_uma_nocopy(bs_core_res_t *res, struct mem_uma_snap *out) {
                                                      options:MTLResourceStorageModeShared
                                                  deallocator:nil];
             if (nb) {
+                if (cur_res) core_resource_add_residency(res, nb);
                 uint32_t s0 = mem_uma_seq_begin_locked(m);
                 m->uma_nocopy_buf = nb;
                 __atomic_store_n(&m->uma_nocopy_ptr, (uintptr_t)(void *)nb, __ATOMIC_RELAXED);
                 __atomic_store_n(&m->uma_gpu_base, (uint64_t)nb.gpuAddress, __ATOMIC_RELAXED);
+                __atomic_store_n(&m->uma_nocopy_res, cur_res, __ATOMIC_RELAXED);
                 mem_uma_seq_end_locked(m, s0);
+            } else {
+                m->uma_nocopy_ineligible = 1u;
             }
+        } else {
+            m->uma_nocopy_ineligible = 1u;
         }
     }
     id<MTLBuffer> buf = m->uma_nocopy_buf;
     if (buf && cur_res && m->uma_nocopy_res != cur_res) {
+        core_resource_add_residency(res, buf);
         uint32_t s0 = mem_uma_seq_begin_locked(m);
         __atomic_store_n(&m->uma_nocopy_res, cur_res, __ATOMIC_RELAXED);
         mem_uma_seq_end_locked(m, s0);
-        need_res = 1;
     }
-    out->base     = base;
-    out->bytes    = byte_len;
-    out->buf      = buf;
-    out->gpu_base = m->uma_gpu_base;
-    out->res_tok  = m->uma_nocopy_res;
+    id<MTLBuffer> ret = buf ? [buf retain] : nil;
+    *out_gpu_base     = ret ? m->uma_gpu_base : 0ull;
     bs_lock_unlock(&m->uma_lock);
-
-    if (need_res) core_resource_add_residency(res, buf);
-    return (buf != nil) ? 1 : 0;
+    return ret;
 }
 
 /* ============================================================================
@@ -442,6 +452,54 @@ static void lane_release_overflows(core_res_staging_lane_t *lane, uint32_t slice
     ovfs->count = 0u;
 }
 
+static void lane_retire_or_drop_uma(bs_core_res_t *res, id<MTLBuffer> buf,
+                                    int defer_if_inflight, int plus_one_serial) {
+    if (!res || !buf) return;
+    bs_core_sync_t *sync = core_res_sync(res);
+    const bs_core_sync_contract_v1_t *svt = bs_core_sync_get_contract_v1();
+    uint64_t sub_n  = (defer_if_inflight && sync) ? svt->submitted_serial(sync) : 0ull;
+    uint64_t done_n = (defer_if_inflight && sync) ? svt->done_serial(sync) : 0ull;
+    if (defer_if_inflight && (plus_one_serial || sub_n > done_n)) {
+        uint64_t rser = plus_one_serial ? (sub_n + 1ull) : sub_n;
+        core_resource_note_live_obj(res);
+        core_resource_retire_obj(res, buf, BS_CORE_SLOT_BUFFER, 0u, 0u, rser);
+    } else {
+        core_resource_remove_residency(res, buf);
+    }
+    [buf release];
+}
+
+static void lane_release_uma_pins(core_res_staging_lane_t *lane, uint32_t slice_idx,
+                                  int defer_if_inflight) {
+    if (!lane || slice_idx >= CORE_MEM_MAX_IN_FLIGHT) return;
+    struct core_res_buf_vec *pins = &lane->uma_pins[slice_idx];
+    for (uint32_t i = 0u; i < pins->count; i++) {
+        lane_retire_or_drop_uma(lane->res, pins->items[i], defer_if_inflight, 0);
+    }
+    pins->count = 0u;
+}
+
+static int lane_pin_uma_slice(core_res_staging_lane_t *lane, uint32_t slice_idx, id<MTLBuffer> buf) {
+    struct core_res_buf_vec *pins = &lane->uma_pins[slice_idx];
+    if (pins->count > 0u && pins->items[pins->count - 1u] == buf) return 1;
+    id<MTLBuffer> held = [buf retain];
+    core_resource_add_residency(lane->res, held);
+    if (!buf_vec_push(pins, held)) {
+        core_resource_remove_residency(lane->res, held);
+        [held release];
+        return 0;
+    }
+    return 1;
+}
+
+static void lane_pin_uma_dst(core_res_staging_lane_t *lane, id<MTLBuffer> buf) {
+    if (lane->uma_dst_pin == buf) return;
+    id<MTLBuffer> old = lane->uma_dst_pin;
+    core_resource_add_residency(lane->res, buf);
+    lane->uma_dst_pin = [buf retain];
+    if (old) lane_retire_or_drop_uma(lane->res, old, 1, 1);
+}
+
 void core_resource_mem_lane_destroy(core_res_staging_lane_t *lane) {
     if (!lane) return;
     core_res_mem_t *m = core_res_mem_sub(lane->res);
@@ -466,6 +524,14 @@ void core_resource_mem_lane_destroy(core_res_staging_lane_t *lane) {
             bs_mem_host_free(NULL, lane->slice_overflows[s].items);
             lane->slice_overflows[s].items = NULL;
             lane->slice_overflows[s].cap   = 0u;
+            lane_release_uma_pins(lane, s, 1);
+            bs_mem_host_free(NULL, lane->uma_pins[s].items);
+            lane->uma_pins[s].items = NULL;
+            lane->uma_pins[s].cap   = 0u;
+        }
+        if (lane->uma_dst_pin) {
+            lane_retire_or_drop_uma(lane->res, lane->uma_dst_pin, 1, 0);
+            lane->uma_dst_pin = nil;
         }
         if (lane->rb_buf) {
             core_resource_mem_free_mtl_buf(lane->res, lane->rb_buf, 1);
@@ -486,6 +552,7 @@ void core_resource_mem_lane_destroy(core_res_staging_lane_t *lane) {
 void core_resource_mem_lane_reset_slice(core_res_staging_lane_t *lane, uint32_t slice_idx) {
     if (!lane || slice_idx >= CORE_MEM_MAX_IN_FLIGHT) return;
     lane_release_overflows(lane, slice_idx, 0);
+    lane_release_uma_pins(lane, slice_idx, 0);
     lane->slice_off[slice_idx] = 0u;
     if (++lane->inline_gen[slice_idx] == 0u) {
         (void)bs_mem_zero(NULL, lane->inline_cache[slice_idx], sizeof(lane->inline_cache[slice_idx]));
@@ -500,8 +567,9 @@ int core_resource_mem_lane_alloc(core_res_staging_lane_t *lane, uint32_t slice_i
     if (!lane->res || !lane->ring_buf) return 0;
 
     uint32_t eff_align = (align > 0u) ? align : 16u;
-    uint32_t rel = mem_align_up32(lane->slice_off[slice_idx], eff_align);
-    if (__builtin_expect((uint64_t)rel + (uint64_t)bytes <= (uint64_t)lane->slice_bytes, 1)) {
+    uint32_t rel = 0u;
+    if (mem_align_up32_checked(lane->slice_off[slice_idx], eff_align, &rel) &&
+        __builtin_expect((uint64_t)rel + (uint64_t)bytes <= (uint64_t)lane->slice_bytes, 1)) {
         uint32_t abs_off = slice_idx * lane->slice_bytes + rel;
         lane->slice_off[slice_idx] = rel + bytes;
         mem_stat_inc(&lane->stats.ring_allocs);
@@ -511,8 +579,9 @@ int core_resource_mem_lane_alloc(core_res_staging_lane_t *lane, uint32_t slice_i
     }
 
     if (lane->ovf_cur_buf[slice_idx]) {
-        uint32_t orel = mem_align_up32(lane->ovf_cur_off[slice_idx], eff_align);
-        if ((uint64_t)orel + (uint64_t)bytes <= (uint64_t)lane->ovf_cur_cap[slice_idx]) {
+        uint32_t orel = 0u;
+        if (mem_align_up32_checked(lane->ovf_cur_off[slice_idx], eff_align, &orel) &&
+            (uint64_t)orel + (uint64_t)bytes <= (uint64_t)lane->ovf_cur_cap[slice_idx]) {
             lane->ovf_cur_off[slice_idx] = orel + bytes;
             mem_stat_inc(&lane->stats.ring_overflows);
             lane_slice_fill(out, lane->ovf_cur_buf[slice_idx],
@@ -522,8 +591,8 @@ int core_resource_mem_lane_alloc(core_res_staging_lane_t *lane, uint32_t slice_i
         }
     }
 
-    uint32_t alloc_sz = mem_align_up32(bytes, 16u);
-    if (alloc_sz < bytes) return 0;
+    uint32_t alloc_sz = 0u;
+    if (!mem_align_up32_checked(bytes, 16u, &alloc_sz)) return 0;
     uint32_t chunk_sz = (alloc_sz < CORE_MEM_OVF_MIN_CHUNK) ? CORE_MEM_OVF_MIN_CHUNK : alloc_sz;
     id<MTLBuffer> ov = core_resource_mem_alloc_mtl_buf(lane->res, (uint64_t)chunk_sz,
                                                        MTLResourceStorageModeShared, 1);
@@ -614,18 +683,23 @@ int core_resource_mem_lane_stage_upload(core_res_staging_lane_t *lane, uint32_t 
                                         const void *src, uint32_t bytes, uint32_t align,
                                         core_res_staging_slice_t *out) {
     if (!lane || !src || !out || slice_idx >= CORE_MEM_MAX_IN_FLIGHT || bytes == 0u) return 0;
-    struct mem_uma_snap snap;
-    if (mem_ensure_uma_nocopy(lane->res, &snap) &&
-        (const uint8_t *)src >= snap.base &&
-        (uint64_t)((const uint8_t *)src - snap.base) + (uint64_t)bytes <= (uint64_t)snap.bytes) {
-        uint32_t uma_off = (uint32_t)((const uint8_t *)src - snap.base);
-        if ((uma_off & 15u) == 0u) {
+    const uint8_t *base = NULL;
+    uint32_t pool_bytes = 0u;
+    uint64_t gpu_base   = 0ull;
+    id<MTLBuffer> ubuf  = mem_copy_uma_nocopy(lane->res, &base, &pool_bytes, &gpu_base);
+    if (ubuf && base &&
+        (const uint8_t *)src >= base &&
+        (uint64_t)((const uint8_t *)src - base) + (uint64_t)bytes <= (uint64_t)pool_bytes) {
+        uint32_t uma_off = (uint32_t)((const uint8_t *)src - base);
+        if ((uma_off & 15u) == 0u && lane_pin_uma_slice(lane, slice_idx, ubuf)) {
             mem_stat_inc(&lane->stats.uma_nocopy_blits);
-            lane_slice_fill(out, snap.buf, (uint8_t *)snap.base + uma_off,
-                            snap.gpu_base + (uint64_t)uma_off, uma_off, 1u, 0u);
+            lane_slice_fill(out, ubuf, (uint8_t *)base + uma_off,
+                            gpu_base + (uint64_t)uma_off, uma_off, 1u, 0u);
+            [ubuf release];
             return 1;
         }
     }
+    [ubuf release];
     return core_resource_mem_lane_stage_copy(lane, slice_idx, src, bytes, align, out);
 }
 
@@ -633,16 +707,23 @@ int core_resource_mem_lane_stage_uma_offset(core_res_staging_lane_t *lane, uint3
                                             uint32_t uma_offset, uint32_t bytes, uint32_t align,
                                             core_res_staging_slice_t *out) {
     if (!lane || !out || slice_idx >= CORE_MEM_MAX_IN_FLIGHT || bytes == 0u) return 0;
-    struct mem_uma_snap snap;
-    int has_nocopy = mem_ensure_uma_nocopy(lane->res, &snap);
-    if (!snap.base || (uint64_t)uma_offset + (uint64_t)bytes > (uint64_t)snap.bytes) return 0;
-    if (has_nocopy && (uma_offset & 15u) == 0u) {
+    const uint8_t *base = NULL;
+    uint32_t pool_bytes = 0u;
+    uint64_t gpu_base   = 0ull;
+    id<MTLBuffer> ubuf  = mem_copy_uma_nocopy(lane->res, &base, &pool_bytes, &gpu_base);
+    if (!base || (uint64_t)uma_offset + (uint64_t)bytes > (uint64_t)pool_bytes) {
+        [ubuf release];
+        return 0;
+    }
+    if (ubuf && (uma_offset & 15u) == 0u && lane_pin_uma_slice(lane, slice_idx, ubuf)) {
         mem_stat_inc(&lane->stats.uma_nocopy_blits);
-        lane_slice_fill(out, snap.buf, (uint8_t *)snap.base + uma_offset,
-                        snap.gpu_base + (uint64_t)uma_offset, uma_offset, 1u, 0u);
+        lane_slice_fill(out, ubuf, (uint8_t *)base + uma_offset,
+                        gpu_base + (uint64_t)uma_offset, uma_offset, 1u, 0u);
+        [ubuf release];
         return 1;
     }
-    return core_resource_mem_lane_stage_copy(lane, slice_idx, snap.base + uma_offset, bytes, align, out);
+    [ubuf release];
+    return core_resource_mem_lane_stage_copy(lane, slice_idx, base + uma_offset, bytes, align, out);
 }
 
 int core_resource_mem_lane_acquire_uma_dst(core_res_staging_lane_t *lane, uint32_t uma_offset,
@@ -650,14 +731,19 @@ int core_resource_mem_lane_acquire_uma_dst(core_res_staging_lane_t *lane, uint32
                                            core_res_staging_slice_t *out) {
     if (!lane || !out || bytes == 0u) return 0;
     if (min_align > 1u && (uma_offset & (min_align - 1u)) != 0u) return 0;
-    struct mem_uma_snap snap;
-    if (!mem_ensure_uma_nocopy(lane->res, &snap) ||
-        (uint64_t)uma_offset + (uint64_t)bytes > (uint64_t)snap.bytes) {
+    const uint8_t *base = NULL;
+    uint32_t pool_bytes = 0u;
+    uint64_t gpu_base   = 0ull;
+    id<MTLBuffer> ubuf  = mem_copy_uma_nocopy(lane->res, &base, &pool_bytes, &gpu_base);
+    if (!ubuf || !base || (uint64_t)uma_offset + (uint64_t)bytes > (uint64_t)pool_bytes) {
+        [ubuf release];
         return 0;
     }
+    lane_pin_uma_dst(lane, ubuf);
     mem_stat_inc(&lane->stats.uma_nocopy_rbs);
-    lane_slice_fill(out, snap.buf, (uint8_t *)snap.base + uma_offset,
-                    snap.gpu_base + (uint64_t)uma_offset, uma_offset, 1u, 0u);
+    lane_slice_fill(out, ubuf, (uint8_t *)base + uma_offset,
+                    gpu_base + (uint64_t)uma_offset, uma_offset, 1u, 0u);
+    [ubuf release];
     return 1;
 }
 

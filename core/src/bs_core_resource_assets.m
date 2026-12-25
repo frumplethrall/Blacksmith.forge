@@ -272,11 +272,14 @@ bs_tex_id core_res_assets_vt_create_tex(bs_core_res_t *res, const bs_core_textur
     if (!dev || !desc) return invalid;
     if (!assets_check_tex_bounds(res, desc, __func__)) return invalid;
 
+    bs_core_caps_t caps;
+    core_res_slots_get_caps(res, &caps);
     id<MTLTexture> tex = nil;
     int over_limit = 0;
     @autoreleasepool {
         MTLTextureDescriptor *td = core_resource_new_tex_desc(desc, 0, MTLStorageModePrivate,
-                                                              MTLHazardTrackingModeDefault, NULL);
+                                                              MTLHazardTrackingModeDefault,
+                                                              caps.hw_features, NULL);
         if (td) {
             uint64_t est = core_resource_tex_est_bytes(td);
             uint64_t max_single = assets_max_buf_bytes(res, dev);
@@ -373,7 +376,7 @@ bs_tex_id core_res_assets_vt_create_tex_iosurface(bs_core_res_t *res,
     id<MTLTexture> tex = nil;
     @autoreleasepool {
         MTLTextureDescriptor *td = core_resource_new_tex_desc(desc, 0, MTLStorageModeShared,
-                                                              MTLHazardTrackingModeDefault, NULL);
+                                                              MTLHazardTrackingModeDefault, 0u, NULL);
         if (td) {
             td.storageMode = MTLStorageModeShared;
             tex = [dev newTextureWithDescriptor:td iosurface:(IOSurfaceRef)iosurface_ref plane:0];

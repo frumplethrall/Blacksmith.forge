@@ -7,6 +7,7 @@
  */
 #include "bs_core_resource_internal.h"
 #include "bs_bellows_mem_ops.h"
+#include "bs_bellows_os.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -15,16 +16,22 @@
 #include <stdint.h>
 
 #define CORE_IO_SLOT_STRIPES 64u
+#define CORE_IO_MAX_INFLIGHT 64u
 
 struct core_io_file_slot {
     id<MTLIOFileHandle> obj;
     uint32_t            gen;
+    uint64_t            file_size;
 };
 
 struct core_res_io {
     id<MTLIOCommandQueue>  io_queue;
     id<MTLIOCommandBuffer> pending_cb;
-    id<MTLIOCommandBuffer> last_cb;
+    id<MTLIOCommandBuffer> inflight_cbs[CORE_IO_MAX_INFLIGHT];
+    uint64_t               inflight_seqs[CORE_IO_MAX_INFLIGHT];
+    uint32_t               inflight_cnt;
+    uint32_t               sticky_err_status;
+    int32_t                sticky_err_code;
     id<MTLSharedEvent>     io_ev;
     uint64_t               io_seq;
     bs_lock_t              io_lock;
@@ -32,8 +39,55 @@ struct core_res_io {
     core_slot_pool_t       files;
 };
 
+static void io_latch_cb_status_locked(core_res_io_t *io, id<MTLIOCommandBuffer> cb) {
+    if (!io || !cb) return;
+    MTLIOStatus st = cb.status;
+    if ((st == MTLIOStatusError || st == MTLIOStatusCancelled) && io->sticky_err_status == 0u) {
+        NSError *io_err       = cb.error;
+        io->sticky_err_status = (uint32_t)st;
+        io->sticky_err_code   = (int32_t)(io_err ? io_err.code : 0);
+    }
+}
+
+static void io_prune_completed_locked(core_res_io_t *io, uint64_t max_seq,
+                                      id<MTLIOCommandBuffer> *out_rel, uint32_t *out_cnt) {
+    uint32_t w = 0u;
+    for (uint32_t i = 0u; i < io->inflight_cnt; i++) {
+        id<MTLIOCommandBuffer> cb = io->inflight_cbs[i];
+        uint64_t seq              = io->inflight_seqs[i];
+        if ((max_seq > 0ull && seq <= max_seq) || cb.status != MTLIOStatusPending) {
+            io_latch_cb_status_locked(io, cb);
+            out_rel[(*out_cnt)++] = cb;
+        } else {
+            io->inflight_cbs[w]  = cb;
+            io->inflight_seqs[w] = seq;
+            w++;
+        }
+    }
+    io->inflight_cnt = w;
+}
+
+static void io_track_committed_locked(core_res_io_t *io, id<MTLIOCommandBuffer> cb, uint64_t seq,
+                                      id<MTLIOCommandBuffer> *out_rel, uint32_t *out_cnt) {
+    io_prune_completed_locked(io, 0ull, out_rel, out_cnt);
+    if (io->inflight_cnt >= CORE_IO_MAX_INFLIGHT) {
+        io_latch_cb_status_locked(io, io->inflight_cbs[0]);
+        out_rel[(*out_cnt)++] = io->inflight_cbs[0];
+        for (uint32_t i = 1u; i < io->inflight_cnt; i++) {
+            io->inflight_cbs[i - 1u]  = io->inflight_cbs[i];
+            io->inflight_seqs[i - 1u] = io->inflight_seqs[i];
+        }
+        io->inflight_cnt--;
+    }
+    io->inflight_cbs[io->inflight_cnt]  = cb; /* transfers +1 */
+    io->inflight_seqs[io->inflight_cnt] = seq;
+    io->inflight_cnt++;
+}
+
 static id<MTLIOFileHandle> NS_RETURNS_RETAINED io_copy_file(const core_res_io_t *io,
-                                                            bs_io_file_id file_id) {
+                                                            bs_io_file_id file_id,
+                                                            uint64_t *out_file_size) {
+    if (out_file_size) *out_file_size = 0ull;
     uint32_t slot = (uint32_t)(file_id.raw & 0xFFFFFFFFull);
     uint32_t gen  = (uint32_t)(file_id.raw >> 32);
     const struct core_io_file_slot *fe = (io && gen != 0u)
@@ -43,6 +97,7 @@ static id<MTLIOFileHandle> NS_RETURNS_RETAINED io_copy_file(const core_res_io_t 
     bs_lock_t *lk = (bs_lock_t *)&io->slot_locks[slot & (CORE_IO_SLOT_STRIPES - 1u)];
     bs_lock_lock(lk);
     id<MTLIOFileHandle> out = (fe->gen == gen && fe->obj) ? [fe->obj retain] : nil;
+    if (out && out_file_size) *out_file_size = fe->file_size;
     bs_lock_unlock(lk);
     return out;
 }
@@ -62,14 +117,19 @@ void core_res_io_destroy(bs_core_res_t *res, core_res_io_t *io) {
     if (!io) return;
     bs_core_sync_t *sync = core_res_sync(res);
     @autoreleasepool {
+        id<MTLIOCommandBuffer> drain_cbs[CORE_IO_MAX_INFLIGHT];
+        uint32_t drain_cnt = 0u;
         bs_lock_lock(&io->io_lock);
         id<MTLIOCommandBuffer> pend = io->pending_cb;
-        id<MTLIOCommandBuffer> last = io->last_cb;
         id<MTLSharedEvent> ev       = io->io_ev;
         uint64_t wait_seq           = io->io_seq;
-        io->pending_cb = nil;
-        io->last_cb    = nil;
-        io->io_ev      = nil;
+        for (uint32_t i = 0u; i < io->inflight_cnt; i++) {
+            drain_cbs[drain_cnt++] = io->inflight_cbs[i];
+            io->inflight_cbs[i]    = nil;
+        }
+        io->inflight_cnt = 0u;
+        io->pending_cb   = nil;
+        io->io_ev        = nil;
         bs_lock_unlock(&io->io_lock);
 
         if (pend) [pend tryCancel];
@@ -79,7 +139,7 @@ void core_res_io_destroy(bs_core_res_t *res, core_res_io_t *io) {
                                               wait_seq, 2000u, NULL);
         }
         [pend release];
-        [last release];
+        for (uint32_t i = 0u; i < drain_cnt; i++) [drain_cbs[i] release];
         [ev release];
         [io->io_queue release];
         io->io_queue = nil;
@@ -123,6 +183,9 @@ bs_io_file_id core_res_io_vt_open_file(bs_core_res_t *res, const char *path) {
     if (!fe) return invalid;
 
     id<MTLIOFileHandle> fh = nil;
+    uint64_t file_size = 0ull;
+    bs_os_stat_t st;
+    if (bs_os_stat(path, &st) == 0 && !st.is_dir) file_size = st.byte_size;
     @autoreleasepool {
         NSString *ns_path = [NSString stringWithUTF8String:path];
         if (ns_path) {
@@ -146,8 +209,9 @@ bs_io_file_id core_res_io_vt_open_file(bs_core_res_t *res, const char *path) {
     bs_lock_lock(lk);
     uint32_t gen = fe->gen + 1u;
     if (gen == 0u) gen = 1u;
-    fe->obj = fh; /* adopts +1 */
-    fe->gen = gen;
+    fe->obj       = fh; /* adopts +1 */
+    fe->gen       = gen;
+    fe->file_size = file_size;
     bs_lock_unlock(lk);
 
     core_resource_commit_install(res, BS_CORE_SLOT_IO_FILE, slot, gen, fh, nil, 0u);
@@ -186,9 +250,9 @@ static id<MTLIOCommandBuffer> NS_RETURNS_NOT_RETAINED io_ensure_pending_cb_locke
     if (!io->io_queue && dev) {
         MTLIOCommandQueueDescriptor *qd = [[MTLIOCommandQueueDescriptor alloc] init];
         if (qd) {
-            qd.type                  = MTLIOCommandQueueTypeConcurrent;
+            qd.type                  = MTLIOCommandQueueTypeSerial;
             qd.priority              = MTLIOPriorityHigh;
-            qd.maxCommandBufferCount = 64u;
+            qd.maxCommandBufferCount = CORE_IO_MAX_INFLIGHT;
             NSError *err = nil;
             io->io_queue = [dev newIOCommandQueueWithDescriptor:qd error:&err];
             [qd release];
@@ -216,10 +280,12 @@ int core_resource_io_load_buffer(bs_core_res_t *res, bs_io_file_id file_id, uint
                                  id<MTLBuffer> dst_buf, uint64_t dst_offset, uint64_t byte_size) {
     core_res_io_t *io = core_res_io_sub(res);
     if (!io || !dst_buf || byte_size == 0ull) return BS_CORE_ERR_INVALID;
-    id<MTLIOFileHandle> fh = io_copy_file(io, file_id);
+    uint64_t file_size = 0ull;
+    id<MTLIOFileHandle> fh = io_copy_file(io, file_id, &file_size);
     if (!fh) return BS_CORE_ERR_INVALID;
-    uint64_t dst_end = 0ull;
-    if (__builtin_add_overflow(dst_offset, byte_size, &dst_end) || dst_end > (uint64_t)dst_buf.length) {
+    uint64_t dst_end = 0ull, file_end = 0ull;
+    if (__builtin_add_overflow(dst_offset, byte_size, &dst_end) || dst_end > (uint64_t)dst_buf.length ||
+        __builtin_add_overflow(file_offset, byte_size, &file_end) || file_end > file_size) {
         [fh release];
         return BS_CORE_ERR_INVALID;
     }
@@ -248,10 +314,16 @@ int core_resource_io_load_texture(bs_core_res_t *res, bs_io_file_id file_id,
     if (!io || !desc || !dst_tex || desc->w == 0u || desc->h == 0u || desc->d == 0u) {
         return BS_CORE_ERR_INVALID;
     }
-    id<MTLIOFileHandle> fh = io_copy_file(io, file_id);
+    uint64_t file_size = 0ull;
+    id<MTLIOFileHandle> fh = io_copy_file(io, file_id, &file_size);
     if (!fh) return BS_CORE_ERR_INVALID;
-    if (desc->mip_level >= dst_tex.mipmapLevelCount ||
-        desc->slice >= core_resource_tex_slice_count(dst_tex, 0u)) {
+    if (desc->file_offset >= file_size) {
+        [fh release];
+        return BS_CORE_ERR_INVALID;
+    }
+    uint32_t max_slices = (dst_tex.textureType == MTLTextureType3D)
+                              ? 1u : core_resource_tex_slice_count(dst_tex, 0u);
+    if (desc->mip_level >= dst_tex.mipmapLevelCount || desc->slice >= max_slices) {
         [fh release];
         return BS_CORE_ERR_INVALID;
     }
@@ -307,7 +379,8 @@ int core_res_io_vt_commit_and_signal(bs_core_res_t *res, bs_event_id event_id, u
     }
 
     int rc = BS_CORE_OK;
-    id<MTLIOCommandBuffer> prev_last = nil;
+    id<MTLIOCommandBuffer> rel_cbs[CORE_IO_MAX_INFLIGHT];
+    uint32_t rel_cnt = 0u;
     @autoreleasepool {
         bs_lock_lock(&io->io_lock);
         id<MTLIOCommandBuffer> cb = io_ensure_pending_cb_locked(res, io);
@@ -321,13 +394,13 @@ int core_res_io_vt_commit_and_signal(bs_core_res_t *res, bs_event_id event_id, u
                 io->io_seq++;
                 [cb signalEvent:io->io_ev value:io->io_seq];
             }
-            prev_last      = io->last_cb;
-            io->last_cb    = io->pending_cb; /* transfers +1 */
+            id<MTLIOCommandBuffer> commit_cb = io->pending_cb;
             io->pending_cb = nil;
+            io_track_committed_locked(io, commit_cb, io->io_seq, rel_cbs, &rel_cnt);
             [cb commit];
         }
         bs_lock_unlock(&io->io_lock);
-        [prev_last release];
+        for (uint32_t i = 0u; i < rel_cnt; i++) [rel_cbs[i] release];
     }
     [raw_ev release];
     return rc;
@@ -339,10 +412,14 @@ int core_res_io_vt_wait_idle(bs_core_res_t *res, uint32_t timeout_ms) {
     bs_core_sync_t *sync = core_res_sync(res);
     if (!io || !dev) return BS_CORE_ERR_INVALID;
 
-    id<MTLIOCommandBuffer> cb        = nil;
-    id<MTLIOCommandBuffer> prev_last = nil;
-    id<MTLSharedEvent> ev            = nil;
-    uint64_t wait_seq                = 0ull;
+    id<MTLIOCommandBuffer> pre_rel[CORE_IO_MAX_INFLIGHT];
+    id<MTLIOCommandBuffer> post_rel[CORE_IO_MAX_INFLIGHT];
+    uint32_t pre_cnt = 0u, post_cnt = 0u;
+    id<MTLSharedEvent> ev = nil;
+    uint64_t wait_seq = 0ull;
+    int has_inflight = 0;
+    uint32_t early_err_st = 0u;
+    int32_t early_err_code = 0;
     int rc = BS_CORE_OK;
     @autoreleasepool {
         bs_lock_lock(&io->io_lock);
@@ -354,25 +431,35 @@ int core_res_io_vt_wait_idle(bs_core_res_t *res, uint32_t timeout_ms) {
                 io->io_seq++;
                 [pend signalEvent:io->io_ev value:io->io_seq];
             }
-            prev_last      = io->last_cb;
-            io->last_cb    = pend; /* transfers +1 */
             io->pending_cb = nil;
+            io_track_committed_locked(io, pend, io->io_seq, pre_rel, &pre_cnt);
             [pend commit];
-            cb = [pend retain];
-        } else if (io->last_cb) {
-            cb = [io->last_cb retain];
+        } else {
+            io_prune_completed_locked(io, 0ull, pre_rel, &pre_cnt);
         }
-        ev       = io->io_ev ? [io->io_ev retain] : nil;
-        wait_seq = io->io_seq;
+        has_inflight = (io->inflight_cnt > 0u) ? 1 : 0;
+        ev           = io->io_ev ? [io->io_ev retain] : nil;
+        wait_seq     = io->io_seq;
+        if (!has_inflight && io->sticky_err_status != 0u) {
+            early_err_st          = io->sticky_err_status;
+            early_err_code        = io->sticky_err_code;
+            io->sticky_err_status = 0u;
+            io->sticky_err_code   = 0;
+        }
         bs_lock_unlock(&io->io_lock);
-        [prev_last release];
+        for (uint32_t i = 0u; i < pre_cnt; i++) [pre_rel[i] release];
 
-        if (!cb) {
+        if (!has_inflight) {
             [ev release];
+            if (early_err_st != 0u) {
+                bs_nibbler_fault(core_res_nibbler(res), "core.resource", BS_NIB_LEVEL_ERROR,
+                                 "io_wait_status_err", __func__, early_err_st, 0u,
+                                 BS_NIB_FMT_I32, "err_code", (uint32_t)early_err_code);
+                return BS_CORE_ERR_DEVICE;
+            }
             return BS_CORE_OK;
         }
         if (!ev || wait_seq == 0ull) {
-            [cb release];
             [ev release];
             return BS_CORE_ERR_DEVICE;
         }
@@ -380,24 +467,23 @@ int core_res_io_vt_wait_idle(bs_core_res_t *res, uint32_t timeout_ms) {
                                          sync ? core_sync_event_listener(sync) : nil,
                                          wait_seq, timeout_ms, NULL);
         if (rc == BS_CORE_OK) {
-            MTLIOStatus st = cb.status;
-            id<MTLIOCommandBuffer> drop_last = nil;
+            uint32_t err_st = 0u;
+            int32_t err_code = 0;
             bs_lock_lock(&io->io_lock);
-            if (io->last_cb == cb) {
-                drop_last   = io->last_cb;
-                io->last_cb = nil;
-            }
+            io_prune_completed_locked(io, wait_seq, post_rel, &post_cnt);
+            err_st                = io->sticky_err_status;
+            err_code              = io->sticky_err_code;
+            io->sticky_err_status = 0u;
+            io->sticky_err_code   = 0;
             bs_lock_unlock(&io->io_lock);
-            [drop_last release];
-            if (st == MTLIOStatusError || st == MTLIOStatusCancelled) {
-                NSError *io_err = cb.error;
+            for (uint32_t i = 0u; i < post_cnt; i++) [post_rel[i] release];
+            if (err_st != 0u) {
                 bs_nibbler_fault(core_res_nibbler(res), "core.resource", BS_NIB_LEVEL_ERROR,
-                                 "io_wait_status_err", __func__, (uint32_t)st, 0u,
-                                 BS_NIB_FMT_I32, "err_code", (uint32_t)(io_err ? io_err.code : 0));
+                                 "io_wait_status_err", __func__, err_st, 0u,
+                                 BS_NIB_FMT_I32, "err_code", (uint32_t)err_code);
                 rc = BS_CORE_ERR_DEVICE;
             }
         }
-        [cb release];
         [ev release];
     }
     return rc;
@@ -410,8 +496,8 @@ int core_res_io_vt_load_buffer(bs_core_res_t *res, bs_io_file_id file_id, uint64
     }
     id<MTLBuffer> buf = core_resource_copy_buf(res, dst_buf);
     if (!buf) return BS_CORE_ERR_INVALID;
-    core_resource_buf_mark_written(res, dst_buf);
     int rc = core_resource_io_load_buffer(res, file_id, file_offset, buf, dst_offset, byte_size);
+    if (rc == BS_CORE_OK) core_resource_buf_mark_written(res, dst_buf);
     [buf release];
     return rc;
 }
@@ -423,8 +509,8 @@ int core_res_io_vt_load_texture(bs_core_res_t *res, bs_io_file_id file_id, bs_te
     }
     id<MTLTexture> tex = core_resource_copy_tex(res, dst_tex);
     if (!tex) return BS_CORE_ERR_INVALID;
-    core_resource_tex_mark_written(res, dst_tex);
     int rc = core_resource_io_load_texture(res, file_id, desc, tex);
+    if (rc == BS_CORE_OK) core_resource_tex_mark_written(res, dst_tex);
     [tex release];
     return rc;
 }

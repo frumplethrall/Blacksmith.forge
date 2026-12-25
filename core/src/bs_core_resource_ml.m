@@ -324,22 +324,20 @@ void core_res_ml_vt_destroy_tensor(bs_core_res_t *res, bs_tensor_id tid, uint64_
     if (!e) return;
 
     id<MTLTensor> obj = nil;
-    int freed = 0;
     bs_lock_t *lk = &ml->slot_locks[slot & (CORE_ML_SLOT_STRIPES - 1u)];
     bs_lock_lock(lk);
-    if (e->gen == gen) {
-        obj = e->obj;
+    if (e->gen == gen && e->obj) {
+        obj                 = e->obj;
         e->obj              = nil;
         e->gen              = ml_next_gen(gen);
         e->rank             = 0u;
         e->is_buffer_backed = 0u;
-        freed = 1;
     }
     bs_lock_unlock(lk);
-    if (freed) core_slot_pool_free(&ml->pool, slot);
     if (obj) {
         core_resource_retire_destroyed(res, BS_CORE_SLOT_TENSOR, slot, gen, obj, retire_serial);
         [obj release];
+        core_slot_pool_free(&ml->pool, slot);
     }
 }
 
@@ -376,7 +374,8 @@ static int ml_tensor_io(const bs_core_res_t *res, bs_tensor_id tid,
     uint32_t rank = 0u;
     int64_t dims[BS_CORE_TENSOR_MAX_RANK];
     id<MTLTensor> tensor = ml_lookup_with_dims(res, tid, &rank, dims);
-    if (!tensor || rank == 0u || rank > BS_CORE_TENSOR_MAX_RANK) {
+    if (!tensor || rank == 0u || rank > BS_CORE_TENSOR_MAX_RANK ||
+        tensor.storageMode == MTLStorageModePrivate) {
         [tensor release];
         return BS_CORE_ERR_INVALID;
     }

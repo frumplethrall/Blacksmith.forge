@@ -137,6 +137,7 @@ static const bs_core_memory_contract_v1_t kCoreMemoryContractV1 = {
     .get_budget_usage    = core_res_mem_vt_budget_usage,
     .heap_plan_lifetimes = core_res_heap_vt_plan_lifetimes,
     .fmt_strip_srgb      = core_resource_fmt_strip_srgb,
+    .heap_plan_intervals = core_res_heap_vt_plan_intervals,
 };
 
 static const bs_core_resource_contract_v1_t kCoreResourceContractV1 = {

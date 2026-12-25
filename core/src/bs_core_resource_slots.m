@@ -664,9 +664,9 @@ static void res_bindless_clear_unlocked(bs_core_res_t *res, uint32_t slot, uint3
     if (slot >= res->bindless_slot_cap || !res->bindless_owner_gen || !res->bindless_table_cpu) return;
     bs_lock_t *lk = &res->slot_locks[slot & (CORE_RES_SLOT_STRIPES - 1u)].lock;
     bs_lock_lock(lk);
-    if (res->bindless_owner_gen[slot] == gen) {
+    if (res->bindless_owner_gen[slot] <= gen) {
         res->bindless_table_cpu[slot]._impl = res->placeholder_tex_rid;
-        res->bindless_owner_gen[slot]       = 0u;
+        res->bindless_owner_gen[slot]       = (gen + 1u == 0u) ? 1u : (gen + 1u);
     }
     bs_lock_unlock(lk);
 }
@@ -787,7 +787,7 @@ static void res_retire_obj_sized(bs_core_res_t *res, id obj, uint32_t slot_kind,
         res->retire_ring[res->retire_tail & mask] = ent;
         res->retire_tail++;
     } else {
-        (void)res_retire_vec_push(&res->retire_ovf, &ent, NULL);
+        if (!res_retire_vec_push(&res->retire_ovf, &ent, NULL)) [ent.obj release];
     }
     uint32_t rem = (res->retire_tail - res->retire_head) + (uint32_t)res->retire_ovf.count;
     __atomic_store_n(&res->retire_pending_cnt, rem, __ATOMIC_RELEASE);
@@ -822,6 +822,21 @@ static void res_update_tex_high_water(bs_core_res_t *res, uint32_t slot) {
                                         1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
 }
 
+static void res_bindless_update(bs_core_res_t *res, uint32_t slot,
+                                uint32_t gen, id<MTLTexture> tex) {
+    if (!res || !tex || slot == 0u) return;
+    if (!__atomic_load_n(&res->bindless_active, __ATOMIC_ACQUIRE)) return;
+    if (slot >= res->bindless_slot_cap || !res->bindless_table_cpu || !res->bindless_owner_gen) return;
+    MTLResourceID rid = tex.gpuResourceID;
+    bs_lock_t *lk = &res->slot_locks[slot & (CORE_RES_SLOT_STRIPES - 1u)].lock;
+    bs_lock_lock(lk);
+    if (gen >= res->bindless_owner_gen[slot]) {
+        res->bindless_table_cpu[slot] = rid;
+        res->bindless_owner_gen[slot] = gen;
+    }
+    bs_lock_unlock(lk);
+}
+
 int core_res_activate_bindless_self(bs_core_res_t *res, uint32_t slot_count) {
     if (!res || !res->device || !res->placeholder_tex) return BS_CORE_ERR_INVALID;
     uint32_t min_cap = 1u << res->textures.base_shift;
@@ -850,19 +865,6 @@ int core_res_activate_bindless_self(bs_core_res_t *res, uint32_t slot_count) {
         }
         MTLResourceID ph = res->placeholder_tex.gpuResourceID;
         for (uint32_t i = 0u; i < cap; i++) tbl[i] = ph;
-        uint32_t tex_hw = core_slot_pool_high_water(&res->textures);
-        for (uint32_t i = 1u; i < tex_hw; i++) {
-            bs_lock_t *lk = &res->slot_locks[i & (CORE_RES_SLOT_STRIPES - 1u)].lock;
-            bs_lock_lock(lk);
-            const struct res_slot_entry *e =
-                (const struct res_slot_entry *)core_slot_pool_at(&res->textures, i);
-            if (e && e->obj != nil && e->gpu_id != 0ull &&
-                e->bindless_slot > 0u && e->bindless_slot < cap) {
-                tbl[e->bindless_slot]._impl = e->gpu_id;
-                ogen[e->bindless_slot]      = e->bindless_gen;
-            }
-            bs_lock_unlock(lk);
-        }
         bs_lock_lock(&res->residency_lock);
         if (res->bindless_active) {
             uint32_t cur_cap = res->bindless_slot_cap;
@@ -879,23 +881,20 @@ int core_res_activate_bindless_self(bs_core_res_t *res, uint32_t slot_count) {
         res_add_root_locked(res, buf);
         __atomic_store_n(&res->bindless_active, 1, __ATOMIC_RELEASE);
         bs_lock_unlock(&res->residency_lock);
+        uint32_t tex_hw = core_slot_pool_high_water(&res->textures);
+        for (uint32_t i = 1u; i < tex_hw; i++) {
+            bs_lock_t *lk = &res->slot_locks[i & (CORE_RES_SLOT_STRIPES - 1u)].lock;
+            bs_lock_lock(lk);
+            const struct res_slot_entry *e =
+                (const struct res_slot_entry *)core_slot_pool_at(&res->textures, i);
+            uint32_t bslot = (e && e->obj && e->bindless_slot < cap) ? e->bindless_slot : 0u;
+            uint32_t bgen  = bslot ? e->bindless_gen : 0u;
+            id<MTLTexture> t = bslot ? [(id<MTLTexture>)e->obj retain] : nil;
+            bs_lock_unlock(lk);
+            if (t) { res_bindless_update(res, bslot, bgen, t); [t release]; }
+        }
     }
     return BS_CORE_OK;
-}
-
-static void res_bindless_update(bs_core_res_t *res, uint32_t slot,
-                                uint32_t gen, id<MTLTexture> tex) {
-    if (!res || !tex || slot == 0u) return;
-    if (!__atomic_load_n(&res->bindless_active, __ATOMIC_ACQUIRE)) return;
-    if (slot >= res->bindless_slot_cap || !res->bindless_table_cpu || !res->bindless_owner_gen) return;
-    MTLResourceID rid = tex.gpuResourceID;
-    bs_lock_t *lk = &res->slot_locks[slot & (CORE_RES_SLOT_STRIPES - 1u)].lock;
-    bs_lock_lock(lk);
-    if (gen >= res->bindless_owner_gen[slot]) {
-        res->bindless_table_cpu[slot] = rid;
-        res->bindless_owner_gen[slot] = gen;
-    }
-    bs_lock_unlock(lk);
 }
 
 int core_resource_prepare_obj(bs_core_res_t *res, uint32_t slot_kind, id new_obj) {
@@ -1369,11 +1368,13 @@ int core_resource_tex_try_claim_probe(bs_core_res_t *res, bs_tex_id tex_id) {
     bs_lock_lock(lk);
     id<MTLTexture> tex = (e->gen == gen) ? (id<MTLTexture>)e->obj : nil;
     uint8_t rf = __atomic_load_n(&e->res_flags, __ATOMIC_RELAXED);
+    id<MTLHeap> heap = tex ? tex.heap : nil;
+    int is_aliased_heap = (heap != nil && (heap.type == MTLHeapTypePlacement || [tex isAliasable])) ? 1 : 0;
     int ok = (tex != nil && (rf & kWant) == kWant &&
-              (rf & BS_CORE_RF_MEMORYLESS) == 0u &&
+              (rf & BS_CORE_RF_MEMORYLESS) == 0u && !is_aliased_heap &&
               tex.sampleCount == 1u && tex.textureType != MTLTextureTypeTextureBuffer &&
               (tex.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0u);
-    if (ok) {
+    if (ok || is_aliased_heap) {
         __atomic_fetch_and(&e->res_flags, (uint8_t)~BS_CORE_RF_PROBE_DIRTY, __ATOMIC_RELAXED);
     }
     bs_lock_unlock(lk);

@@ -335,6 +335,26 @@ static void fmt_configure_tex_type(MTLTextureDescriptor *td, uint32_t sample_cou
     td.textureType = MTLTextureType2D;
 }
 
+static constexpr MTLPixelFormat kCoreLossyFormats[] = {
+    MTLPixelFormatR8Unorm,
+    MTLPixelFormatRG8Unorm,
+    MTLPixelFormatRGBA8Unorm,
+    MTLPixelFormatRGBA8Unorm_sRGB,
+    MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatBGRA8Unorm_sRGB,
+    MTLPixelFormatR16Float,
+    MTLPixelFormatRG16Float,
+    MTLPixelFormatRGBA16Float,
+};
+
+int core_resource_fmt_supports_lossy(MTLPixelFormat fmt) {
+    size_t n = sizeof(kCoreLossyFormats) / sizeof(kCoreLossyFormats[0]);
+    for (size_t i = 0u; i < n; i++) {
+        if (kCoreLossyFormats[i] == fmt) return 1;
+    }
+    return 0;
+}
+
 static void fmt_configure_tex_storage(MTLTextureDescriptor *td,
                                       const bs_core_texture_desc_t *desc,
                                       int override_storage,
@@ -355,7 +375,7 @@ static void fmt_configure_tex_storage(MTLTextureDescriptor *td,
     int want_memoryless = (can_memoryless && (desc->usage_flags & 32u) != 0u &&
                            (desc->usage_flags & 2u) != 0u && !is_int_msaa);
     int want_shared     = (!is_depth && desc->sample_count <= 1u && !want_memoryless &&
-                           ((desc->usage_flags & 2u) != 0u) && ((desc->usage_flags & 8u) != 0u));
+                           ((desc->usage_flags & 8u) != 0u));
     td.storageMode = want_memoryless ? MTLStorageModeMemoryless
                    : want_shared     ? MTLStorageModeShared : MTLStorageModePrivate;
     if (out_is_memoryless) *out_is_memoryless = want_memoryless;
@@ -366,6 +386,7 @@ MTLTextureDescriptor * NS_RETURNS_RETAINED core_resource_new_tex_desc(
     int override_storage,
     MTLStorageMode forced_storage,
     MTLHazardTrackingMode hazard_mode,
+    uint32_t hw_features,
     int *out_is_memoryless) {
     if (out_is_memoryless) *out_is_memoryless = 0;
     if (!desc || core_resource_fmt_is_rgb_texbuf_only((MTLPixelFormat)desc->pixel_format)) return nil;
@@ -392,6 +413,16 @@ MTLTextureDescriptor * NS_RETURNS_RETAINED core_resource_new_tex_desc(
     }
     if (desc->sample_count > 1u && core_resource_fmt_is_integer(td.pixelFormat)) {
         td.usage |= MTLTextureUsageShaderRead;
+    }
+    if ((desc->usage_flags & BS_CORE_TEX_USAGE_LOSSY) != 0u &&
+        (hw_features & BS_CORE_HW_FEAT_LOSSY_COMPRESSION) != 0u &&
+        td.storageMode == MTLStorageModePrivate &&
+        td.allowGPUOptimizedContents == YES &&
+        (td.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | MTLTextureUsageShaderAtomic)) == 0 &&
+        td.textureType != MTLTextureType1D && td.textureType != MTLTextureType1DArray &&
+        td.textureType != MTLTextureTypeTextureBuffer &&
+        core_resource_fmt_supports_lossy(td.pixelFormat)) {
+        td.compressionType = MTLTextureCompressionTypeLossy;
     }
     return td;
 }
@@ -516,7 +547,7 @@ static constexpr core_apple_family_profile_t kCoreAppleProfiles[11] = {
 static uint32_t core_probe_hw_features(id<MTLDevice> dev, uint32_t family) {
     uint32_t hf = (family >= 4u) ? BS_CORE_HW_FEAT_IMAGEBLOCKS : 0u;
     if (family >= 7u)                               hf |= BS_CORE_HW_FEAT_ALPHA0_BORDER_ERRATA | BS_CORE_HW_FEAT_ATOMIC_FLOAT;
-    if (family >= 8u)                               hf |= BS_CORE_HW_FEAT_ATOMIC_U64_MINMAX;
+    if (family >= 8u)                               hf |= BS_CORE_HW_FEAT_ATOMIC_U64_MINMAX | BS_CORE_HW_FEAT_LOSSY_COMPRESSION;
     if ([dev supports32BitFloatFiltering])          hf |= BS_CORE_HW_FEAT_32BIT_FLOAT_FILTER;
     if ([dev supports32BitMSAA])                    hf |= BS_CORE_HW_FEAT_32BIT_MSAA;
     if ([dev supportsBCTextureCompression])         hf |= BS_CORE_HW_FEAT_BC_COMPRESSION;
@@ -632,6 +663,7 @@ static constexpr core_temper_fence_map_t kCoreTemperFenceMap[] = {
     { BS_TEMPER_FEAT_ATOMIC_FLOAT,        BS_CORE_HW_FEAT_ATOMIC_FLOAT,         1u },
     { BS_TEMPER_FEAT_ATOMIC_U64_MINMAX,   BS_CORE_HW_FEAT_ATOMIC_U64_MINMAX,    1u },
     { BS_TEMPER_FEAT_ALPHA0_BORDER_ERRATA,BS_CORE_HW_FEAT_ALPHA0_BORDER_ERRATA, 1u },
+    { BS_TEMPER_FEAT_LOSSY_COMPRESSION,   BS_CORE_HW_FEAT_LOSSY_COMPRESSION,    1u },
 };
 
 void core_resource_clamp_caps_for_temper(bs_core_caps_t *caps, const bs_temper_profile_t *p) {

@@ -1071,6 +1071,8 @@ int main(void) {
         tc.cv->enc_begin(enc); tc.cv->enc_end(enc); core_test_commit_wait(&tc, enc, 18ull);
         tc.rv->get_health(tc.res, &h1);
         assert(h1.residency_commits == h0.residency_commits);
+        bs_core_heap_stats_t hs_mid = { 0 };
+        assert(tc.mv->heap_stats(tc.res, hid, &hs_mid) == BS_CORE_OK && hs_mid.live_resources == 1u);
 
         tc.mv->destroy_tex(tc.res, htex, 0ull);
         tc.mv->reap_retired(tc.res, 18ull);
@@ -1092,6 +1094,78 @@ int main(void) {
         tc.rv->get_health(tc.res, &h1);
         assert(h1.objects_retired >= h0.objects_retired + 2ull);
         printf("PASS view residency invariance & sampler/DS deferred retirement\n");
+    }
+
+    /* 11. Kind 2 core_resource safety: interval non-POT align, ML tensor double-free/private IO,
+     *     IO multi-batch error propagation & UMA pool swap while staging */
+    {
+        bs_core_heap_interval_t bad_iv = { .byte_size = 4096ull, .align = 3000ull,
+                                           .first_pass = 0u, .last_pass = 0u };
+        uint64_t bad_off = 0ull, bad_tot = 0ull;
+        assert(tc.mv->heap_plan_intervals(&bad_iv, 1u, &bad_off, NULL, &bad_tot, NULL) == BS_CORE_ERR_INVALID);
+
+        bs_core_caps_t caps;
+        bs_core_get_caps(tc.core, &caps);
+        if (caps.flags & BS_CORE_CAP_TENSOR) {
+            bs_core_tensor_desc_t td;
+            bs_mem_zero(NULL, &td, sizeof(td));
+            td.data_type = BS_CORE_TENSOR_DTYPE_FLOAT32;
+            td.rank = 1u; td.dims[0] = 4;
+            td.usage_flags = BS_CORE_TENSOR_USAGE_COMPUTE;
+            bs_tensor_id t1 = tc.rv->create_tensor(tc.res, &td, (bs_buf_id){ 0ull });
+            assert(BS_TENSOR_ID_IS_VALID(t1));
+            uint32_t s1 = (uint32_t)(t1.raw & 0xFFFFFFFFull);
+            uint32_t g1 = (uint32_t)(t1.raw >> 32);
+            tc.rv->destroy_tensor(tc.res, t1, 0ull);
+            bs_tensor_id dead_bumped = { ((uint64_t)(g1 + 1u) << 32) | (uint64_t)s1 };
+            tc.rv->destroy_tensor(tc.res, dead_bumped, 0ull);
+            bs_tensor_id t2 = tc.rv->create_tensor(tc.res, &td, (bs_buf_id){ 0ull });
+            bs_tensor_id t3 = tc.rv->create_tensor(tc.res, &td, (bs_buf_id){ 0ull });
+            assert(BS_TENSOR_ID_IS_VALID(t2) && BS_TENSOR_ID_IS_VALID(t3));
+            assert((uint32_t)(t2.raw & 0xFFFFFFFFull) != (uint32_t)(t3.raw & 0xFFFFFFFFull));
+            tc.rv->destroy_tensor(tc.res, t2, 0ull);
+            tc.rv->destroy_tensor(tc.res, t3, 0ull);
+
+            td.storage_mode = BS_CORE_HEAP_STORAGE_PRIVATE;
+            bs_tensor_id tp = tc.rv->create_tensor(tc.res, &td, (bs_buf_id){ 0ull });
+            assert(BS_TENSOR_ID_IS_VALID(tp));
+            float vals[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+            assert(tc.rv->tensor_write(tc.res, tp, vals, NULL) == BS_CORE_ERR_INVALID);
+            assert(tc.rv->tensor_read(tc.res, tp, vals, NULL) == BS_CORE_ERR_INVALID);
+            tc.rv->destroy_tensor(tc.res, tp, 0ull);
+        }
+
+        char io_path[256];
+        snprintf(io_path, sizeof(io_path), "/tmp/bs_test_io_ord_%d.bin", (int)getpid());
+        const uint32_t kBigBytes = 2u * 1024u * 1024u;
+        uint8_t *io_src = (uint8_t *)bs_mem_host_alloc(NULL, kBigBytes, 16u);
+        assert(io_src != NULL);
+        for (uint32_t i = 0u; i < kBigBytes; i++) io_src[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+        FILE *f = fopen(io_path, "wb");
+        assert(f != NULL);
+        assert(fwrite(io_src, 1u, kBigBytes, f) == kBigBytes);
+        fclose(f);
+        bs_io_file_id fid = tc.rv->io_open_file(tc.res, io_path);
+        assert(BS_IO_FILE_ID_IS_VALID(fid));
+        core_test_buf_t ib1, ib2;
+        assert(core_test_buf_create(&tc, kBigBytes, NULL, 0u, &ib1));
+        assert(core_test_buf_create(&tc, 64u, NULL, 0u, &ib2));
+        /* OOB file offset rejected cleanly before Metal encode (no debug-layer abort) */
+        assert(tc.rv->io_load_buffer(tc.res, fid, (uint64_t)kBigBytes, ib2.buf_id, 0ull, 64ull) == BS_CORE_ERR_INVALID);
+        /* Multi-batch serial ordering: 2 MiB batch 1 + 64B batch 2 both bit-exact after wait_idle */
+        assert(tc.rv->io_load_buffer(tc.res, fid, 0ull, ib1.buf_id, 0ull, (uint64_t)kBigBytes) == BS_CORE_OK);
+        assert(tc.rv->io_commit_and_signal(tc.res, (bs_event_id){ 0ull }, 0ull) == BS_CORE_OK);
+        assert(tc.rv->io_load_buffer(tc.res, fid, 0ull, ib2.buf_id, 0ull, 64ull) == BS_CORE_OK);
+        assert(tc.rv->io_commit_and_signal(tc.res, (bs_event_id){ 0ull }, 0ull) == BS_CORE_OK);
+        assert(tc.rv->io_wait_idle(tc.res, 5000u) == BS_CORE_OK);
+        assert(bs_mem_cmp(ib1.cpu, io_src, kBigBytes) == 0);
+        assert(bs_mem_cmp(ib2.cpu, io_src, 64u) == 0);
+        core_test_buf_destroy(&tc, &ib2, 0ull);
+        core_test_buf_destroy(&tc, &ib1, 0ull);
+        tc.rv->io_destroy_file(tc.res, fid, 0ull);
+        bs_mem_host_free(NULL, io_src);
+        unlink(io_path);
+        printf("PASS Kind 2 core_resource safety (heap view, align, ML tensor, IO serial/bounds)\n");
     }
 
     if (test_gpu_reap_and_shared_import(&tc) != 0) return 1;

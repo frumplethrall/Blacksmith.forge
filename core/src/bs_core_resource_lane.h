@@ -121,7 +121,9 @@ MTLTextureDescriptor * NS_RETURNS_RETAINED core_resource_new_tex_desc(
     int override_storage,
     MTLStorageMode forced_storage,
     MTLHazardTrackingMode hazard_mode,
+    uint32_t hw_features,
     int *out_is_memoryless);
+int      core_resource_fmt_supports_lossy(MTLPixelFormat fmt);
 uint32_t core_resource_tex_slice_count(id<MTLTexture> tex, uint32_t mip);
 uint64_t core_resource_tex_est_bytes(MTLTextureDescriptor *td);
 uint8_t  core_resource_map_mtl_fmt_dtype(MTLPixelFormat fmt);

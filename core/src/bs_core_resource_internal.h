@@ -93,6 +93,10 @@ int              core_res_heap_vt_make_tex_aliasable(const bs_core_res_t *res, b
 int              core_res_heap_vt_plan_lifetimes(const bs_polish_pfx_heap_req_t *reqs,
                                                  uint32_t count,
                                                  bs_polish_pfx_heap_plan_t *out_plan);
+int              core_res_heap_vt_plan_intervals(const bs_core_heap_interval_t *reqs,
+                                                 uint32_t count, uint64_t *out_offsets,
+                                                 uint8_t *out_aliases, uint64_t *out_total_bytes,
+                                                 uint32_t *out_aliased_count);
 uint32_t         core_resource_fmt_strip_srgb(uint32_t mtl_fmt);
 int              core_res_heap_vt_query_sparse_tile(const bs_core_res_t *res, uint32_t pixel_format,
                                                     uint32_t sample_count, uint32_t sparse_page_size,

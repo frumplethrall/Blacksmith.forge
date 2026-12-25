@@ -274,11 +274,15 @@ static int oa_alloc(struct bs_offset_alloc *a, uint64_t size_bytes, uint64_t ali
     if (!a || !a->nodes || size_bytes == 0ull || !out) return BS_CORE_ERR_INVALID;
     if (align_bytes == 0ull) align_bytes = 1ull;
     if ((align_bytes & (align_bytes - 1ull)) != 0ull) return BS_CORE_ERR_INVALID;
-    uint64_t unit_sz  = 1ull << a->unit_shift;
-    uint64_t size_u64 = (size_bytes + unit_sz - 1ull) >> a->unit_shift;
+    uint64_t unit_sz = 1ull << a->unit_shift;
+    uint64_t rounded = 0ull;
+    if (__builtin_add_overflow(size_bytes, unit_sz - 1ull, &rounded)) return BS_CORE_ERR_INVALID;
+    uint64_t size_u64 = rounded >> a->unit_shift;
     if (size_u64 == 0ull || size_u64 > (uint64_t)a->total_units) return BS_CORE_ERR_INVALID;
-    uint32_t size_u  = (uint32_t)size_u64;
-    uint32_t align_u = (align_bytes > unit_sz) ? (uint32_t)(align_bytes >> a->unit_shift) : 1u;
+    uint32_t size_u = (uint32_t)size_u64;
+    uint64_t align_u64 = (align_bytes > unit_sz) ? (align_bytes >> a->unit_shift) : 1ull;
+    if (align_u64 == 0ull || align_u64 > (uint64_t)a->total_units) return BS_CORE_ERR_INVALID;
+    uint32_t align_u = (uint32_t)align_u64;
     if (a->free_node_top < 2u) return BS_CORE_ERR_DEVICE;
 
     uint32_t picked = oa_pick_node(a, size_u, align_u);
@@ -405,6 +409,16 @@ void core_res_heap_on_removed(void *user_ctx, id obj) {
     core_res_heap_t *hm = core_res_heap_sub(res);
     if (!hm || !obj) return;
     if (![obj conformsToProtocol:@protocol(MTLResource)]) return;
+    if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+        id<MTLTexture> t = (id<MTLTexture>)obj;
+        if (t.parentTexture != nil || t.buffer != nil) return;
+    }
+    if (@available(macOS 26.0, *)) {
+        if ([obj conformsToProtocol:@protocol(MTLTensor)] &&
+            [(id<MTLTensor>)obj buffer] != nil) {
+            return;
+        }
+    }
     id<MTLHeap> target = [(id<MTLResource>)obj heap];
     if (!target) return;
     uint32_t hw = core_slot_pool_high_water(&hm->heaps);
@@ -626,9 +640,12 @@ int core_res_heap_vt_tex_sa(const bs_core_res_t *res, const bs_core_texture_desc
     if (!dev || !desc || desc->width == 0u || desc->height == 0u || !out_sa) {
         return BS_CORE_ERR_INVALID;
     }
+    bs_core_caps_t caps;
+    core_res_slots_get_caps(res, &caps);
     MTLStorageMode sm = (storage_mode == BS_CORE_HEAP_STORAGE_SHARED)
         ? MTLStorageModeShared : MTLStorageModePrivate;
-    MTLTextureDescriptor *td = core_resource_new_tex_desc(desc, 1, sm, MTLHazardTrackingModeUntracked, NULL);
+    MTLTextureDescriptor *td = core_resource_new_tex_desc(desc, 1, sm, MTLHazardTrackingModeUntracked,
+                                                          caps.hw_features, NULL);
     if (!td) return BS_CORE_ERR_INVALID;
     MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:td];
     [td release];
@@ -706,11 +723,14 @@ static id<MTLTexture> NS_RETURNS_RETAINED heap_new_tex_on_heap(bs_core_res_t *re
     uint32_t htype = 0u, smode = 0u;
     id<MTLHeap> heap = heap_copy_with_props(res, heap_id, &htype, &smode);
     if (!heap) return nil;
+    bs_core_caps_t caps;
+    core_res_slots_get_caps(res, &caps);
     id<MTLTexture> tex = nil;
     @autoreleasepool {
         MTLStorageMode sm = (smode == BS_CORE_HEAP_STORAGE_SHARED)
             ? MTLStorageModeShared : MTLStorageModePrivate;
-        MTLTextureDescriptor *td = core_resource_new_tex_desc(desc, 1, sm, MTLHazardTrackingModeUntracked, NULL);
+        MTLTextureDescriptor *td = core_resource_new_tex_desc(desc, 1, sm, MTLHazardTrackingModeUntracked,
+                                                              caps.hw_features, NULL);
         if (td) {
             if (htype == BS_CORE_HEAP_TYPE_AUTOMATIC) {
                 tex = [heap newTextureWithDescriptor:td];
@@ -777,12 +797,15 @@ int core_res_heap_vt_make_tex_aliasable(const bs_core_res_t *res, bs_tex_id tex_
  * Lifetime-Aware Placed-Heap Interval Coloring Planner (Single Owner)
  * ============================================================================ */
 
-static uint64_t heap_plan_align_up64(uint64_t v, uint64_t a) {
-    if (a <= 1ull) return v;
-    return (v + a - 1ull) & ~(a - 1ull);
+static int heap_plan_align_up64(uint64_t v, uint64_t a, uint64_t *out) {
+    if (a <= 1ull) { *out = v; return 1; }
+    uint64_t tmp = 0ull;
+    if (__builtin_add_overflow(v, a - 1ull, &tmp)) return 0;
+    *out = tmp & ~(a - 1ull);
+    return 1;
 }
 
-static void heap_plan_sort_order(const bs_polish_pfx_heap_req_t *reqs, uint32_t count,
+static void heap_plan_sort_order(const bs_core_heap_interval_t *reqs, uint32_t count,
                                  uint32_t *order) {
     for (uint32_t i = 1u; i < count; i++) {
         uint32_t key = order[i];
@@ -803,9 +826,9 @@ static void heap_plan_sort_order(const bs_polish_pfx_heap_req_t *reqs, uint32_t 
     }
 }
 
-static uint64_t heap_plan_find_offset(const bs_polish_pfx_heap_req_t *reqs, const uint32_t *order,
-                                      uint32_t oi, const uint8_t *placed,
-                                      const bs_polish_pfx_heap_plan_t *plan) {
+static int heap_plan_find_offset(const bs_core_heap_interval_t *reqs, const uint32_t *order,
+                                 uint32_t oi, const uint8_t *placed,
+                                 const uint64_t *offsets, uint64_t *out_cand) {
     uint32_t idx   = order[oi];
     uint64_t sz    = reqs[idx].byte_size;
     uint64_t align = reqs[idx].align ? reqs[idx].align : 4096ull;
@@ -813,15 +836,16 @@ static uint64_t heap_plan_find_offset(const bs_polish_pfx_heap_req_t *reqs, cons
     uint32_t d_i   = reqs[idx].last_pass;
     uint64_t cand  = 0ull;
     for (;;) {
-        cand = heap_plan_align_up64(cand, align);
-        uint64_t cand_end = cand + sz;
+        if (!heap_plan_align_up64(cand, align, &cand)) return 0;
+        uint64_t cand_end = 0ull;
+        if (__builtin_add_overflow(cand, sz, &cand_end)) return 0;
         uint64_t bump_to  = 0ull;
         int conflict = 0;
         for (uint32_t oj = 0u; oj < oi; oj++) {
             uint32_t j = order[oj];
             if (!placed[j]) continue;
             if (reqs[j].first_pass <= d_i && b_i <= reqs[j].last_pass) {
-                uint64_t j0 = plan->offsets[j];
+                uint64_t j0 = offsets[j];
                 uint64_t j1 = j0 + reqs[j].byte_size;
                 if (cand < j1 && j0 < cand_end) {
                     conflict = 1;
@@ -829,24 +853,72 @@ static uint64_t heap_plan_find_offset(const bs_polish_pfx_heap_req_t *reqs, cons
                 }
             }
         }
-        if (!conflict) return cand;
+        if (!conflict) { *out_cand = cand; return 1; }
+        if (bump_to <= cand) return 0;
         cand = bump_to;
     }
 }
 
-static int heap_plan_aliases_dead(const bs_polish_pfx_heap_req_t *reqs, const uint32_t *order,
+static int heap_plan_aliases_dead(const bs_core_heap_interval_t *reqs, const uint32_t *order,
                                   uint32_t oi, const uint8_t *placed,
-                                  const bs_polish_pfx_heap_plan_t *plan,
-                                  uint64_t cand, uint64_t sz) {
+                                  const uint64_t *offsets, uint64_t cand, uint64_t sz) {
     uint32_t b_i = reqs[order[oi]].first_pass;
     for (uint32_t oj = 0u; oj < oi; oj++) {
         uint32_t j = order[oj];
         if (!placed[j] || reqs[j].last_pass >= b_i) continue;
-        uint64_t j0 = plan->offsets[j];
+        uint64_t j0 = offsets[j];
         uint64_t j1 = j0 + reqs[j].byte_size;
         if (cand < j1 && j0 < cand + sz) return 1;
     }
     return 0;
+}
+
+int core_res_heap_vt_plan_intervals(const bs_core_heap_interval_t *reqs, uint32_t count,
+                                    uint64_t *out_offsets, uint8_t *out_aliases,
+                                    uint64_t *out_total_bytes, uint32_t *out_aliased_count) {
+    if (out_total_bytes)   *out_total_bytes   = 0ull;
+    if (out_aliased_count) *out_aliased_count = 0u;
+    if (count == 0u) return BS_CORE_OK;
+    if (!reqs || !out_offsets || count > BS_CORE_HEAP_MAX_INTERVALS) return BS_CORE_ERR_INVALID;
+
+    uint32_t order[BS_CORE_HEAP_MAX_INTERVALS];
+    for (uint32_t i = 0u; i < count; i++) {
+        uint64_t al = reqs[i].align;
+        if (reqs[i].byte_size == 0ull || reqs[i].last_pass < reqs[i].first_pass ||
+            (al != 0ull && (al & (al - 1ull)) != 0ull)) {
+            return BS_CORE_ERR_INVALID;
+        }
+        order[i] = i;
+        out_offsets[i] = 0ull;
+        if (out_aliases) out_aliases[i] = 0u;
+    }
+    heap_plan_sort_order(reqs, count, order);
+
+    uint8_t placed[BS_CORE_HEAP_MAX_INTERVALS];
+    (void)bs_mem_zero(NULL, placed, sizeof(placed));
+    uint64_t peak = 0ull;
+    uint32_t aliased = 0u;
+
+    for (uint32_t oi = 0u; oi < count; oi++) {
+        uint32_t idx  = order[oi];
+        uint64_t sz   = reqs[idx].byte_size;
+        uint64_t cand = 0ull;
+        if (!heap_plan_find_offset(reqs, order, oi, placed, out_offsets, &cand)) {
+            return BS_CORE_ERR_INVALID;
+        }
+        out_offsets[idx] = cand;
+        placed[idx] = 1u;
+        if (cand + sz > peak) peak = cand + sz;
+        if (heap_plan_aliases_dead(reqs, order, oi, placed, out_offsets, cand, sz)) {
+            if (out_aliases) out_aliases[idx] = 1u;
+            aliased++;
+        }
+    }
+    uint64_t aligned_peak = 0ull;
+    if (!heap_plan_align_up64(peak, 4096ull, &aligned_peak)) return BS_CORE_ERR_INVALID;
+    if (out_total_bytes)   *out_total_bytes   = aligned_peak;
+    if (out_aliased_count) *out_aliased_count = aliased;
+    return BS_CORE_OK;
 }
 
 int core_res_heap_vt_plan_lifetimes(const bs_polish_pfx_heap_req_t *reqs, uint32_t count,
@@ -856,33 +928,24 @@ int core_res_heap_vt_plan_lifetimes(const bs_polish_pfx_heap_req_t *reqs, uint32
     if (count == 0u) return BS_CORE_OK;
     if (!reqs || count > BS_POLISH_PFX_MAX_HEAP_REQS) return BS_CORE_ERR_INVALID;
 
-    uint32_t order[BS_POLISH_PFX_MAX_HEAP_REQS];
+    bs_core_heap_interval_t ivs[BS_POLISH_PFX_MAX_HEAP_REQS];
+    uint8_t aliases[BS_POLISH_PFX_MAX_HEAP_REQS];
     for (uint32_t i = 0u; i < count; i++) {
-        if (reqs[i].byte_size == 0ull || reqs[i].last_pass < reqs[i].first_pass) {
-            return BS_CORE_ERR_INVALID;
-        }
-        order[i] = i;
+        ivs[i].byte_size  = reqs[i].byte_size;
+        ivs[i].align      = reqs[i].align;
+        ivs[i].first_pass = reqs[i].first_pass;
+        ivs[i].last_pass  = reqs[i].last_pass;
     }
-    heap_plan_sort_order(reqs, count, order);
-
-    uint8_t placed[BS_POLISH_PFX_MAX_HEAP_REQS];
-    (void)bs_mem_zero(NULL, placed, sizeof(placed));
-    uint64_t peak = 0ull;
-
-    for (uint32_t oi = 0u; oi < count; oi++) {
-        uint32_t idx  = order[oi];
-        uint64_t sz   = reqs[idx].byte_size;
-        uint64_t cand = heap_plan_find_offset(reqs, order, oi, placed, out_plan);
-        out_plan->offsets[idx] = cand;
-        placed[idx] = 1u;
-        if (cand + sz > peak) peak = cand + sz;
-        if (heap_plan_aliases_dead(reqs, order, oi, placed, out_plan, cand, sz)) {
-            out_plan->alias_barrier_mask |= (1u << idx);
-            out_plan->aliased_count++;
-        }
+    int rc = core_res_heap_vt_plan_intervals(ivs, count, out_plan->offsets, aliases,
+                                             &out_plan->total_bytes, &out_plan->aliased_count);
+    if (rc != BS_CORE_OK) {
+        (void)bs_mem_zero(NULL, out_plan, sizeof(*out_plan));
+        return rc;
     }
-    out_plan->total_bytes = heap_plan_align_up64(peak, 4096ull);
-    out_plan->count       = count;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (aliases[i]) out_plan->alias_barrier_mask |= (1u << i);
+    }
+    out_plan->count = count;
     return BS_CORE_OK;
 }
 
@@ -935,7 +998,8 @@ static id<MTLTexture> NS_RETURNS_RETAINED heap_new_sparse_tex(
     @autoreleasepool {
         if (@available(macOS 26.0, *)) {
             MTLTextureDescriptor *td = core_resource_new_tex_desc(&desc->tex, 1, MTLStorageModePrivate,
-                                                                  MTLHazardTrackingModeUntracked, NULL);
+                                                                  MTLHazardTrackingModeUntracked,
+                                                                  caps.hw_features, NULL);
             if (td) {
                 td.placementSparsePageSize = mtl_sps;
                 tex = [dev newTextureWithDescriptor:td];
