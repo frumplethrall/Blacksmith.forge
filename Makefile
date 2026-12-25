@@ -173,8 +173,8 @@ TONGS_OBJS   := $(OBJ)/tongs_bs_tongs.o
 LIB_TONGS    := $(BUILD)/libbs_tongs.a
 
 # ---- 3.5c Standalone Anvil (Spine — TBDR render graph & sole GPU timeline owner) ----
-ANVIL_SRCS   := anvil/src/bs_anvil.c anvil/src/bs_anvil_stream.c
-ANVIL_OBJS   := $(OBJ)/anvil_bs_anvil.o $(OBJ)/anvil_bs_anvil_stream.o
+ANVIL_SRCS   := anvil/src/bs_anvil.c anvil/src/bs_anvil_tex_policy.c anvil/src/bs_anvil_heap.c anvil/src/bs_anvil_fusion.c anvil/src/bs_anvil_hsr.c anvil/src/bs_anvil_upload.c anvil/src/bs_anvil_stream.c
+ANVIL_OBJS   := $(OBJ)/anvil_bs_anvil.o $(OBJ)/anvil_bs_anvil_tex_policy.o $(OBJ)/anvil_bs_anvil_heap.o $(OBJ)/anvil_bs_anvil_fusion.o $(OBJ)/anvil_bs_anvil_hsr.o $(OBJ)/anvil_bs_anvil_upload.o $(OBJ)/anvil_bs_anvil_stream.o
 LIB_ANVIL    := $(BUILD)/libbs_anvil.a
 
 # ---- 3.5d Standalone Casts (Optional scene passes plugged strictly onto Anvil) ----
@@ -443,7 +443,7 @@ $(OBJ)/smelter_%.o: smelter/src/%.cpp | $(OBJ)
 $(LIB_SMELTER): $(SMELTER_OBJS)
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(OBJ)/tongs_bs_tongs.o: tongs/src/bs_tongs.c tongs/contract/bs_tongs.h core/contract/bs_core_memory_contract.h core/contract/bs_core_command_contract.h abi/bs_abi_handles.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_mem_ops.h nibbler/contract/bs_nibbler.h | $(OBJ)
+$(OBJ)/tongs_bs_tongs.o: tongs/src/bs_tongs.c tongs/contract/bs_tongs.h core/contract/bs_core_memory_contract.h core/contract/bs_core_command_contract.h abi/bs_abi_handles.h bellows/contract/bs_bellows_hash.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_mem_ops.h nibbler/contract/bs_nibbler.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_TONGS) -c $< -o $@
 
 $(LIB_TONGS): $(TONGS_OBJS)

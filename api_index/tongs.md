@@ -41,9 +41,9 @@ if (bs_tongs_plan_layout(decls, 2u, slots, &plan) == BS_TONGS_OK && plan.fits_ar
 
 ## 2. Shared Descriptor Heap, Flat GPU Tables & Static Allocator (`tongs/contract/bs_tongs.h`)
 
-A single `bs_tongs_t` instance (created through Forge via `bs_forge_binding_create_tongs_v1`) owns:
+A single `bs_tongs_t` instance (created through Forge via `bs_forge_binding_create_tongs_v1` in `forge/contract/bs_forge_runtime_contract.h`) owns:
 
-- **The main UMA descriptor heap (`bs_tongs_init_gpu`, `bs_tongs_heap_buf`):** Allocated through `core_memory_contract` and automatically filled with Core's safe guard buffer address so an uninitialized shader read never faults the GPU.
+- **The main UMA descriptor heap (`bs_tongs_init_gpu`, `bs_tongs_heap_buf`):** Allocated through `core_memory_contract`, with the static reserve region `[0 .. static_reserve_bytes)` automatically guard-filled with Core's safe guard buffer address so an uninitialized static descriptor read never faults the GPU (dynamic ring slices are written on demand or guard-filled via `bs_tongs_guard_fill_slice`).
 - **Flat GPU indirection tables (`bs_tongs_table_create`, `bs_tongs_table_bind`):** Creates standalone 8-byte-entry UMA tables (for example BDA address maps or bindless indirection tables), optionally guard-filled (`BS_TONGS_TABLE_FLAG_GUARD_FILL`), and binds them straight onto a Metal 4 `MTL4ArgumentTable` slot (`0..30`).
 - **Static region allocator (`bs_tongs_alloc_static`, `bs_tongs_free_static`, `bs_tongs_reclaim_static`):** Allocates long-lived descriptor blocks with a coalescing free-list. Passing a non-zero `retire_frame` to `bs_tongs_free_static` defers recycling until the GPU completes that frame (`bs_tongs_reclaim_static(tongs, done_frame)`), preventing use-after-free while the GPU is still reading old descriptors.
 

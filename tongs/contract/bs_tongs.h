@@ -172,7 +172,7 @@ int  bs_tongs_guard_fill_slice(bs_tongs_t *tongs, bs_buf_id dst_buf,
 int  bs_tongs_table_bind(bs_tongs_t *tongs, struct bs_core_cmd_enc *enc,
                          uint32_t binding_index, bs_buf_id buf_id, uint32_t byte_offset);
 
-/* Lock-protected static descriptor-heap region allocator. */
+/* Lock-protected static descriptor-heap region allocator (rejects free/retire overlaps). */
 int      bs_tongs_alloc_static(bs_tongs_t *tongs, uint32_t byte_size, uint32_t *out_offset);
 int      bs_tongs_free_static(bs_tongs_t *tongs, uint32_t offset,
                               uint32_t byte_size, uint64_t retire_frame);
