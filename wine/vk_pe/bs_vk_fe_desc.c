@@ -412,7 +412,7 @@ int bs_vk_fe_dsl_stage_blob(VkDevice dev, const VkDescriptorSetLayoutCreateInfo 
     hdr->dsl_id       = dsl_id;
     hdr->create_flags = ci ? (uint32_t)ci->flags : 0u;
     hdr->decl_count   = decl_cnt;
-    hdr->imm_count    = imm_cnt;
+    hdr->imm_count    = 0u;
 
     vk_wire_dsl_decl_t *wd = (vk_wire_dsl_decl_t *)(dst + sizeof(vk_wire_dsl_hdr_t));
     vk_wire_dsl_imm_t  *wi = (vk_wire_dsl_imm_t *)(wd + decl_cnt);
@@ -447,6 +447,7 @@ int bs_vk_fe_dsl_stage_blob(VkDevice dev, const VkDescriptorSetLayoutCreateInfo 
             }
         }
     }
+    hdr->imm_count = ii;
     return 1;
 }
 
@@ -610,7 +611,10 @@ static void vk_ds_pack_buf_entry(vk_ds_write_ent_t *e, const VkDescriptorBufferI
     uint32_t bslot = 0u, bgen = 0u, bsz = 0u;
     uint32_t boff = (uint32_t)bi->offset;
     VkDeviceSize r = bi->range;
-    if (!bs_vk_fe_buf_resolve(bi->buffer, &bslot, &bgen, &bsz)) return;
+    if (!bs_vk_fe_buf_resolve(bi->buffer, &bslot, &bgen, &bsz)) {
+        e->flags |= VK_DS_WRITE_FLAG_EXPLICIT_NULL;
+        return;
+    }
     e->slot           = bslot;
     e->gen            = bgen;
     e->buf_offset     = boff;
@@ -678,6 +682,8 @@ void bs_vk_fe_ds_pack_write_entry(vk_ds_write_ent_t *e, const VkWriteDescriptorS
                     e->slot = sslot; e->gen = sgen;
                     e->smp_slot = sslot; e->smp_gen = sgen;
                     e->flags |= VK_DS_WRITE_FLAG_HAS_SAMPLER;
+                } else if (w->pImageInfo[j].sampler == VK_NULL_HANDLE) {
+                    e->flags |= VK_DS_WRITE_FLAG_EXPLICIT_NULL;
                 }
             }
             break;
@@ -707,8 +713,23 @@ static void vk_ds_dispatch_writes(VkDevice d, uint32_t wc, const VkWriteDescript
             const VkWriteDescriptorSetInlineUniformBlock *wiub =
                 (const VkWriteDescriptorSetInlineUniformBlock *)bs_vk_fe_find_pnext_const(
                     w[i].pNext, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
-            if (wiub && wiub->pData && wiub->dataSize > 0u && wiub->dataSize <= sizeof(iub_stack)) {
+            if (wiub && wiub->pData && wiub->dataSize > 0u) {
                 uint32_t sz = wiub->dataSize;
+                if (sz > sizeof(iub_stack)) {
+                    if (bcnt > 0u) {
+                        vk_ds_flush_write_batch(d, batch_stack, bcnt, iub_stack, iub_len);
+                        bcnt = 0u; iub_len = 0u;
+                    }
+                    vk_ds_write_ent_t big_e;
+                    bs_mem_zero(NULL, &big_e, sizeof(big_e));
+                    big_e.ds_id      = ds_id;
+                    big_e.binding    = w[i].dstBinding;
+                    big_e.array_elem = w[i].dstArrayElement;
+                    big_e.desc_type  = (uint32_t)VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+                    big_e.slot       = sz;
+                    vk_ds_flush_write_batch(d, &big_e, 1u, (const uint8_t *)wiub->pData, sz);
+                    continue;
+                }
                 if (bcnt >= 256u || iub_len + sz > sizeof(iub_stack)) {
                     vk_ds_flush_write_batch(d, batch_stack, bcnt, iub_stack, iub_len);
                     bcnt = 0u; iub_len = 0u;
@@ -726,7 +747,7 @@ static void vk_ds_dispatch_writes(VkDevice d, uint32_t wc, const VkWriteDescript
             }
             continue;
         }
-        uint32_t dcnt = w[i].descriptorCount ? w[i].descriptorCount : 1u;
+        uint32_t dcnt = w[i].descriptorCount;
         for (uint32_t j = 0u; j < dcnt; j++) {
             if (bcnt >= 256u) {
                 vk_ds_flush_write_batch(d, batch_stack, bcnt, iub_stack, iub_len);
