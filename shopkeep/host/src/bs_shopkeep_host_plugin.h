@@ -15,7 +15,8 @@
 
 typedef struct bs_host_plugins bs_host_plugins_t;
 typedef void (*bs_host_plugin_loaded_cb_t)(void *user_ctx,
-                                           const bs_patron_manifest_t *manifest);
+                                           const bs_patron_manifest_t *manifest,
+                                           const bs_patron_hotkey_spec_t *hotkeys);
 
 bs_host_plugins_t *bs_host_plugins_create(bs_mem_t *host_mem,
                                           bs_host_plugin_loaded_cb_t on_loaded,
