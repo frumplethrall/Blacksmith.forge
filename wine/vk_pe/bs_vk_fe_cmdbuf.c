@@ -176,7 +176,7 @@ uint32_t bs_vk_fe_cmd_retain_pipe_layout(VkCommandBuffer cmd, VkPipelineLayout l
         VkPipelineLayout *np = (VkPipelineLayout *)bs_mem_host_alloc(NULL, (size_t)ncap * sizeof(*np), 16u);
         if (!np) {
             bs_vk_fe_pipe_layout_release(cb->dev, layout);
-            return pl_id;
+            return 0u;
         }
         bs_mem_copy(NULL, np, (size_t)cb->retained_pl_cnt * sizeof(*np),
                     cb->retained_pls, (size_t)cb->retained_pl_cnt * sizeof(*np));
@@ -218,9 +218,9 @@ static void vk_send_cmdpool_ctrl(VkDevice d, uint32_t op, uint32_t pool_id, uint
     (void)bs_vk_client_send_pkt(cli, VK_KIND_CMDPOOL_CTRL, &cp, (uint32_t)sizeof(cp));
 }
 
-static void vk_send_cmdbuf_ctrl(VkDevice dev, uint32_t op, uint32_t cb_id,
-                                uint32_t flags, const bs_vk_bulk_ref_t *ref, uint32_t cmd_bytes) {
-    if (cb_id == 0u) return;
+static int vk_send_cmdbuf_ctrl(VkDevice dev, uint32_t op, uint32_t cb_id,
+                               uint32_t flags, const bs_vk_bulk_ref_t *ref, uint32_t cmd_bytes) {
+    if (cb_id == 0u) return BS_VK_CLI_ERR_INVALID;
     vk_cmdbuf_ctrl_pkt_t pkt;
     bs_mem_zero(NULL, &pkt, sizeof(pkt));
     pkt.op        = op;
@@ -228,7 +228,7 @@ static void vk_send_cmdbuf_ctrl(VkDevice dev, uint32_t op, uint32_t cb_id,
     pkt.flags     = flags;
     pkt.cmd_bytes = cmd_bytes;
     if (ref) pkt.cmd_ref = *ref;
-    (void)bs_vk_client_send_pkt(bs_vk_fe_dev_cli(dev), VK_KIND_CMDBUF_CTRL, &pkt, (uint32_t)sizeof(pkt));
+    return bs_vk_client_send_pkt(bs_vk_fe_dev_cli(dev), VK_KIND_CMDBUF_CTRL, &pkt, (uint32_t)sizeof(pkt));
 }
 
 static void vk_cmdpool_link_cb(vk_cmdpool_obj_t *cp, vk_cmdbuf_obj_t *cb) {
@@ -348,7 +348,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(VkDevice device, const V
                                                         VkCommandBuffer *pCmds) {
     if (!ai || !pCmds) return VK_ERROR_INITIALIZATION_FAILED;
     vk_cmdpool_obj_t *cp = (vk_cmdpool_obj_t *)bs_vk_fe_check_magic_handle((uint64_t)ai->commandPool, VK_CMDPOOL_MAGIC);
-    uint32_t pool_id = cp ? cp->pool_id : (uint32_t)(uintptr_t)ai->commandPool;
+    if (!cp) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t pool_id = cp->pool_id;
     for (uint32_t i = 0u; i < ai->commandBufferCount; i++) {
         vk_cmdbuf_obj_t *cb = (vk_cmdbuf_obj_t *)bs_mem_host_calloc(NULL, 1u, sizeof(vk_cmdbuf_obj_t));
         if (!cb) {
@@ -481,16 +482,24 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer cmd) {
     if (cb->cb_id != 0u && cli) {
         uint64_t te0_ns = bs_vk_fe_dev_prof_begin(cb->dev);
         uint32_t sent = 0u;
+        int send_ok = 1;
         for (uint32_t k = 0u; k < cb->chunk_count; k++) {
             if (cb->chunks[k].cursor == 0u) continue;
             bs_vk_bulk_ref_t ref = { 0u, cb->chunks[k].pool_offset, cb->chunks[k].cursor, 0u };
-            vk_send_cmdbuf_ctrl(cb->dev, VK_CMDBUF_CTRL_UPLOAD_CHUNK, cb->cb_id,
-                                (sent == 0u) ? 1u : 0u, &ref, cb->chunks[k].cursor);
+            if (vk_send_cmdbuf_ctrl(cb->dev, VK_CMDBUF_CTRL_UPLOAD_CHUNK, cb->cb_id,
+                                    (sent == 0u) ? 1u : 0u, &ref, cb->chunks[k].cursor) != BS_VK_CLI_OK) {
+                send_ok = 0;
+                break;
+            }
             sent++;
         }
-        if (sent == 0u) vk_send_cmdbuf_ctrl(cb->dev, VK_CMDBUF_CTRL_RESET, cb->cb_id, 0u, NULL, 0u);
+        if (send_ok && sent == 0u &&
+            vk_send_cmdbuf_ctrl(cb->dev, VK_CMDBUF_CTRL_RESET, cb->cb_id, 0u, NULL, 0u) != BS_VK_CLI_OK) {
+            send_ok = 0;
+        }
         if (cb->chunk_count > 0u) vk_cmd_release_chunks(cb, bs_vk_fe_dev_live_retire_epoch(cb->dev, 1ull));
         bs_vk_fe_dev_prof_end(cb->dev, BS_VK_FE_PROF_END_CB, te0_ns);
+        if (!send_ok) return VK_ERROR_DEVICE_LOST;
     }
     return VK_SUCCESS;
 }
@@ -1094,7 +1103,7 @@ VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(VkCommandBuffer c, VkQueryPool qp, uint
 static void vk_cmd_emit_ordered_buf_write(vk_cmdbuf_obj_t *cb, uint32_t bslot, uint32_t bgen, uint32_t bsz,
                                           uint32_t off, const uint8_t *src, uint32_t len) {
     if (!cb || !cb->dev || !src || len == 0u || off >= bsz) return;
-    if (off + len > bsz) len = bsz - off;
+    if (len > bsz - off) len = bsz - off;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(cb->dev);
     const uint32_t kMaxChunk = (cli && bs_vk_client_uma_bytes(cli) >= 128u * 1024u * 1024u)
                                ? (1024u * 1024u) : (256u * 1024u);
@@ -1123,33 +1132,37 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(VkCommandBuffer cmd, VkQuer
     uint64_t elem_sz = (flags & VK_QUERY_RESULT_64_BIT) ? 8ull : 4ull;
     uint64_t val_cnt = (uint64_t)bs_vk_fe_query_pool_val_count(qp);
     uint64_t step = stride ? (uint64_t)stride : (elem_sz * (val_cnt + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1ull : 0ull)));
-    if (step == 0ull || count > 65536u) return;
-    uint64_t tot64 = (uint64_t)count * step;
-    bs_vk_bulk_ref_t ref;
-    bs_mem_zero(NULL, &ref, sizeof(ref));
-    uint32_t copy_bytes = 0u;
-    if (tot64 <= (uint64_t)(1024u * 1024u)) {
+    const uint64_t kMaxScratch = 1024ull * 1024ull;
+    if (step == 0ull || step > kMaxScratch || count > 65536u) return;
+    uint32_t max_per_chunk = (uint32_t)(kMaxScratch / step);
+    if (max_per_chunk == 0u) return;
+    for (uint32_t done = 0u; done < count; ) {
+        uint32_t batch = (count - done < max_per_chunk) ? (count - done) : max_per_chunk;
+        uint64_t tot64 = (uint64_t)batch * step;
+        bs_vk_bulk_ref_t ref;
+        bs_mem_zero(NULL, &ref, sizeof(ref));
         uint32_t alloc_sz = (uint32_t)((tot64 + 15ull) & ~15ull);
         void *uma = bs_vk_fe_staging_alloc(cb->dev, alloc_sz, 16u, 4ull, 0u, &ref);
-        if (uma) {
-            bs_mem_zero(NULL, uma, alloc_sz);
-            copy_bytes = (uint32_t)tot64;
-        }
+        if (!uma) return;
+        bs_mem_zero(NULL, uma, alloc_sz);
+        vk_cmd_query_op_t *c = (vk_cmd_query_op_t *)vk_cmd_alloc_pkt_zero(cb, VK_CMD_QUERY_OP, (uint32_t)sizeof(*c));
+        if (!c) return;
+        c->op = VK_QOP_COPY_RESULTS; c->qp_id = qp_id; c->first = first + done; c->count = batch;
+        c->flags = (uint32_t)flags; c->dst_buf_slot = bslot; c->dst_buf_gen = bgen;
+        c->copy_bytes = (uint32_t)tot64; c->dst_offset = (uint64_t)off + (uint64_t)done * step;
+        c->stride = (uint64_t)stride; c->scratch_ref = ref;
+        done += batch;
     }
-    vk_cmd_query_op_t *c = (vk_cmd_query_op_t *)vk_cmd_alloc_pkt_zero(cb, VK_CMD_QUERY_OP, (uint32_t)sizeof(*c));
-    if (!c) return;
-    c->op = VK_QOP_COPY_RESULTS; c->qp_id = qp_id; c->first = first; c->count = count;
-    c->flags = (uint32_t)flags; c->dst_buf_slot = bslot; c->dst_buf_gen = bgen;
-    c->copy_bytes = copy_bytes; c->dst_offset = (uint64_t)off;
-    c->stride = (uint64_t)stride; c->scratch_ref = ref;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize off,
                                              VkDeviceSize sz, const void *pData) {
     vk_cmdbuf_obj_t *cb = (vk_cmdbuf_obj_t *)cmd;
     uint32_t bslot = 0u, bgen = 0u, bsz = 0u;
-    if (cb && pData && sz > 0u && bs_vk_fe_buf_resolve(dst, &bslot, &bgen, &bsz)) {
-        vk_cmd_emit_ordered_buf_write(cb, bslot, bgen, bsz, (uint32_t)off, (const uint8_t *)pData, (uint32_t)sz);
+    if (cb && pData && sz > 0u && bs_vk_fe_buf_resolve(dst, &bslot, &bgen, &bsz) && (uint64_t)off < (uint64_t)bsz) {
+        uint64_t rem = (uint64_t)bsz - (uint64_t)off;
+        uint32_t clamped = ((uint64_t)sz > rem) ? (uint32_t)rem : (uint32_t)sz;
+        vk_cmd_emit_ordered_buf_write(cb, bslot, bgen, bsz, (uint32_t)off, (const uint8_t *)pData, clamped);
     }
 }
 
