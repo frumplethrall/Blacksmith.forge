@@ -595,19 +595,24 @@ static VkResult vk_rt_create_one_pipe(VkDevice device, bs_vk_client_t *cli,
     uint64_t t0_ns = bs_vk_os_time_ns();
     uint32_t flags = vk_rt_pack_pipe_flags(ci);
     uint32_t sc = ci->stageCount, gc = ci->groupCount;
-    uint32_t lc = (ci->pLibraryInfo && ci->pLibraryInfo->pLibraries) ? ci->pLibraryInfo->libraryCount : 0u;
+    uint32_t lc = ci->pLibraryInfo ? ci->pLibraryInfo->libraryCount : 0u;
     int is_lib = (flags & VK_RT_PIPE_FLAG_IS_LIBRARY) ? 1 : 0;
     if (sc > VK_RT_MAX_STAGES_PER_PIPE || gc > VK_RT_MAX_GROUPS_PER_PIPE ||
+        lc > VK_RT_MAX_STAGES_PER_PIPE || (lc > 0u && !ci->pLibraryInfo->pLibraries) ||
         (sc > 0u && !ci->pStages) || (gc > 0u && !ci->pGroups) ||
         (!is_lib && lc == 0u && (sc == 0u || gc == 0u))) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    uint64_t pl_bytes64 = (uint64_t)sc * sizeof(vk_wire_rt_stage_t) +
+                          (uint64_t)gc * sizeof(vk_wire_rt_group_t) +
+                          (uint64_t)lc * sizeof(uint32_t);
+    if (pl_bytes64 > (uint64_t)(UINT32_MAX - 16u)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t vrt_id = 0u;
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult ar = bs_vk_fe_pipe_alloc_rt(device, &vrt_id, &pipe);
     if (ar != VK_SUCCESS) return ar;
 
-    uint32_t pl_bytes = (uint32_t)(sc * sizeof(vk_wire_rt_stage_t) + gc * sizeof(vk_wire_rt_group_t) + lc * sizeof(uint32_t));
+    uint32_t pl_bytes = (uint32_t)pl_bytes64;
     uint32_t alloc_sz = pl_bytes ? ((pl_bytes + 15u) & ~15u) : 16u;
     bs_vk_bulk_ref_t ref;
     uint64_t pin = 0ull;
@@ -616,7 +621,15 @@ static VkResult vk_rt_create_one_pipe(VkDevice device, bs_vk_client_t *cli,
         bs_vk_fe_pipe_free_rt_handle(device, pipe);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    VkShaderModule *tmp_mods = (sc > 0u) ? (VkShaderModule *)bs_mem_host_calloc(NULL, sc, sizeof(VkShaderModule)) : NULL;
+    VkShaderModule *tmp_mods = NULL;
+    if (sc > 0u) {
+        tmp_mods = (VkShaderModule *)bs_mem_host_calloc(NULL, sc, sizeof(VkShaderModule));
+        if (!tmp_mods) {
+            bs_vk_client_unpin_staging(cli, pin);
+            bs_vk_fe_pipe_free_rt_handle(device, pipe);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
     (void)bs_mem_zero(NULL, uma, alloc_sz);
     int stage_ok = vk_rt_pack_pipe_payload(device, ci, uma, sc, gc, lc, tmp_mods);
     int send_rc  = BS_VK_CLI_ERR_FAILED;
