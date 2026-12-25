@@ -1,12 +1,12 @@
 # Blacksmith Forge (`frumplethrall/Blacksmith.forge`)
 
+[![Latest Release](https://img.shields.io/github/v/release/frumplethrall/Blacksmith.forge?display_name=tag&label=Release)](https://github.com/frumplethrall/Blacksmith.forge/releases/latest)
+
 **Blacksmith Forge** is the standalone Apple Silicon **Metal 4** graphics engine, binary AIR shader compiler, tile-based render graph, and plugin runtime at the center of the Blacksmith ecosystem.
 
 Forge is the contract-bearing foundation—completely guest-blind and self-contained, with zero dependency on Wine, FEX-Emu, Vulkan, Direct3D, Win32, desktop UI code, or external plugins. It initializes Metal 4, hosts native macOS windows and CoreAudio, compiles neutral shaders directly to binary Apple Metal 4 AIR, schedules TBDR frames, and executes MetalFX and Post-FX with zero plugins installed. Native macOS applications and static recompilations link Forge directly via `blacksmith.bsmith`, while everything layered above it—desktop shells, translators, overlays, and upscalers—stays modular and replaceable behind Forge's sealed C23 doorways.
 
-- **Version:** `0.4.5.0` (`BS_ABI_GEN = 4`)
-- **Platform:** Apple Silicon macOS (`arm64`, Metal 4.0 / 4.1)
-- **Implementation Boundary:** Pure C23 runtime and contracts; manual-retain-count Objective-C sealed inside `core/`; Swift C-ABI window shell inside `window/`; C++20 binary compiler inside `smelter/`
+- **Platform:** Apple Silicon macOS (Metal 4)
 - **License:** [PolyForm Strict License 1.0.0](LICENSE) (source-available, noncommercial)
 
 ---
@@ -63,7 +63,7 @@ flowchart LR
 - **Tongs (`tongs/`):** Metal Tier-2 Argument Buffer planner and unified memory descriptor heap manager supporting lock-free parallel recording streams and batched descriptor updates.
 - **Anvil (`anvil/`):** Apple Silicon TBDR render graph and sole GPU timeline scheduler—fusing compatible render passes in tile memory, folding redundant clears, managing transient heaps, and ordering MetalFX and Post-FX passes.
 - **Core Polish (`core/polish/`):** Sole MetalFX owner (Spatial, Temporal, Temporal-Denoised, and Frame Interpolation) alongside a configurable Two-Lane Post-FX pipeline (ACES/AgX tonemapping, CAS sharpening, 3D LUTs, Bloom, SMAA, Motion Blur, SDR-to-EDR).
-- **Hardware Tempers (`forge.temper.v1`):** Probes live Apple Silicon capabilities, memory, and Metal 4 limits at boot, with deterministic downward profile overrides for cross-hardware testing.
+- **Hardware Tempers:** Probes live Apple Silicon capabilities, memory, and Metal 4 limits at boot, with deterministic downward profile overrides for cross-hardware testing.
 - **Nibbler (`nibbler/`):** Lock-free fault logger, latency profiler, and watchdog drained on an efficiency core into crash-safe `.nibble` archives, with zero overhead when inactive.
 - **Bellows (`bellows/`):** Sole owner of macOS/Darwin OS primitives—locks, waitwords, tracked host memory, IOSurfaces, atomic file I/O, local IPC, and real-time CoreAudio output.
 
@@ -77,7 +77,7 @@ Forge sits at the root of a one-way build graph across the `frumplethrall` repos
 flowchart LR
     F["Blacksmith.forge\n(This Repo: Engine & Runtime)"]
     S["Blacksmith.sdk\n(SDK, Tools, Docs, Examples)"]
-    P["Blacksmith.<name>.patron\n(11 Optional Plugins)"]
+    P["Blacksmith.<name>.patron\n(Optional Drop-In Plugins)"]
     SH["Blacksmith.shelves\n(Runtime & Storefront Recipes)"]
     A["Blacksmith\n(Desktop App & Masterlist)"]
 
@@ -91,11 +91,11 @@ flowchart LR
 
 | Repository | Role |
 | :--- | :--- |
-| **[frumplethrall/Blacksmith.forge](https://github.com/frumplethrall/Blacksmith.forge)** | This repository — Metal 4 engine, runtime (`Blacksmith-Runtime-<ver>.zip`), `vol.bsmith` Cast, and SDK payload |
+| **[frumplethrall/Blacksmith.forge](https://github.com/frumplethrall/Blacksmith.forge)** | This repository — Metal 4 engine, pre-compiled runtime, Casts, and Forge SDK payload |
 | **[frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk)** | Standalone C23/C++20 SDK, build tools, examples, and developer guides |
 | **[frumplethrall/Blacksmith](https://github.com/frumplethrall/Blacksmith)** | Native macOS desktop control plane (`Blacksmith.app`) and canonical `masterlist.json` |
-| **[frumplethrall/Blacksmith.shelves](https://github.com/frumplethrall/Blacksmith.shelves)** | Declarative runtime and storefront Shelf recipes (`shelf_mono`, `shelf_steam`) |
-| **`frumplethrall/Blacksmith.<name>.patron`** | Independent drop-in `.patron` plugins (`vk`, `dxvk`, `vkd3d`, `d3d8`, `display`, `gdi`, `overlay`, `spotify`, `dlss`, `fsr`, `xess`) |
+| **[frumplethrall/Blacksmith.shelves](https://github.com/frumplethrall/Blacksmith.shelves)** | Declarative runtime and storefront Shelf recipes |
+| **`frumplethrall/Blacksmith.<name>.patron`** | Independent drop-in `.patron` plugins (graphics APIs, display/GDI, overlays, upscalers) |
 
 ---
 
@@ -111,7 +111,7 @@ MTL_DEBUG_LAYER=1 make test # Run standalone 0-Patron GPU and unit test suites
 make release                # Stage signed release artifacts and SHA-256 blacksmith-source.json
 ```
 
-Every GitHub Release publishes a SHA-256-verified [`blacksmith-source.json`](blacksmith-source.json) (`kind = "core"`) alongside `Blacksmith-Runtime-<ver>.zip`, `Blacksmith-Forge-SDK-Payload-<ver>.tar.gz`, and `vol.bsmith`.
+Every GitHub Release publishes a SHA-256-verified [`blacksmith-source.json`](blacksmith-source.json) alongside the pre-compiled runtime archive, Casts, and Forge SDK payload.
 
 ---
 
