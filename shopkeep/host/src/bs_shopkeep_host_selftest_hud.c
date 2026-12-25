@@ -9,7 +9,10 @@
 int st_core_fb_render(void *vctx, const bs_selftest_gfx_frame_req_t *req, bs_tex_id *out_tex,
                       char *label, uint32_t lcap, char *detail, uint32_t dcap) {
     st_core_fb_t *f = (st_core_fb_t *)vctx;
-    if (!f || !f->res || !req || !out_tex || !req->width || !req->height) return -1;
+    if (!f || !f->res || !f->res->vt || !f->res->vt->create_tex || !f->res->vt->update_tex ||
+        !req || !out_tex || !req->width || !req->height) {
+        return -1;
+    }
     if (label && lcap) (void)snprintf(label, lcap, "Blacksmith Metal 4 Core");
     if (f->w != req->width || f->h != req->height || !BS_TEX_ID_IS_VALID(f->tex)) {
         st_core_fb_cleanup(f);
@@ -113,13 +116,16 @@ void st_present_and_banner(const bs_forge_display_service_v1_t *disp, const bs_f
                            const bs_forge_sync_service_v1_t *sync, st_ovl_hud_t *hud, uint32_t windowed,
                            bs_tex_id tex, uint64_t *seq, uint32_t idx, uint32_t cnt, uint32_t pm,
                            uint32_t fm, float prog, const char *gpu, const bs_selftest_gfx_stage_result_t *sr) {
-    if (windowed && disp && disp->vt && frm && frm->vt && frm->vt->enc_primary) {
+    if (windowed && disp && disp->vt && disp->vt->present_copy && disp->vt->commit_encoders &&
+        frm && frm->vt && frm->vt->enc_primary) {
         struct bs_core_cmd_enc *enc = frm->vt->enc_primary(frm->cmd);
-        uint64_t sub = (sync && sync->vt && sync->vt->submitted_serial) ? sync->vt->submitted_serial(sync->sync) : 0ull;
-        uint64_t s = (sub >= *seq) ? (sub + 1ull) : (*seq + 1ull);
-        *seq = s;
-        disp->vt->present_copy(disp->display, enc, tex, s);
-        disp->vt->commit_encoders(disp->display, &enc, 1u, s);
+        if (enc != NULL) {
+            uint64_t sub = (sync && sync->vt && sync->vt->submitted_serial) ? sync->vt->submitted_serial(sync->sync) : 0ull;
+            uint64_t s = (sub >= *seq) ? (sub + 1ull) : (*seq + 1ull);
+            *seq = s;
+            disp->vt->present_copy(disp->display, enc, tex, s);
+            disp->vt->commit_encoders(disp->display, &enc, 1u, s);
+        }
     }
     char l1[96], l2[96];
     (void)snprintf(l1, sizeof(l1), "TEST BUILD %u/%u: %s", idx + 1u, cnt, sr->patron_label[0] ? sr->patron_label : sr->cap_name);

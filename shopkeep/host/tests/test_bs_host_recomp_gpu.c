@@ -19,6 +19,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct recomp_demo_service_v1 {
     uint32_t size;
@@ -269,6 +270,73 @@ static int test_t5_drag_drop_patrons(const char *patrons_dir) {
     return 0;
 }
 
+typedef struct t6_bad_frame_ctx {
+    bs_host_frame_service_v1_t svc;
+    int                        dummy;
+} t6_bad_frame_ctx_t;
+
+static void *t6_lookup_bad_frame(void *ctx, const char *name) {
+    t6_bad_frame_ctx_t *bc = (t6_bad_frame_ctx_t *)ctx;
+    if (bc && name && strcmp(name, BS_HOST_SERVICE_FRAME_V1) == 0) return &bc->svc;
+    return NULL;
+}
+
+static int test_t6_kind5b_host_hardening(void) {
+    bs_host_create_info_t hci;
+    (void)bs_mem_zero(NULL, &hci, sizeof(hci));
+    hci.size        = (uint32_t)sizeof(hci);
+    hci.abi_version = BS_HOST_ABI_VERSION;
+    hci.width       = 320u;
+    hci.height      = 240u;
+    hci.window_mode = BS_HOST_WINDOW_HEADLESS;
+    bs_host_t *h = bs_host_create(&hci);
+    if (!h) {
+        fprintf(stderr, "[FAIL] T6_KIND5B_HOST_HARDENING: bs_host_create failed\n");
+        return 1;
+    }
+
+    /* 1. bs_host_lookup_frame_v1 must reject a frame service with cmd == NULL */
+    t6_bad_frame_ctx_t bc;
+    (void)bs_mem_zero(NULL, &bc, sizeof(bc));
+    bc.svc.size        = (uint32_t)sizeof(bc.svc);
+    bc.svc.abi_version = BS_HOST_FRAME_ABI_V1;
+    bc.svc.anvil       = (struct bs_anvil *)&bc.dummy;
+    bc.svc.cmd         = NULL;
+    bc.svc.vt          = (const struct bs_forge_frame_contract_v1 *)&bc.dummy;
+    bs_forge_services_v1_t msvc;
+    (void)bs_mem_zero(NULL, &msvc, sizeof(msvc));
+    msvc.host_ctx       = &bc;
+    msvc.lookup_service = t6_lookup_bad_frame;
+    int bad_frame_ok = (bs_host_lookup_frame_v1(&msvc) == NULL);
+
+    /* 2. Missing hotkeys file returns BS_FORGE_ERR_NOENT without crashing */
+    int hk_rc = bs_host_load_hotkeys_file(h, "/tmp/bs_kind5b_missing_hotkeys_99999.conf");
+    int hk_ok = (hk_rc == BS_FORGE_ERR_NOENT);
+
+    /* 3. Non-.patron directory fails closed before dlopen */
+    uint32_t bad_sid = 0xDEADBEEFu;
+    int dir_rc = bs_host_load_plugin(h, "build", &bad_sid);
+    int dir_ok = (dir_rc == BS_FORGE_ERR_INVALID && bad_sid == 0u);
+
+    /* 4. Invalid window promotion preserves headless display metrics */
+    bs_host_create_info_t bad_win = hci;
+    int win_rc = bs_host_enable_window(h, &bad_win);
+    const bs_display_metrics_t *dm = bs_host_get_display_metrics(h);
+    int win_ok = (win_rc == BS_FORGE_ERR_INVALID && dm != NULL && dm->headless == 1u);
+
+    /* 5. Non-AppKit shutdown frees HUD/Forge/Core cleanly and destroy stays safe */
+    bs_host_shutdown_non_appkit(h);
+    bs_host_destroy(h);
+
+    if (!bad_frame_ok || !hk_ok || !dir_ok || !win_ok) {
+        fprintf(stderr, "[FAIL] T6_KIND5B_HOST_HARDENING: frame=%d hk=%d(%d) dir=%d(%d) win=%d(%d)\n",
+                bad_frame_ok, hk_ok, hk_rc, dir_ok, dir_rc, win_ok, win_rc);
+        return 1;
+    }
+    printf("[PASS] T6_KIND5B_HOST_HARDENING: null-cmd frame rejected, missing hotkeys NOENT, non-patron dir fail-closed, headless metrics preserved\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int fails = 0;
     const char *plugin_path = (argc > 1 && argv[1][0]) ? argv[1] : "build/tests/libtest_bs_recomp_plugin.dylib";
@@ -373,6 +441,7 @@ int main(int argc, char **argv) {
 
     bs_host_destroy(host);
     fails += test_t5_drag_drop_patrons(patrons_dir);
+    fails += test_t6_kind5b_host_hardening();
     printf("BS_HOST_RECOMP_GPU_SUMMARY: fails=%d\n", fails);
     return (fails == 0) ? 0 : 1;
 }

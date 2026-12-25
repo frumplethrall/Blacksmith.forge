@@ -36,7 +36,12 @@ static void host_pfx_env_tonemap(bs_mem_t *mem, bs_nibbler_t *nibbler,
     p.tonemap.op          = op;
     p.tonemap.exposure    = exp_v;
     p.tonemap.white_point = 4.0f;
-    (void)ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_TONEMAP, 1u, &p);
+    int rc = ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_TONEMAP, 1u, &p);
+    if (rc != BS_CORE_OK) {
+        bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_WARN, "pfx_stage_cfg_fail",
+                         __func__, BS_POLISH_PFX_STAGE_TONEMAP, 0u, BS_NIB_FMT_I32, "rc", rc);
+        return;
+    }
     bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_INFO, "pfx_tonemap_on", __func__,
                      op, 0u, BS_NIB_FMT_U32, "exp_x100", (uint32_t)(exp_v * 100.0f));
 }
@@ -56,12 +61,14 @@ static void host_pfx_env_lut(bs_mem_t *mem, bs_nibbler_t *nibbler,
         snprintf(path, sizeof(path), "%s", raw ? raw : "");
     }
     bs_os_stat_t st;
-    if (bs_os_stat(path, &st) != 0 || st.byte_size == 0ull ||
+    (void)bs_mem_zero(mem, &st, sizeof(st));
+    if (bs_os_stat(path, &st) != 0 || st.is_dir || st.byte_size == 0ull ||
         st.byte_size > (16ull * 1024ull * 1024ull)) {
         bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_WARN, "pfx_lut_open_fail",
                          __func__, 0u, 0u, BS_NIB_FMT_U32, "bytes", (uint32_t)st.byte_size);
         return;
     }
+    if (!ps->vt->pfx_load_cube_lut_text) return;
     char *buf = (char *)bs_mem_host_alloc(mem, st.byte_size + 1ull, 16u);
     if (!buf) return;
     size_t got = bs_os_read_prefix(path, buf, (size_t)st.byte_size);
@@ -93,7 +100,12 @@ static void host_pfx_env_edr(bs_mem_t *mem, bs_nibbler_t *nibbler,
     p.edr.boost_knee       = knee;
     p.edr.saturation       = 1.05f;
     p.edr.gamut_mode       = gamut;
-    (void)ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_SDR_EDR, 1u, &p);
+    int rc = ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_SDR_EDR, 1u, &p);
+    if (rc != BS_CORE_OK) {
+        bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_WARN, "pfx_stage_cfg_fail",
+                         __func__, BS_POLISH_PFX_STAGE_SDR_EDR, 0u, BS_NIB_FMT_I32, "rc", rc);
+        return;
+    }
     bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_INFO, "pfx_edr_on", __func__,
                      (uint32_t)(h * 100.0f), (uint32_t)(knee * 100.0f), BS_NIB_FMT_U32,
                      "gamut", gamut);
@@ -109,7 +121,12 @@ static void host_pfx_env_finish(bs_mem_t *mem, bs_nibbler_t *nibbler,
     p.finish.vignette_radius   = 1.0f;
     p.finish.grain_strength    = vals[1];
     p.finish.dither_bits       = vals[2];
-    (void)ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_FINISH, 1u, &p);
+    int rc = ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_FINISH, 1u, &p);
+    if (rc != BS_CORE_OK) {
+        bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_WARN, "pfx_stage_cfg_fail",
+                         __func__, BS_POLISH_PFX_STAGE_FINISH, 0u, BS_NIB_FMT_I32, "rc", rc);
+        return;
+    }
     bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_INFO, "pfx_finish_on", __func__,
                      (uint32_t)(vals[0] * 100.0f), (uint32_t)(vals[1] * 1000.0f), BS_NIB_FMT_U32,
                      "dither_bits", (uint32_t)vals[2]);
@@ -123,10 +140,17 @@ static void host_pfx_env_cas(bs_mem_t *mem, bs_nibbler_t *nibbler,
     bs_polish_pfx_stage_params_t p;
     (void)bs_mem_zero(mem, &p, sizeof(p));
     p.cas.sharpness = sh;
-    (void)ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_CAS, 1u, &p);
-    uint32_t en = 0u;
+    int rc = ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_CAS, 1u, &p);
+    if (rc != BS_CORE_OK) {
+        bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_WARN, "pfx_stage_cfg_fail",
+                         __func__, BS_POLISH_PFX_STAGE_CAS, 0u, BS_NIB_FMT_I32, "rc", rc);
+        return;
+    }
+    uint32_t en = 1u;
     float eff_sh = sh;
-    (void)ps->vt->pfx_get_cas_state(ps->polish, &en, &eff_sh);
+    if (ps->vt->pfx_get_cas_state) {
+        (void)ps->vt->pfx_get_cas_state(ps->polish, &en, &eff_sh);
+    }
     bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_INFO, "pfx_cas_on", __func__,
                      en, 0u, BS_NIB_FMT_U32, "sharp_x100", (uint32_t)(eff_sh * 100.0f));
 }
@@ -143,7 +167,12 @@ static void host_pfx_env_bloom(bs_mem_t *mem, bs_nibbler_t *nibbler,
     p.bloom.intensity = vals[0];
     p.bloom.scatter   = vals[2];
     p.bloom.mip_count = 5u;
-    (void)ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_BLOOM, 1u, &p);
+    int rc = ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_BLOOM, 1u, &p);
+    if (rc != BS_CORE_OK) {
+        bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_WARN, "pfx_stage_cfg_fail",
+                         __func__, BS_POLISH_PFX_STAGE_BLOOM, 0u, BS_NIB_FMT_I32, "rc", rc);
+        return;
+    }
     bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_INFO, "pfx_bloom_on", __func__,
                      (uint32_t)(vals[0] * 100.0f), (uint32_t)(vals[1] * 100.0f), BS_NIB_FMT_U32,
                      "scatter_x100", (uint32_t)(vals[2] * 100.0f));
@@ -159,7 +188,12 @@ static void host_pfx_env_smaa(bs_mem_t *mem, bs_nibbler_t *nibbler,
     p.smaa.edge_threshold   = thr;
     p.smaa.max_search_steps = 16u;
     p.smaa.quality_preset   = 2u;
-    (void)ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_SMAA, 1u, &p);
+    int rc = ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_SMAA, 1u, &p);
+    if (rc != BS_CORE_OK) {
+        bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_WARN, "pfx_stage_cfg_fail",
+                         __func__, BS_POLISH_PFX_STAGE_SMAA, 0u, BS_NIB_FMT_I32, "rc", rc);
+        return;
+    }
     bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_INFO, "pfx_smaa_on", __func__,
                      p.smaa.quality_preset, 0u, BS_NIB_FMT_U32, "thr_x100",
                      (uint32_t)(thr * 100.0f));
@@ -178,7 +212,12 @@ static void host_pfx_env_mblur(bs_mem_t *mem, bs_nibbler_t *nibbler,
     p.mblur.depth_soft_z   = 0.01f;
     p.mblur.sample_count   = 9u;
     p.mblur.depth_reversed = 0u;
-    (void)ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_MBLUR, 1u, &p);
+    int rc = ps->vt->pfx_configure_stage(ps->polish, BS_POLISH_PFX_STAGE_MBLUR, 1u, &p);
+    if (rc != BS_CORE_OK) {
+        bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_WARN, "pfx_stage_cfg_fail",
+                         __func__, BS_POLISH_PFX_STAGE_MBLUR, 0u, BS_NIB_FMT_I32, "rc", rc);
+        return;
+    }
     bs_nibbler_fault(nibbler, "shopkeep.postfx", BS_NIB_LEVEL_INFO, "pfx_mblur_on", __func__,
                      (uint32_t)(vals[0] * 100.0f), 0u, BS_NIB_FMT_U32, "max_r_px",
                      (uint32_t)vals[1]);
@@ -215,12 +254,17 @@ void bs_host_postfx_apply_env(bs_mem_t *mem, struct bs_nibbler *nibbler,
 void bs_host_postfx_on_input(struct bs_nibbler *nibbler,
                              const bs_forge_polish_service_v1_t *ps,
                              const bs_input_event_t *ev) {
-    if (!ps || !ps->polish || !ps->vt || !ps->vt->pfx_set_user_bypass || !ev) return;
+    if (!ps || !ps->polish || !ps->vt || !ps->vt->pfx_set_user_bypass ||
+        !ps->vt->pfx_get_user_bypass || !ev) {
+        return;
+    }
     /* F9 (macOS virtual keycode 101 = 0x65), non-repeat keydown toggles live Post-FX A/B bypass */
     if (ev->event_type != BS_INPUT_EVENT_KEYDOWN || ev->code != 101u || ev->x != 0) return;
     uint32_t byp = ps->vt->pfx_get_user_bypass(ps->polish) ^ 1u;
     ps->vt->pfx_set_user_bypass(ps->polish, byp);
+    if (!ps->vt->pfx_get_stats) return;
     bs_polish_pfx_stats_t st;
+    (void)bs_mem_zero(NULL, &st, sizeof(st));
     ps->vt->pfx_get_stats(ps->polish, &st);
     if (st.active_stages > 0u || st.auto_bloom_pyramids > 0ull ||
         st.auto_reduce_pyramids > 0ull || st.auto_mblur_runs > 0ull) {

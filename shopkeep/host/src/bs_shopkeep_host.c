@@ -58,6 +58,8 @@ struct bs_host {
     bs_host_plugins_t          *plugins;
     bs_host_policy_t           *policy;
     bs_display_metrics_t        disp_metrics;
+    bs_lock_t                   win_promote_lock;
+    bs_lock_t                   uma_op_lock;
     bs_lock_t                   uma_lock;
     uint8_t                    *uma_pool;
     uint32_t                    uma_pool_bytes;
@@ -958,8 +960,10 @@ bs_host_t *bs_host_create(const bs_host_create_info_t *info) {
     bs_mem_t *host_mem = NULL;
     bs_host_t *h = (bs_host_t *)bs_mem_host_calloc(host_mem, 1u, sizeof(*h));
     if (!h) return NULL;
-    h->host_mem       = host_mem;
-    h->uma_lock       = (bs_lock_t)BS_LOCK_INIT;
+    h->host_mem         = host_mem;
+    h->win_promote_lock = (bs_lock_t)BS_LOCK_INIT;
+    h->uma_op_lock      = (bs_lock_t)BS_LOCK_INIT;
+    h->uma_lock         = (bs_lock_t)BS_LOCK_INIT;
     h->title_lock     = (bs_lock_t)BS_LOCK_INIT;
     h->hotkeys_lock   = (bs_lock_t)BS_LOCK_INIT;
     bs_shopkeep_hotkeys_defaults(&h->hotkeys);
@@ -1025,16 +1029,21 @@ fail:
     return NULL;
 }
 
-void bs_host_fence_callbacks(bs_host_t *h, uint32_t timeout_ms) {
-    if (!h) return;
+static int host_fence_callbacks_ex(bs_host_t *h, uint32_t timeout_ms) {
+    if (!h) return 1;
     __atomic_store_n(&h->tearing_down, 1, __ATOMIC_SEQ_CST);
     bs_window_t *win = host_load_win(h);
     if (win) bs_window_set_hotkey_cb(win, NULL, NULL);
     if (h->core) bs_core_request_stop(h->core);
     (void)bs_waitword_wait(&h->cb_ww, host_cb_idle_pred, h, timeout_ms);
+    return host_cb_idle_pred(h);
 }
 
-static void host_detach_uma_pool(bs_host_t *h) {
+void bs_host_fence_callbacks(bs_host_t *h, uint32_t timeout_ms) {
+    (void)host_fence_callbacks_ex(h, timeout_ms);
+}
+
+static void host_detach_uma_pool_op_locked(bs_host_t *h) {
     if (!h) return;
     bs_lock_lock(&h->uma_lock);
     uint8_t *old_ptr   = h->uma_pool;
@@ -1059,6 +1068,13 @@ static void host_detach_uma_pool(bs_host_t *h) {
     }
 }
 
+static void host_detach_uma_pool(bs_host_t *h) {
+    if (!h) return;
+    bs_lock_lock(&h->uma_op_lock);
+    host_detach_uma_pool_op_locked(h);
+    bs_lock_unlock(&h->uma_op_lock);
+}
+
 static void host_destroy_forge_and_core(bs_host_t *h, int allow_appkit) {
     if (h->forge) {
         bs_forge_destroy(h->forge);
@@ -1074,9 +1090,10 @@ static void host_destroy_forge_and_core(bs_host_t *h, int allow_appkit) {
     }
     bs_host_hud_t *hud = __atomic_exchange_n(&h->hud, NULL, __ATOMIC_ACQ_REL);
     if (hud) {
-        bs_host_hud_stop_async(hud);
         if (allow_appkit) {
             bs_host_hud_destroy(hud);
+        } else {
+            bs_host_hud_destroy_non_appkit(hud);
         }
     }
     host_detach_uma_pool(h);
@@ -1090,13 +1107,13 @@ void bs_host_destroy(bs_host_t *h) {
     if (!h) return;
     bs_host_fence_callbacks(h, BS_FUTEX_INFINITE);
     host_destroy_forge_and_core(h, 1);
-    if (h->win) {
+    bs_window_t *win = __atomic_exchange_n(&h->win, NULL, __ATOMIC_ACQ_REL);
+    if (win) {
         if (h->steam_overlay_id != 0u) {
-            bs_window_overlay_destroy(h->win, h->steam_overlay_id);
+            bs_window_overlay_destroy(win, h->steam_overlay_id);
             h->steam_overlay_id = 0u;
         }
-        bs_window_destroy(h->win);
-        h->win = NULL;
+        bs_window_destroy(win);
     }
     /* Strict reverse-DAG order: dlclose plugins, then tear down shared BS_NIBBLER Engine last. */
     if (h->plugins) {
@@ -1116,7 +1133,11 @@ void bs_host_destroy(bs_host_t *h) {
 
 void bs_host_shutdown_non_appkit(bs_host_t *h) {
     if (!h) return;
-    bs_host_fence_callbacks(h, 250u);
+    if (!host_fence_callbacks_ex(h, 250u)) {
+        bs_host_hud_t *hud = __atomic_exchange_n(&h->hud, NULL, __ATOMIC_ACQ_REL);
+        if (hud) bs_host_hud_stop_async(hud);
+        return;
+    }
     host_destroy_forge_and_core(h, 0);
     if (h->nibbler) {
         bs_nibbler_destroy(h->nibbler);
@@ -1225,7 +1246,8 @@ static void host_run_worker_main(void *arg) {
 int bs_host_run(bs_host_t *h, const bs_host_run_desc_t *desc) {
     if (!h || !desc || !desc->tick_fn) return BS_FORGE_ERR_INVALID;
     __atomic_store_n(&h->quit_requested, 0, __ATOMIC_RELEASE);
-    if (!h->win) {
+    bs_window_t *win = host_load_win(h);
+    if (!win) {
         return host_run_tick_loop(h, desc);
     }
     host_run_worker_ctx_t w = { h, *desc, BS_FORGE_OK };
@@ -1233,7 +1255,7 @@ int bs_host_run(bs_host_t *h, const bs_host_run_desc_t *desc) {
     if (!th) {
         return BS_FORGE_ERR_NOMEM;
     }
-    bs_window_run_loop(h->win);
+    bs_window_run_loop(win);
     __atomic_store_n(&h->quit_requested, 1, __ATOMIC_RELEASE);
     bs_os_thread_join(th);
     return w.result_rc;
@@ -1264,29 +1286,34 @@ int bs_host_ensure_uma_pool(bs_host_t *h, uint32_t byte_len) {
     if (!h || !h->core || byte_len == 0u || byte_len > UINT32_MAX - page_mask) {
         return BS_FORGE_ERR_INVALID;
     }
+    bs_lock_lock(&h->uma_op_lock);
     bs_lock_lock(&h->uma_lock);
-    if (h->uma_pool != NULL && h->uma_pool_bytes > 0u) {
-        bs_lock_unlock(&h->uma_lock);
+    int exists = (h->uma_pool != NULL && h->uma_pool_bytes > 0u) ? 1 : 0;
+    bs_lock_unlock(&h->uma_lock);
+    if (exists) {
+        bs_lock_unlock(&h->uma_op_lock);
         return BS_FORGE_OK;
     }
     const bs_core_resource_contract_v1_t *rvt = bs_core_resource_get_contract_v1();
     bs_core_res_t *res = bs_core_get_res_lane(h->core);
     if (!rvt || !rvt->set_uma_pool || !res) {
-        bs_lock_unlock(&h->uma_lock);
+        bs_lock_unlock(&h->uma_op_lock);
         return BS_FORGE_ERR_INVALID;
     }
     uint64_t aligned64 = 0ull;
     void *p = bs_mem_host_vm_alloc(NULL, (uint64_t)byte_len, &aligned64);
     if (!p || aligned64 == 0ull || aligned64 > (uint64_t)UINT32_MAX) {
         if (p && aligned64 > 0ull) bs_mem_host_vm_free(NULL, p, aligned64);
-        bs_lock_unlock(&h->uma_lock);
+        bs_lock_unlock(&h->uma_op_lock);
         return BS_FORGE_ERR_NOMEM;
     }
     rvt->set_uma_pool(res, (const uint8_t *)p, (uint32_t)aligned64);
+    bs_lock_lock(&h->uma_lock);
     h->uma_pool       = (uint8_t *)p;
     h->uma_pool_bytes = (uint32_t)aligned64;
     h->uma_pool_owned = 1u;
     bs_lock_unlock(&h->uma_lock);
+    bs_lock_unlock(&h->uma_op_lock);
     return BS_FORGE_OK;
 }
 
@@ -1305,15 +1332,17 @@ int bs_host_set_external_uma_pool(bs_host_t *h, void *base, uint32_t byte_len) {
     bs_core_res_t *res = bs_core_get_res_lane(h->core);
     if (!rvt || !rvt->set_uma_pool || !res) return BS_FORGE_ERR_INVALID;
 
-    host_detach_uma_pool(h);
+    bs_lock_lock(&h->uma_op_lock);
+    host_detach_uma_pool_op_locked(h);
     if (base) {
-        bs_lock_lock(&h->uma_lock);
         rvt->set_uma_pool(res, (const uint8_t *)base, byte_len);
+        bs_lock_lock(&h->uma_lock);
         h->uma_pool       = (uint8_t *)base;
         h->uma_pool_bytes = byte_len;
         h->uma_pool_owned = 0u;
         bs_lock_unlock(&h->uma_lock);
     }
+    bs_lock_unlock(&h->uma_op_lock);
     return BS_FORGE_OK;
 }
 
@@ -1329,6 +1358,12 @@ int bs_host_enable_window(bs_host_t *h, const bs_host_create_info_t *info) {
     if (cfg.abi_version != 0u && cfg.abi_version != BS_HOST_ABI_VERSION) return BS_FORGE_ERR_INVALID;
     if (cfg.window_mode == BS_HOST_WINDOW_HEADLESS) return BS_FORGE_ERR_INVALID;
 
+    bs_lock_lock(&h->win_promote_lock);
+    if (host_load_win(h) != NULL) {
+        bs_lock_unlock(&h->win_promote_lock);
+        return BS_FORGE_OK;
+    }
+    bs_display_metrics_t prev_metrics = h->disp_metrics;
     if (cfg.width > 0u)  { h->disp_metrics.display_w = cfg.width;  h->disp_metrics.window_w = cfg.width;  }
     if (cfg.height > 0u) { h->disp_metrics.display_h = cfg.height; h->disp_metrics.window_h = cfg.height; }
     __atomic_store_n(&h->disp_metrics.vsync_disabled, cfg.disable_vsync ? 1u : 0u, __ATOMIC_RELEASE);
@@ -1338,7 +1373,11 @@ int bs_host_enable_window(bs_host_t *h, const bs_host_create_info_t *info) {
     void *layer = NULL, *ovl_layer = NULL;
     int use_iso = 0;
     int rc = host_create_window_and_layers(h, &cfg, &win, &layer, &ovl_layer, &use_iso);
-    if (rc != BS_FORGE_OK || !win) return (rc != BS_FORGE_OK) ? rc : BS_FORGE_ERR_NOMEM;
+    if (rc != BS_FORGE_OK || !win) {
+        h->disp_metrics = prev_metrics;
+        bs_lock_unlock(&h->win_promote_lock);
+        return (rc != BS_FORGE_OK) ? rc : BS_FORGE_ERR_NOMEM;
+    }
 
     if (cfg.window_mode != BS_HOST_WINDOW_EXTERNAL_PRESENT) {
         bs_core_display_attach_t da;
@@ -1364,11 +1403,13 @@ int bs_host_enable_window(bs_host_t *h, const bs_host_create_info_t *info) {
                 h->steam_overlay_id = 0u;
             }
             bs_window_destroy(win);
-            __atomic_store_n(&h->disp_metrics.headless, 1u, __ATOMIC_RELEASE);
+            h->disp_metrics = prev_metrics;
+            bs_lock_unlock(&h->win_promote_lock);
             return BS_FORGE_ERR_INVALID;
         }
     }
     __atomic_store_n(&h->win, win, __ATOMIC_RELEASE);
+    bs_lock_unlock(&h->win_promote_lock);
     host_attach_window_hud(h, win, cfg.renderer_tag);
     bs_window_ensure_app_loop(win);
     return BS_FORGE_OK;
@@ -1409,7 +1450,7 @@ const bs_host_frame_service_v1_t *bs_host_lookup_frame_v1(const bs_forge_service
         svc->host_ctx, BS_HOST_SERVICE_FRAME_V1);
     if (!fs || fs->abi_version != BS_HOST_FRAME_ABI_V1 ||
         fs->size < (uint32_t)sizeof(bs_host_frame_service_v1_t) ||
-        !fs->anvil || !fs->vt) {
+        !fs->anvil || !fs->cmd || !fs->vt) {
         return NULL;
     }
     return fs;
@@ -1444,10 +1485,14 @@ int bs_host_load_hotkeys_file(bs_host_t *h, const char *conf_path) {
     if (!h || !conf_path || !conf_path[0]) return BS_FORGE_ERR_INVALID;
     bs_window_hotkey_table_t tbl;
     int rc = bs_shopkeep_hotkeys_load_file(conf_path, &tbl);
+    if (rc != BS_HOTKEYS_OK) {
+        return (rc == BS_HOTKEYS_ERR_NOENT) ? BS_FORGE_ERR_NOENT : BS_FORGE_ERR_INVALID;
+    }
     bs_os_stat_t st;
+    (void)bs_mem_zero(h->host_mem, &st, sizeof(st));
     int64_t mtime = 0;
     uint64_t fsz  = 0u;
-    if (rc == BS_HOTKEYS_OK && bs_os_stat(conf_path, &st) == 0 && !st.is_dir) {
+    if (bs_os_stat(conf_path, &st) == 0 && !st.is_dir) {
         mtime = st.mtime_sec;
         fsz   = st.byte_size;
     }
@@ -1463,5 +1508,5 @@ int bs_host_load_hotkeys_file(bs_host_t *h, const char *conf_path) {
     __atomic_store_n(&h->hotkeys_last_poll_ns, bs_os_uptime_ns(), __ATOMIC_RELEASE);
     bs_window_t *win = host_load_win(h);
     if (win) bs_window_set_hotkeys(win, &tbl);
-    return (rc == BS_HOTKEYS_OK) ? BS_FORGE_OK : BS_FORGE_ERR_NOENT;
+    return BS_FORGE_OK;
 }

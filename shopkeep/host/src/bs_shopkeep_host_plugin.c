@@ -20,6 +20,7 @@ struct bs_host_plugins {
     bs_lock_t                  lock;
     bs_os_dl_t                *handles[BS_HOST_MAX_PLUGINS];
     uint32_t                   count;
+    uint32_t                   in_flight;
     bs_host_plugin_loaded_cb_t on_loaded;
     void                      *on_loaded_ctx;
 };
@@ -62,71 +63,77 @@ int bs_host_plugins_load(bs_host_plugins_t *p, bs_forge_t *forge,
     if (out_subsys_id) *out_subsys_id = 0u;
 
     bs_lock_lock(&p->lock);
-    int full = (p->count >= BS_HOST_MAX_PLUGINS) ? 1 : 0;
+    if (p->count + p->in_flight >= BS_HOST_MAX_PLUGINS) {
+        bs_lock_unlock(&p->lock);
+        return BS_FORGE_ERR_FULL;
+    }
+    p->in_flight++;
     bs_lock_unlock(&p->lock);
-    if (full) return BS_FORGE_ERR_FULL;
 
+    int rc = BS_FORGE_OK;
+    bs_os_dl_t *dl = NULL;
     const char *load_path = dylib_path;
     char resolved_exec[1024];
     bs_patron_manifest_t manifest;
     int has_manifest = 0;
     bs_os_stat_t st;
+    (void)bs_mem_zero(p->host_mem, &st, sizeof(st));
     if (bs_os_stat(dylib_path, &st) == 0 && st.is_dir) {
-        if (bs_shopkeep_patron_inspect(dylib_path, &manifest) == BS_PATRON_MANIFEST_OK) {
-            has_manifest = 1;
-            int abi_rc = host_plugin_check_manifest_abi(&manifest);
-            if (abi_rc != BS_FORGE_OK) return abi_rc;
+        if (bs_shopkeep_patron_inspect(dylib_path, &manifest) != BS_PATRON_MANIFEST_OK) {
+            rc = BS_FORGE_ERR_INVALID;
+            goto fail_release;
         }
+        has_manifest = 1;
+        rc = host_plugin_check_manifest_abi(&manifest);
+        if (rc != BS_FORGE_OK) goto fail_release;
         if (bs_shopkeep_patron_resolve_exec(dylib_path, resolved_exec, sizeof(resolved_exec)) !=
             BS_PATRON_MANIFEST_OK) {
-            return BS_FORGE_ERR_NOENT;
+            rc = BS_FORGE_ERR_NOENT;
+            goto fail_release;
         }
         load_path = resolved_exec;
     }
 
-    bs_os_dl_t *dl = bs_os_dl_open(load_path);
-    if (!dl) return BS_FORGE_ERR_NOENT;
+    dl = bs_os_dl_open(load_path);
+    if (!dl) { rc = BS_FORGE_ERR_NOENT; goto fail_release; }
 
     bs_forge_plugin_entry_fn_t entry =
         (bs_forge_plugin_entry_fn_t)bs_os_dl_sym(dl, BS_HOST_PLUGIN_EXPORT_SYMBOL);
-    if (!entry) {
-        bs_os_dl_close(dl);
-        return BS_FORGE_ERR_INVALID;
-    }
+    if (!entry) { rc = BS_FORGE_ERR_INVALID; goto fail_release; }
 
     const bs_forge_services_contract_v1_t *abi = entry();
     const uint32_t min_size = (uint32_t)offsetof(bs_forge_services_contract_v1_t, event_priority);
     if (!abi || abi->size < min_size ||
         abi->abi_version != BS_FORGE_ABI_VERSION || !abi->init || !abi->shutdown) {
-        bs_os_dl_close(dl);
-        return BS_FORGE_ERR_INVALID;
+        rc = BS_FORGE_ERR_INVALID;
+        goto fail_release;
     }
 
     uint32_t assigned_id = 0u;
-    int rc = bs_forge_register_contract_ex(forge, abi, &assigned_id);
-    if (rc != BS_FORGE_OK) {
-        bs_os_dl_close(dl);
-        return rc;
-    }
+    rc = bs_forge_register_contract_ex(forge, abi, &assigned_id);
+    if (rc != BS_FORGE_OK) goto fail_release;
 
     bs_lock_lock(&p->lock);
-    if (p->count < BS_HOST_MAX_PLUGINS) {
-        p->handles[p->count++] = dl;
-        bs_host_plugin_loaded_cb_t cb  = p->on_loaded;
-        void                      *ctx = p->on_loaded_ctx;
-        bs_lock_unlock(&p->lock);
-        if (has_manifest && cb) cb(ctx, &manifest);
-        if (out_subsys_id) *out_subsys_id = assigned_id;
-        return BS_FORGE_OK;
-    }
+    p->in_flight--;
+    p->handles[p->count++] = dl;
+    bs_host_plugin_loaded_cb_t cb  = p->on_loaded;
+    void                      *ctx = p->on_loaded_ctx;
     bs_lock_unlock(&p->lock);
-    /* Registered into forge so keep dylib mapped until bs_forge_destroy tears it down. */
-    return BS_FORGE_ERR_FULL;
+    if (has_manifest && cb) cb(ctx, &manifest);
+    if (out_subsys_id) *out_subsys_id = assigned_id;
+    return BS_FORGE_OK;
+
+fail_release:
+    if (dl) bs_os_dl_close(dl);
+    bs_lock_lock(&p->lock);
+    if (p->in_flight > 0u) p->in_flight--;
+    bs_lock_unlock(&p->lock);
+    return rc;
 }
 
 typedef struct host_dir_item {
     uint32_t rank;
-    char     full_path[512];
+    char     full_path[1024];
 } host_dir_item_t;
 
 typedef struct host_dir_collect_ctx {

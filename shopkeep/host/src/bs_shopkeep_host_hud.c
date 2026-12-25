@@ -1,7 +1,7 @@
 /*
  * Blacksmith/shopkeep/host/src/bs_shopkeep_host_hud.c
  * Native Blacksmith Profiler HUD telemetry sampler (5 Hz monotonic update,
- * zero background threads/timers, 100% bs_mem, zero mutable globals).
+ * event-driven waitword worker, zero polling timers, 100% bs_mem, zero mutable globals).
  */
 #include "bs_shopkeep_host_hud.h"
 
@@ -60,10 +60,11 @@ struct bs_host_hud {
     bs_forge_display_contract_v1_t  disp_vt;
     bs_os_thread_t                 *worker;
     bs_waitword_t                   wake_ww;
+    bs_waitword_t                   slot_ww;
     bs_lock_t        lock;
     bs_overlay_id_t  slot_id;
     bs_overlay_id_t  pending_slot_id;
-    uint8_t          slot_creating;
+    uint32_t         slot_creating;
     uint8_t          worker_spawn_failed;
     uint32_t         destroying;
     uint32_t         has_work;
@@ -136,18 +137,38 @@ static void hud_format_temper_tag(const bs_temper_profile_t *tp, char *out, size
     }
 }
 
+static int hud_slot_ready_pred(void *p) {
+    const bs_host_hud_t *h = (const bs_host_hud_t *)p;
+    return (__atomic_load_n(&h->slot_creating, __ATOMIC_ACQUIRE) == 0u ||
+            __atomic_load_n(&h->destroying, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
 static bs_overlay_id_t hud_ensure_slot(bs_host_hud_t *h) {
     if (!h || !h->win) return 0u;
-    bs_lock_lock(&h->lock);
-    if (h->slot_id != 0u || h->slot_creating) {
-        bs_overlay_id_t existing = h->slot_id;
+    uint32_t created_pos = 0u;
+    bs_window_t *win = NULL;
+    for (;;) {
+        bs_lock_lock(&h->lock);
+        if (__atomic_load_n(&h->destroying, __ATOMIC_ACQUIRE) != 0u) {
+            bs_lock_unlock(&h->lock);
+            return 0u;
+        }
+        if (h->slot_id != 0u) {
+            bs_overlay_id_t existing = h->slot_id;
+            bs_lock_unlock(&h->lock);
+            return existing;
+        }
+        if (__atomic_load_n(&h->slot_creating, __ATOMIC_ACQUIRE) != 0u) {
+            bs_lock_unlock(&h->lock);
+            (void)bs_waitword_wait(&h->slot_ww, hud_slot_ready_pred, h, 2000u);
+            continue;
+        }
+        __atomic_store_n(&h->slot_creating, 1u, __ATOMIC_RELEASE);
+        created_pos = h->pos_idx % 6u;
+        win = h->win;
         bs_lock_unlock(&h->lock);
-        return existing;
+        break;
     }
-    h->slot_creating = 1u;
-    uint32_t created_pos = h->pos_idx % 6u;
-    bs_window_t *win = h->win;
-    bs_lock_unlock(&h->lock);
 
     bs_overlay_desc_t desc;
     (void)bs_mem_zero(h->host_mem, &desc, sizeof(desc));
@@ -158,11 +179,12 @@ static bs_overlay_id_t hud_ensure_slot(bs_host_hud_t *h) {
     bs_overlay_id_t id = bs_window_overlay_create(win, &desc);
 
     bs_lock_lock(&h->lock);
-    h->slot_id       = id;
-    h->slot_creating = 0u;
+    h->slot_id = id;
+    __atomic_store_n(&h->slot_creating, 0u, __ATOMIC_RELEASE);
     uint32_t cur_vis = __atomic_load_n(&h->visible, __ATOMIC_ACQUIRE);
     uint32_t cur_pos = h->pos_idx % 6u;
     bs_lock_unlock(&h->lock);
+    bs_waitword_wake_all(&h->slot_ww);
 
     if (id != 0u) {
         if (cur_pos != created_pos) {
@@ -354,6 +376,7 @@ bs_host_hud_t *bs_host_hud_create(bs_mem_t *host_mem, bs_window_t *win,
     (void)bs_forge_display_resolve_v1(&h->disp_vt);
     h->lock     = (bs_lock_t)BS_LOCK_INIT;
     h->wake_ww  = (bs_waitword_t)BS_WAITWORD_INIT;
+    h->slot_ww  = (bs_waitword_t)BS_WAITWORD_INIT;
     h->visible  = start_visible ? 1u : 0u;
     h->pos_idx  = hud_parse_pos_idx(initial_pos_str);
     snprintf(h->renderer_tag, sizeof(h->renderer_tag), "%s",
@@ -444,6 +467,7 @@ void bs_host_hud_stop_async(bs_host_hud_t *hud) {
     bs_os_thread_t *thr = hud->worker;
     hud->worker = NULL;
     bs_lock_unlock(&hud->lock);
+    bs_waitword_wake_all(&hud->slot_ww);
     if (thr) {
         bs_waitword_wake_all(&hud->wake_ww);
         bs_os_thread_join(thr);
@@ -466,13 +490,23 @@ void bs_host_hud_destroy(bs_host_hud_t *hud) {
     bs_mem_host_free(hm, hud);
 }
 
+void bs_host_hud_destroy_non_appkit(bs_host_hud_t *hud) {
+    if (!hud) return;
+    bs_host_hud_stop_async(hud);
+    bs_lock_lock(&hud->lock);
+    hud->slot_id = 0u;
+    bs_lock_unlock(&hud->lock);
+    bs_mem_t *hm = hud->host_mem;
+    bs_mem_host_free(hm, hud);
+}
+
 void bs_host_hud_on_present(bs_host_hud_t *hud) {
     if (!hud) return;
     if (__atomic_load_n(&hud->visible, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&hud->destroying, __ATOMIC_ACQUIRE) != 0u) return;
     uint64_t now_ns = bs_forge_now_ns();
     uint64_t last   = __atomic_load_n(&hud->last_update_ns, __ATOMIC_ACQUIRE);
-    if (last != 0ull && (now_ns - last) < BS_HUD_UPDATE_INTERVAL_NS) return;
+    if (last != 0ull && (now_ns <= last || (now_ns - last) < BS_HUD_UPDATE_INTERVAL_NS)) return;
 
     bs_overlay_id_t slot_id = 0u;
     int do_update = 0;
@@ -481,7 +515,7 @@ void bs_host_hud_on_present(bs_host_hud_t *hud) {
     uint32_t dead     = __atomic_load_n(&hud->destroying, __ATOMIC_ACQUIRE);
     uint64_t cur_last = __atomic_load_n(&hud->last_update_ns, __ATOMIC_ACQUIRE);
     if (vis && !dead && hud->slot_id != 0u &&
-        (cur_last == 0ull || (now_ns - cur_last) >= BS_HUD_UPDATE_INTERVAL_NS)) {
+        (cur_last == 0ull || (now_ns > cur_last && (now_ns - cur_last) >= BS_HUD_UPDATE_INTERVAL_NS))) {
         __atomic_store_n(&hud->last_update_ns, now_ns, __ATOMIC_RELEASE);
         slot_id   = hud->slot_id;
         do_update = 1;

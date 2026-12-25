@@ -24,6 +24,7 @@ bs_host_hud_t *bs_host_hud_create(bs_mem_t *host_mem, bs_window_t *win,
                                   const char *initial_renderer_tag);
 void           bs_host_hud_stop_async(bs_host_hud_t *hud);
 void           bs_host_hud_destroy(bs_host_hud_t *hud);
+void           bs_host_hud_destroy_non_appkit(bs_host_hud_t *hud);
 void           bs_host_hud_set_tags(bs_host_hud_t *hud,
                                     const char *renderer_tag,
                                     const char *upscaler_tag);

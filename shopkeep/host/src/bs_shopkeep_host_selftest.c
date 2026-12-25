@@ -74,7 +74,7 @@ int bs_host_run_gfx_showcase_on_host(bs_host_t *host, const bs_selftest_showcase
     if (c.windowed) { bs_host_run_desc_t rd = { st_tick, &c, 0u }; (void)bs_host_run(host, &rd); }
     else { while (st_tick(host, &c, c.seq, 0.016) == 0) {} }
     if (c.cur < c.count && c.svcs[c.cur] && c.svcs[c.cur]->cleanup) c.svcs[c.cur]->cleanup(c.svcs[c.cur]->ctx);
-    st_ovl_hud_destroy(&c.hud); out->passed = (c.fail_m == 0u && c.pass_m != 0u) ? 1u : 0u;
+    st_ovl_hud_destroy(&c.hud); out->passed = (c.count > 0u && c.cur == c.count && c.fail_m == 0u && c.pass_m != 0u) ? 1u : 0u;
     for (uint32_t i = 0u; i < c.count && !out->err_kind; i++)
         if (!out->stages[i].passed) out->err_kind = out->stages[i].err_kind ? out->stages[i].err_kind : BS_SELFTEST_ERR_RENDER;
     (void)snprintf(out->summary, sizeof(out->summary), out->passed ? "All %u renderer stage(s) passed." : "One or more renderer stages failed.", c.count);
