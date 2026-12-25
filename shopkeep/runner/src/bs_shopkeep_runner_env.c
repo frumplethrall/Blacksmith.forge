@@ -471,6 +471,7 @@ static void build_blacksmith_runtime_env(const bs_runner_paths_t *p, const bs_sh
     char gname[256];
     derive_game_name(p, target_exe, gname, sizeof(gname));
     if (gname[0]) bs_runner_env_add_default(el, "BLACKSMITH_GAME_NAME", gname);
+    if (p->game_icon_path[0]) bs_runner_env_add_default(el, "BLACKSMITH_GAME_ICON_PATH", p->game_icon_path);
     if (p->pso_cache[0]) {
         bs_runner_env_add(el, "BS_CORE_PSO_CACHE_PATH", p->pso_cache);
         bs_runner_env_add(el, "MTLF_CORE_PSO_CACHE_PATH", p->pso_cache);

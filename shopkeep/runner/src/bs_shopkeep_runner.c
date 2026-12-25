@@ -741,10 +741,13 @@ static int exec_wine_launch(const bs_runner_req_t *req, bs_runner_paths_t *p,
 
         const char *no_bun = bs_os_getenv("BLACKSMITH_NO_APP_BUNDLE");
         const char *hl     = bs_os_getenv("BLACKSMITH_HEADLESS");
+        const char *tgt    = (req->target_argc > 0u && req->target_argv) ? req->target_argv[0] : NULL;
         if (req->verb == BS_RUNNER_VERB_WAITFOREXITANDRUN && !req->no_app_bundle &&
             (!no_bun || strcmp(no_bun, "1") != 0) && (!hl || strcmp(hl, "1") != 0)) {
-            const char *tgt = (req->target_argc > 0u && req->target_argv) ? req->target_argv[0] : NULL;
             out->game_mode_bundle_used = bs_runner_prepare_gamemode_bundle(p, tgt);
+        }
+        if (!is_install && (!hl || strcmp(hl, "1") != 0) && !p->game_icon_path[0]) {
+            bs_runner_prepare_game_icon_fallback(p, tgt);
         }
     }
 

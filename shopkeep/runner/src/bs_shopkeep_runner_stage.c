@@ -635,6 +635,48 @@ static void symlink_runner_tree(const bs_runner_paths_t *p, const char *wrap_roo
     }
 }
 
+static int prepare_bundle_game_icon(bs_runner_paths_t *p, const char *target_exe,
+                                    const char *wine_app, int *out_has_icns) {
+    *out_has_icns = 0;
+    if (!target_exe || !target_exe[0]) return 0;
+    char res_dir[512], ico_path[512], icns_path[512];
+    if (bs_runner_join(res_dir, sizeof(res_dir), wine_app, "Contents/Resources") != 0 ||
+        bs_runner_join(ico_path, sizeof(ico_path), res_dir, "AppIcon.ico") != 0 ||
+        bs_runner_join(icns_path, sizeof(icns_path), res_dir, "AppIcon.icns") != 0 ||
+        bs_os_mkdir_p(res_dir) != 0) {
+        return 0;
+    }
+    int ico_rc = bs_shopkeep_pe_extract_icon_ico(target_exe, ico_path);
+    if (ico_rc < 0) return 0;
+    int icns_chg = 0;
+    if (ico_rc > 0 || !bs_os_path_exists(icns_path)) {
+        const char *sips_argv[8] = {
+            "/usr/bin/sips", "-s", "format", "icns", ico_path, "--out", icns_path, NULL
+        };
+        if (bs_os_run_quiet(sips_argv) == 0 && bs_os_path_exists(icns_path)) icns_chg = 1;
+    }
+    if (bs_os_path_exists(icns_path)) {
+        *out_has_icns = 1;
+        bs_runner_str_copy(p->game_icon_path, sizeof(p->game_icon_path), icns_path);
+    } else {
+        bs_runner_str_copy(p->game_icon_path, sizeof(p->game_icon_path), ico_path);
+    }
+    return icns_chg;
+}
+
+void bs_runner_prepare_game_icon_fallback(bs_runner_paths_t *p, const char *target_exe) {
+    if (!p || p->game_icon_path[0] || !target_exe || !target_exe[0] || !p->compat_data[0]) return;
+    char app_dir[512], ico_path[512];
+    if (bs_runner_join(app_dir, sizeof(app_dir), p->compat_data, ".blacksmith-app") != 0 ||
+        bs_runner_join(ico_path, sizeof(ico_path), app_dir, "game_icon.ico") != 0 ||
+        bs_os_mkdir_p(app_dir) != 0) {
+        return;
+    }
+    if (bs_shopkeep_pe_extract_icon_ico(target_exe, ico_path) >= 0) {
+        bs_runner_str_copy(p->game_icon_path, sizeof(p->game_icon_path), ico_path);
+    }
+}
+
 int bs_runner_prepare_gamemode_bundle(bs_runner_paths_t *p, const char *target_exe) {
     if (!p->compat_data[0] || !p->loader_path[0] || !file_is_macho(p->loader_path)) return 0;
     const char *gname = "Blacksmith Game";
@@ -671,6 +713,9 @@ int bs_runner_prepare_gamemode_bundle(bs_runner_paths_t *p, const char *target_e
     if (bs_os_mkdir_p(macos_dir) != 0) return 0;
     if (p->runner_root[0]) symlink_runner_tree(p, wrap_root, unix_dir);
 
+    int has_icns = 0;
+    int icon_chg = prepare_bundle_game_icon(p, target_exe, wine_app, &has_icns);
+
     char safe_id[64];
     bs_runner_sanitize_id(p->app_id, safe_id, sizeof(safe_id));
 
@@ -683,6 +728,7 @@ int bs_runner_prepare_gamemode_bundle(bs_runner_paths_t *p, const char *target_e
                       "  <key>CFBundleName</key><string>%s</string>\n"
                       "  <key>CFBundleIdentifier</key><string>com.blacksmith.game.%s</string>\n"
                       "  <key>CFBundleExecutable</key><string>wine</string>\n"
+                      "%s"
                       "  <key>CFBundlePackageType</key><string>APPL</string>\n"
                       "  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n"
                       "  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>\n"
@@ -690,7 +736,8 @@ int bs_runner_prepare_gamemode_bundle(bs_runner_paths_t *p, const char *target_e
                       "  <key>LSUIElement</key><true/>\n"
                       "  <key>NSHighResolutionCapable</key><true/>\n"
                       "</dict></plist>\n",
-                      safe, safe_id);
+                      safe, safe_id,
+                      has_icns ? "  <key>CFBundleIconFile</key><string>AppIcon</string>\n" : "");
     if (pn <= 0 || (size_t)pn >= sizeof(plist)) return 0;
     int plist_chg = write_if_differs(plist_path, plist, (size_t)pn);
     if (plist_chg < 0) return 0;
@@ -700,7 +747,7 @@ int bs_runner_prepare_gamemode_bundle(bs_runner_paths_t *p, const char *target_e
     (void)bs_os_chmod(wine_dst, 0755u);
     if (!bs_os_path_executable(wine_dst)) return 0;
 
-    if (plist_chg > 0 || bin_chg > 0 || !bs_os_path_exists(sig_path)) {
+    if (plist_chg > 0 || bin_chg > 0 || icon_chg > 0 || !bs_os_path_exists(sig_path)) {
         const char *cs_argv[6] = { "/usr/bin/codesign", "--force", "--sign", "-", wine_app, NULL };
         if (bs_os_run_quiet(cs_argv) != 0) return 0;
     }

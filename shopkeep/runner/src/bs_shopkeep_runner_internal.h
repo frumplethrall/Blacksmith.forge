@@ -51,6 +51,7 @@ typedef struct bs_runner_paths {
     char loader_path[512];
     char wineserver_path[512];
     char exec_loader[512];
+    char game_icon_path[512];
     char steam_pfx_dir[512];
     char dllpath_root[512];
     char run_log_path[512];
@@ -119,6 +120,7 @@ void bs_runner_stage_registries(const bs_runner_paths_t *p, const bs_shelf_plan_
                                 int is_install_verb, bs_runner_stage_state_t *st);
 int  bs_runner_detect_vc140_split(const char *pfx_dir);
 int  bs_runner_prepare_gamemode_bundle(bs_runner_paths_t *p, const char *target_exe);
+void bs_runner_prepare_game_icon_fallback(bs_runner_paths_t *p, const char *target_exe);
 void bs_runner_unwind_staging(const bs_runner_paths_t *p, bs_runner_stage_state_t *st);
 
 #endif /* BS_SHOPKEEP_RUNNER_INTERNAL_H */
