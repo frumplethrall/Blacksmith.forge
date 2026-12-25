@@ -111,10 +111,18 @@ static int cap_normalize_patron(const char *raw, char *out, size_t cap) {
 }
 
 static int cap_entry_pin_match_locked(const bs_forge_caps_t *c, const forge_cap_entry_t *e) {
+    char norm_prov[BS_FORGE_PATRON_NAME_MAX];
+    int has_norm = 0;
+    if (!e->owner_patron[0]) {
+        has_norm = cap_normalize_patron(e->info.provider_name, norm_prov, sizeof(norm_prov));
+    }
     for (uint32_t i = 0u; i < c->pin_count; i++) {
         if (strcmp(c->pins[i].cap_name, e->info.cap_name) != 0) continue;
         if (e->owner_patron[0] && strcmp(c->pins[i].patron, e->owner_patron) == 0) return 1;
-        if (!e->owner_patron[0] && strcmp(c->pins[i].patron, e->info.provider_name) == 0) return 1;
+        if (!e->owner_patron[0]) {
+            if (has_norm && strcmp(c->pins[i].patron, norm_prov) == 0) return 1;
+            if (strcmp(c->pins[i].patron, e->info.provider_name) == 0) return 1;
+        }
     }
     return 0;
 }
@@ -193,19 +201,28 @@ void bs_forge_caps_bind_owner(bs_forge_caps_t *c, uint32_t owner_service_id,
     if (!cap_normalize_patron(owner_name_or_null, norm, sizeof(norm))) return;
 
     bs_lock_lock(&c->lock);
+    int found = 0;
     for (uint32_t i = 0u; i < c->owner_count; i++) {
         if (c->owners[i].owner_id == owner_service_id) {
             cap_copy_str(c->owners[i].patron, sizeof(c->owners[i].patron), norm);
-            bs_lock_unlock(&c->lock);
-            return;
+            found = 1;
+            break;
         }
     }
-    if (c->owner_count < BS_FORGE_MAX_OWNERS) {
+    if (!found && c->owner_count < BS_FORGE_MAX_OWNERS) {
         c->owners[c->owner_count].owner_id = owner_service_id;
         cap_copy_str(c->owners[c->owner_count].patron,
                      sizeof(c->owners[c->owner_count].patron), norm);
         c->owner_count++;
     }
+    int refreshed = 0;
+    for (uint32_t i = 0u; i < c->count; i++) {
+        if (c->entries[i].info.owner_service_id == owner_service_id) {
+            cap_copy_str(c->entries[i].owner_patron, sizeof(c->entries[i].owner_patron), norm);
+            refreshed = 1;
+        }
+    }
+    if (refreshed) cap_resort_locked(c);
     bs_lock_unlock(&c->lock);
 }
 
@@ -213,7 +230,9 @@ int bs_forge_caps_register(bs_forge_caps_t *c, uint32_t owner_service_id,
                            const bs_cap_desc_v1_t *desc) {
     if (!c || !desc || desc->size < (uint32_t)sizeof(bs_cap_desc_v1_t) ||
         !cap_domain_valid(desc->domain) || !desc->cap_name || !desc->cap_name[0] ||
-        !desc->provider_name || !desc->provider_name[0] || !desc->service_ptr) {
+        !desc->provider_name || !desc->provider_name[0] || !desc->service_ptr ||
+        strlen(desc->cap_name) >= BS_CAP_NAME_MAX ||
+        strlen(desc->provider_name) >= BS_CAP_NAME_MAX) {
         return BS_FORGE_ERR_INVALID;
     }
 
@@ -325,7 +344,9 @@ int bs_forge_caps_set_authority(bs_forge_caps_t *c,
 
 int bs_forge_caps_set_cap_pin(bs_forge_caps_t *c, const char *cap_name,
                               const char *patron_name_or_null) {
-    if (!c || !cap_name || !cap_name[0]) return BS_FORGE_ERR_INVALID;
+    if (!c || !cap_name || !cap_name[0] || strlen(cap_name) >= BS_CAP_NAME_MAX) {
+        return BS_FORGE_ERR_INVALID;
+    }
     bs_lock_lock(&c->lock);
     uint32_t idx = c->pin_count;
     for (uint32_t i = 0u; i < c->pin_count; i++) {

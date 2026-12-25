@@ -1,9 +1,9 @@
 /*
  * Blacksmith/forge/src/bs_forge_host.c
- * Sealed Pure-C11 Forge Host:
- *  - Duplicate-ID-rejecting Tier-1 subsystem registry
- *  - Cross-subsystem versioned service discovery (zero globals)
- *  - Thread-safe event routing
+ * Sealed Pure-C23 Forge Host:
+ *  - Duplicate-ID-rejecting Patron contract registry
+ *  - Cross-Patron versioned service discovery (zero globals)
+ *  - Thread-safe unlocked event & async callback routing
  *  - Boot-resolved Option A Forge doorway publication
  */
 #include "bs_forge_internal.h"
@@ -13,7 +13,6 @@
 #include "bs_forge_config_contract.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 uint64_t bs_forge_now_ns(void) {
@@ -110,8 +109,8 @@ const struct bs_forge_window_service_v1 *bs_forge_lookup_window_v1(const bs_forg
     if (!svc || !svc->lookup_service || !svc->host_ctx) return NULL;
     const bs_forge_window_service_v1_t *ws = (const bs_forge_window_service_v1_t *)svc->lookup_service(
         svc->host_ctx, BS_FORGE_SERVICE_WINDOW_V1);
-    if (!ws || ws->abi_version != BS_FORGE_WINDOW_CONTRACT_ABI_V1 ||
-        ws->size < (uint32_t)sizeof(bs_forge_window_service_v1_t)) {
+    const uint32_t min_size = (uint32_t)offsetof(bs_forge_window_service_v1_t, set_window_title);
+    if (!ws || ws->abi_version != BS_FORGE_WINDOW_CONTRACT_ABI_V1 || ws->size < min_size) {
         return NULL;
     }
     return ws;
@@ -243,19 +242,26 @@ static void forge_dispatch_async_job(void *ctx, uint32_t target_subsys_id,
                                      uint32_t job_kind, const void *data, uint32_t len) {
     bs_forge_t *f = (bs_forge_t *)ctx;
     if (!f) return;
+    int (*fn)(void *, uint32_t, const void *, uint32_t) = NULL;
+    void *sub_ctx = NULL;
+    bs_forge_subsys_prof_t *prof = NULL;
     bs_rwlock_rdlock(f->reg_lock);
     for (uint32_t i = 0u; i < f->subsys_count; i++) {
         bs_forge_subsys_slot_t *s = &f->subsys[i];
         if (s->abi && s->service_id == target_subsys_id && s->abi->on_async_job) {
-            uint64_t t0 = f->enable_profile ? bs_forge_now_ns() : 0ull;
-            (void)s->abi->on_async_job(s->ctx, job_kind, data, len);
-            if (f->enable_profile) {
-                bs_forge_prof_record_async(&s->prof, bs_forge_now_ns() - t0);
-            }
+            fn      = s->abi->on_async_job;
+            sub_ctx = s->ctx;
+            prof    = &s->prof;
             break;
         }
     }
     bs_rwlock_unlock(f->reg_lock);
+    if (!fn) return;
+    uint64_t t0 = f->enable_profile ? bs_forge_now_ns() : 0ull;
+    (void)fn(sub_ctx, job_kind, data, len);
+    if (f->enable_profile) {
+        bs_forge_prof_record_async(prof, bs_forge_now_ns() - t0);
+    }
 }
 
 static void forge_init_core_doorways(bs_forge_t *f, bs_core_t *core) {
@@ -438,6 +444,14 @@ static int forge_has_conflict_locked(const bs_forge_t *f, uint32_t service_id, c
             return 1;
         }
     }
+    for (uint32_t i = 0u; i < BS_FORGE_MAX_SUBSYS; i++) {
+        const bs_forge_pending_reg_t *p = &f->pending_regs[i];
+        if (!p->active) continue;
+        if (service_id != 0u && p->service_id == service_id) return 1;
+        if (name && name[0] && p->name && p->name[0] && strcmp(p->name, name) == 0) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -447,6 +461,29 @@ static uint32_t forge_pick_dynamic_id_locked(bs_forge_t *f) {
         if (cand < BS_FORGE_DYNAMIC_ID_BASE) continue;
         if (!forge_has_conflict_locked(f, cand, NULL)) return cand;
     }
+}
+
+static int forge_reserve_pending_locked(bs_forge_t *f, uint32_t req_id, const char *name,
+                                        uint32_t *out_id, uint32_t *out_pidx) {
+    uint32_t active_pending = 0u;
+    int free_idx = -1;
+    for (uint32_t i = 0u; i < BS_FORGE_MAX_SUBSYS; i++) {
+        if (f->pending_regs[i].active) active_pending++;
+        else if (free_idx < 0) free_idx = (int)i;
+    }
+    if (f->subsys_count + active_pending >= BS_FORGE_MAX_SUBSYS || free_idx < 0) {
+        return BS_FORGE_ERR_FULL;
+    }
+    if (forge_has_conflict_locked(f, req_id, name)) {
+        return BS_FORGE_ERR_DUP_ID;
+    }
+    uint32_t assigned = (req_id != 0u) ? req_id : forge_pick_dynamic_id_locked(f);
+    f->pending_regs[free_idx].service_id = assigned;
+    f->pending_regs[free_idx].name       = name;
+    f->pending_regs[free_idx].active     = 1;
+    *out_id   = assigned;
+    *out_pidx = (uint32_t)free_idx;
+    return BS_FORGE_OK;
 }
 
 static void forge_insert_event_order_locked(bs_forge_t *f, uint32_t slot_idx, int32_t prio) {
@@ -470,18 +507,13 @@ int bs_forge_register_contract_ex(bs_forge_t *f, const bs_forge_services_contrac
         (uint32_t)(offsetof(bs_forge_services_contract_v1_t, event_priority) + sizeof(int32_t));
     const int32_t prio = (abi->size >= prio_end) ? abi->event_priority : BS_FORGE_PRIO_NORMAL;
 
-    /* Pre-check duplicate ID/name & capacity without holding lock across init(). */
-    bs_rwlock_rdlock(f->reg_lock);
-    if (f->subsys_count >= BS_FORGE_MAX_SUBSYS) {
-        bs_rwlock_unlock(f->reg_lock);
-        return BS_FORGE_ERR_FULL;
-    }
-    if (forge_has_conflict_locked(f, abi->service_id, abi->name)) {
-        bs_rwlock_unlock(f->reg_lock);
-        return BS_FORGE_ERR_DUP_ID;
-    }
-    uint32_t assigned_id = (abi->service_id != 0u) ? abi->service_id : forge_pick_dynamic_id_locked(f);
+    /* Reserve ID, name, and slot capacity atomically before running unlocked init(). */
+    uint32_t assigned_id = 0u;
+    uint32_t pidx = 0u;
+    bs_rwlock_wrlock(f->reg_lock);
+    int rrc = forge_reserve_pending_locked(f, abi->service_id, abi->name, &assigned_id, &pidx);
     bs_rwlock_unlock(f->reg_lock);
+    if (rrc != BS_FORGE_OK) return rrc;
 
     if (f->caps && assigned_id != 0u) {
         bs_forge_caps_bind_owner(f->caps, assigned_id, abi->name);
@@ -491,6 +523,11 @@ int bs_forge_register_contract_ex(bs_forge_t *f, const bs_forge_services_contrac
     void *ctx = NULL;
     int rc = abi->init(&local_svc, &ctx);
     if (rc != BS_FORGE_OK) {
+        bs_rwlock_wrlock(f->reg_lock);
+        f->pending_regs[pidx].active     = 0;
+        f->pending_regs[pidx].service_id = 0u;
+        f->pending_regs[pidx].name       = NULL;
+        bs_rwlock_unlock(f->reg_lock);
         if (f->caps && assigned_id != 0u) {
             bs_forge_caps_release_owner(f->caps, assigned_id);
         }
@@ -498,23 +535,16 @@ int bs_forge_register_contract_ex(bs_forge_t *f, const bs_forge_services_contrac
     }
 
     bs_rwlock_wrlock(f->reg_lock);
-    if (f->subsys_count >= BS_FORGE_MAX_SUBSYS) {
+    f->pending_regs[pidx].active     = 0;
+    f->pending_regs[pidx].service_id = 0u;
+    f->pending_regs[pidx].name       = NULL;
+    uint32_t slot_idx = f->subsys_count;
+    if (slot_idx >= BS_FORGE_MAX_SUBSYS) {
         bs_rwlock_unlock(f->reg_lock);
         abi->shutdown(ctx);
-        if (f->caps && assigned_id != 0u) {
-            bs_forge_caps_release_owner(f->caps, assigned_id);
-        }
+        if (f->caps && assigned_id != 0u) bs_forge_caps_release_owner(f->caps, assigned_id);
         return BS_FORGE_ERR_FULL;
     }
-    if (forge_has_conflict_locked(f, assigned_id, abi->name)) {
-        bs_rwlock_unlock(f->reg_lock);
-        abi->shutdown(ctx);
-        if (f->caps && assigned_id != 0u) {
-            bs_forge_caps_release_owner(f->caps, assigned_id);
-        }
-        return BS_FORGE_ERR_DUP_ID;
-    }
-    uint32_t slot_idx = f->subsys_count;
     bs_forge_subsys_slot_t *slot = &f->subsys[slot_idx];
     (void)bs_mem_zero(f->mem, slot, sizeof(*slot));
     slot->abi            = abi;
@@ -522,7 +552,7 @@ int bs_forge_register_contract_ex(bs_forge_t *f, const bs_forge_services_contrac
     slot->service_id     = assigned_id;
     slot->event_priority = prio;
     forge_insert_event_order_locked(f, slot_idx, prio);
-    f->subsys_count++;
+    __atomic_store_n(&f->subsys_count, slot_idx + 1u, __ATOMIC_RELEASE);
     bs_rwlock_unlock(f->reg_lock);
     if (out_service_id) *out_service_id = assigned_id;
     return BS_FORGE_OK;
@@ -533,7 +563,10 @@ int bs_forge_register_contract(bs_forge_t *f, const bs_forge_services_contract_v
 }
 
 int bs_forge_register_host_service(bs_forge_t *f, const char *service_name, void *service_ptr) {
-    if (!f || !service_name || !service_name[0] || !service_ptr) return BS_FORGE_ERR_INVALID;
+    if (!f || !service_name || !service_name[0] || !service_ptr ||
+        strlen(service_name) >= sizeof(f->host_svcs[0].name)) {
+        return BS_FORGE_ERR_INVALID;
+    }
     bs_rwlock_wrlock(f->reg_lock);
     for (uint32_t i = 0u; i < f->host_svc_count; i++) {
         if (strcmp(f->host_svcs[i].name, service_name) == 0) {
@@ -570,6 +603,8 @@ void bs_forge_unregister_host_service(bs_forge_t *f, const char *service_name) {
 void *bs_forge_lookup_service(bs_forge_t *f, const char *service_name) {
     if (!f || !service_name || !service_name[0]) return NULL;
     void *found = NULL;
+    struct { void *(*query_fn)(void *, const char *); void *ctx; } qsnap[BS_FORGE_MAX_SUBSYS];
+    uint32_t qcount = 0u;
     bs_rwlock_rdlock(f->reg_lock);
     for (uint32_t i = 0u; i < f->host_svc_count; i++) {
         if (strcmp(f->host_svcs[i].name, service_name) == 0) {
@@ -598,12 +633,16 @@ void *bs_forge_lookup_service(bs_forge_t *f, const char *service_name) {
     }
     for (uint32_t i = 0u; !found && i < f->subsys_count; i++) {
         const bs_forge_services_contract_v1_t *abi = f->subsys[i].abi;
-        if (abi && abi->query_service) {
-            found = abi->query_service(f->subsys[i].ctx, service_name);
-            if (found) break;
+        if (abi && abi->query_service && qcount < BS_FORGE_MAX_SUBSYS) {
+            qsnap[qcount].query_fn = abi->query_service;
+            qsnap[qcount].ctx      = f->subsys[i].ctx;
+            qcount++;
         }
     }
     bs_rwlock_unlock(f->reg_lock);
+    for (uint32_t i = 0u; !found && i < qcount; i++) {
+        found = qsnap[i].query_fn(qsnap[i].ctx, service_name);
+    }
     return found;
 }
 
@@ -648,15 +687,29 @@ int bs_forge_dispatch_event(bs_forge_t *f, uint32_t event_kind,
     if (!f) return BS_FORGE_ERR_INVALID;
     __atomic_fetch_add(&f->events_dispatched, 1ull, __ATOMIC_RELAXED);
 
-    int first_err = BS_FORGE_OK;
+    struct {
+        int (*on_event)(void *, uint32_t, const void *, uint32_t);
+        void                   *ctx;
+        bs_forge_subsys_prof_t *prof;
+    } snap[BS_FORGE_MAX_SUBSYS];
+    uint32_t count = 0u;
     bs_rwlock_rdlock(f->reg_lock);
-    for (uint32_t i = 0u; i < f->subsys_count; i++) {
+    for (uint32_t i = 0u; i < f->subsys_count && count < BS_FORGE_MAX_SUBSYS; i++) {
         bs_forge_subsys_slot_t *s = &f->subsys[f->event_order[i]];
         if (!s->abi || !s->abi->on_event) continue;
+        snap[count].on_event = s->abi->on_event;
+        snap[count].ctx      = s->ctx;
+        snap[count].prof     = &s->prof;
+        count++;
+    }
+    bs_rwlock_unlock(f->reg_lock);
+
+    int first_err = BS_FORGE_OK;
+    for (uint32_t i = 0u; i < count; i++) {
         uint64_t t0 = f->enable_profile ? bs_forge_now_ns() : 0ull;
-        int rc = s->abi->on_event(s->ctx, event_kind, body, len);
+        int rc = snap[i].on_event(snap[i].ctx, event_kind, body, len);
         if (f->enable_profile) {
-            bs_forge_prof_record_event(&s->prof, bs_forge_now_ns() - t0);
+            bs_forge_prof_record_event(snap[i].prof, bs_forge_now_ns() - t0);
         }
         if (rc == BS_FORGE_CONSUMED) {
             first_err = BS_FORGE_CONSUMED;
@@ -666,7 +719,6 @@ int bs_forge_dispatch_event(bs_forge_t *f, uint32_t event_kind,
             first_err = rc;
         }
     }
-    bs_rwlock_unlock(f->reg_lock);
     return first_err;
 }
 

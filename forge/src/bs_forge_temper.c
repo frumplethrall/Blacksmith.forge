@@ -14,6 +14,7 @@
 #include "bs_core_resource_contract.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +55,8 @@ typedef struct temper_preset {
     T_BIT(BS_TEMPER_FEAT_DYN_LIBS)         | T_BIT(BS_TEMPER_FEAT_ATOMIC_FLOAT) | \
     T_BIT(BS_TEMPER_FEAT_METAL4_1)         | T_BIT(BS_TEMPER_FEAT_ALPHA0_BORDER_ERRATA))
 
-#define T_APPLE8_BASE (T_APPLE7_BASE | T_BIT(BS_TEMPER_FEAT_ATOMIC_U64_MINMAX))
+#define T_APPLE8_BASE (T_APPLE7_BASE | T_BIT(BS_TEMPER_FEAT_ATOMIC_U64_MINMAX) | \
+                       T_BIT(BS_TEMPER_FEAT_LOSSY_COMPRESSION))
 #define T_APPLE9_BASE (T_APPLE8_BASE | T_BIT(BS_TEMPER_FEAT_RAYTRACING_HW) | \
                        T_BIT(BS_TEMPER_FEAT_DYNAMIC_CACHING) | T_BIT(BS_TEMPER_FEAT_PLACEMENT_SPARSE))
 #define T_APPLE10_BASE (T_APPLE9_BASE | T_BIT(BS_TEMPER_FEAT_TENSOR_NEURAL))
@@ -127,6 +129,7 @@ static const temper_feat_name_t kTemperFeatNames[] = {
     { "rgb_texbuf",          BS_TEMPER_FEAT_RGB_TEXBUF          },
     { "metal4_1",            BS_TEMPER_FEAT_METAL4_1            },
     { "alpha0_border_errata",BS_TEMPER_FEAT_ALPHA0_BORDER_ERRATA},
+    { "lossy_compression",   BS_TEMPER_FEAT_LOSSY_COMPRESSION   },
 };
 
 static void temper_copy_str(char *dst, size_t cap, const char *src) {
@@ -221,6 +224,7 @@ static constexpr temper_core_flag_map_t kCoreFlagMap[] = {
     { BS_CORE_HW_FEAT_ATOMIC_FLOAT,         1u, BS_TEMPER_FEAT_ATOMIC_FLOAT         },
     { BS_CORE_HW_FEAT_ATOMIC_U64_MINMAX,    1u, BS_TEMPER_FEAT_ATOMIC_U64_MINMAX    },
     { BS_CORE_HW_FEAT_ALPHA0_BORDER_ERRATA, 1u, BS_TEMPER_FEAT_ALPHA0_BORDER_ERRATA },
+    { BS_CORE_HW_FEAT_LOSSY_COMPRESSION,    1u, BS_TEMPER_FEAT_LOSSY_COMPRESSION    },
 };
 
 static void temper_populate_os(bs_temper_profile_t *p, const bs_os_hw_info_t *hw) {
@@ -234,8 +238,10 @@ static void temper_populate_os(bs_temper_profile_t *p, const bs_os_hw_info_t *hw
     p->super_cores         = hw->super_cores;
     p->perf_cores          = hw->perf_cores;
     p->eff_cores           = hw->eff_cores;
-    p->perf_level_count    = hw->perf_level_count;
-    for (uint32_t i = 0u; i < hw->perf_level_count && i < BS_TEMPER_MAX_PERF_LEVELS; i++) {
+    uint32_t pl_cnt = (hw->perf_level_count < BS_TEMPER_MAX_PERF_LEVELS)
+                          ? hw->perf_level_count : BS_TEMPER_MAX_PERF_LEVELS;
+    p->perf_level_count    = pl_cnt;
+    for (uint32_t i = 0u; i < pl_cnt; i++) {
         temper_copy_str(p->perf_levels[i].name, sizeof(p->perf_levels[i].name), hw->perf_levels[i].name);
         p->perf_levels[i].physical_cpus = hw->perf_levels[i].physical_cpus;
         p->perf_levels[i].logical_cpus  = hw->perf_levels[i].logical_cpus;
@@ -444,6 +450,20 @@ static void temper_apply_feat_list(bs_temper_profile_t *p, uint64_t live_hw,
     }
 }
 
+static int temper_parse_u64_strict(const char *val, uint64_t *out) {
+    if (!val || !val[0] || !out) return 0;
+    while (*val && isspace((unsigned char)*val)) val++;
+    if (!*val || *val == '-') return 0;
+    errno = 0;
+    char *end = nullptr;
+    unsigned long long v = strtoull(val, &end, 0);
+    if (end == val || errno == ERANGE) return 0;
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end != '\0') return 0;
+    *out = (uint64_t)v;
+    return 1;
+}
+
 static void temper_apply_kv(bs_temper_profile_t *p, const temper_live_bounds_t *live,
                             temper_core_override_t *co, const char *key, const char *val) {
     if (strcasecmp(key, "base") == 0) {
@@ -465,26 +485,22 @@ static void temper_apply_kv(bs_temper_profile_t *p, const temper_live_bounds_t *
         temper_apply_feat_list(p, live->hw_feats, val, strcasecmp(key, "sw_emulate") == 0 ? 1 : 0);
         return;
     }
-    if (strcasecmp(key, "super_cores") == 0) {
-        co->super_cores = (uint32_t)strtoull(val, nullptr, 0);
-        co->dirty       = 1;
-        return;
-    }
-    if (strcasecmp(key, "perf_cores") == 0) {
-        co->perf_cores = (uint32_t)strtoull(val, nullptr, 0);
-        co->dirty      = 1;
-        return;
-    }
-    if (strcasecmp(key, "eff_cores") == 0) {
-        co->eff_cores = (uint32_t)strtoull(val, nullptr, 0);
-        co->dirty     = 1;
+    uint64_t parsed = 0ull;
+    if (strcasecmp(key, "super_cores") == 0 || strcasecmp(key, "perf_cores") == 0 ||
+        strcasecmp(key, "eff_cores") == 0) {
+        if (!temper_parse_u64_strict(val, &parsed)) return;
+        uint32_t v32 = (parsed > UINT32_MAX) ? UINT32_MAX : (uint32_t)parsed;
+        if (strcasecmp(key, "super_cores") == 0) co->super_cores = v32;
+        else if (strcasecmp(key, "perf_cores") == 0) co->perf_cores = v32;
+        else co->eff_cores = v32;
+        co->dirty = 1;
         return;
     }
     uint8_t *base = (uint8_t *)p;
     size_t n = sizeof(kTemperKvSpecs) / sizeof(kTemperKvSpecs[0]);
     for (size_t i = 0u; i < n; i++) {
         if (strcasecmp(kTemperKvSpecs[i].key, key) != 0) continue;
-        uint64_t parsed = strtoull(val, nullptr, 0);
+        if (!temper_parse_u64_strict(val, &parsed)) return;
         if (kTemperKvSpecs[i].kind == TKV_U64_CLAMP) {
             uint64_t cur = 0ull;
             (void)bs_mem_copy(nullptr, &cur, sizeof(cur), base + kTemperKvSpecs[i].offset, sizeof(cur));
@@ -492,9 +508,11 @@ static void temper_apply_kv(bs_temper_profile_t *p, const temper_live_bounds_t *
             (void)bs_mem_copy(nullptr, base + kTemperKvSpecs[i].offset, sizeof(next), &next, sizeof(next));
         } else {
             uint32_t cur = 0u;
+            uint32_t p32 = (parsed > UINT32_MAX) ? UINT32_MAX : (uint32_t)parsed;
             (void)bs_mem_copy(nullptr, &cur, sizeof(cur), base + kTemperKvSpecs[i].offset, sizeof(cur));
-            uint32_t next = temper_min_u32(cur, (uint32_t)parsed);
+            uint32_t next = temper_min_u32(cur, p32);
             (void)bs_mem_copy(nullptr, base + kTemperKvSpecs[i].offset, sizeof(next), &next, sizeof(next));
+            if (p->apple_gpu_family < 10u) p->max_tensor_rank = 0u;
         }
         return;
     }
@@ -563,7 +581,7 @@ static const temper_win_gpu_spec_t *temper_pick_win_gpu_auto(const bs_temper_pro
     int pro_c = (strstr(p->temper_id, "_pro")   != nullptr);
     if ((p->apple_gpu_family >= 9u && (max_c || ultra) && ws >= (24ull << 30)) ||
         (p->apple_gpu_family >= 8u && ultra && ws >= (40ull << 30))) return &kWinGpuCatalog[2];
-    if ((p->apple_gpu_family >= 9u && (pro_c || ws >= (16ull << 30)) && ws >= (16ull << 30)) ||
+    if ((p->apple_gpu_family >= 9u && (pro_c || ws >= (16ull << 30))) ||
         max_c || ultra) return &kWinGpuCatalog[1];
     return &kWinGpuCatalog[0];
 }
@@ -600,8 +618,10 @@ bs_forge_temper_t *bs_forge_temper_create(bs_mem_t *mem, const struct bs_core *c
     t->profile.abi_version = BS_TEMPER_ABI_VERSION;
 
     bs_os_hw_info_t hw;
-    (void)bs_os_query_hw_info(&hw);
-    temper_populate_os(&t->profile, &hw);
+    (void)bs_mem_zero(mem, &hw, sizeof(hw));
+    if (bs_os_query_hw_info(&hw) == 0) {
+        temper_populate_os(&t->profile, &hw);
+    }
 
     const temper_preset_t *matched = temper_match_chip_name(t->profile.chip_name);
     if (core) {

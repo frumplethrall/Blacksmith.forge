@@ -178,6 +178,89 @@ int bs_forge_frame_resolve_v1(bs_forge_frame_contract_v1_t *out) {
     return BS_FORGE_OK;
 }
 
+static const bs_forge_frame_tex_policy_v1_t kForgeFrameTexPolicyV1 = {
+    .size                       = (uint32_t)sizeof(bs_forge_frame_tex_policy_v1_t),
+    .abi_version                = BS_FORGE_FRAME_TEX_POLICY_ABI_V1,
+    .plan_tex_usage             = bs_anvil_plan_tex_usage,
+    .register_tex_ex            = bs_anvil_register_tex_ex,
+    .tex_require_usage          = bs_anvil_tex_require_usage,
+    .tex_note_pass_use          = bs_anvil_tex_note_pass_use,
+    .tex_note_external_read     = bs_anvil_tex_note_external_read,
+    .tex_should_promote_memless = bs_anvil_tex_should_promote_memless,
+    .get_tex_policy_stats       = bs_anvil_get_tex_policy_stats,
+};
+
+const bs_forge_frame_tex_policy_v1_t *bs_forge_frame_get_tex_policy_v1(void) {
+    return &kForgeFrameTexPolicyV1;
+}
+
+static const bs_forge_frame_heap_alias_v1_t kForgeFrameHeapAliasV1 = {
+    .size                  = (uint32_t)sizeof(bs_forge_frame_heap_alias_v1_t),
+    .abi_version           = BS_FORGE_FRAME_HEAP_ALIAS_ABI_V1,
+    .heap_plan_frame       = bs_anvil_heap_plan_frame,
+    .transient_acquire_tex = bs_anvil_transient_acquire_tex,
+    .transient_release_tex = bs_anvil_transient_release_tex,
+    .transient_get_stats   = bs_anvil_transient_get_stats,
+};
+
+const bs_forge_frame_heap_alias_v1_t *bs_forge_frame_get_heap_alias_v1(void) {
+    return &kForgeFrameHeapAliasV1;
+}
+
+static const bs_forge_frame_pass_fusion_v1_t kForgeFramePassFusionV1 = {
+    .size                            = (uint32_t)sizeof(bs_forge_frame_pass_fusion_v1_t),
+    .abi_version                     = BS_FORGE_FRAME_PASS_FUSION_ABI_V1,
+    .plan_pass_fusion                = bs_anvil_plan_pass_fusion,
+    .emit_color_attachment_map       = bs_anvil_emit_color_attachment_map,
+    .stream_rec_color_attachment_map = bs_anvil_stream_rec_color_attachment_map,
+    .stream_rec_pass_begin_ex        = bs_anvil_stream_rec_pass_begin_ex,
+    .get_fusion_stats                = bs_anvil_get_fusion_stats,
+};
+
+const bs_forge_frame_pass_fusion_v1_t *bs_forge_frame_get_pass_fusion_v1(void) {
+    return &kForgeFramePassFusionV1;
+}
+
+static const bs_forge_frame_stream_stitch_v1_t kForgeFrameStreamStitchV1 = {
+    (uint32_t)sizeof(bs_forge_frame_stream_stitch_v1_t),
+    BS_FORGE_FRAME_STREAM_STITCH_ABI_V1,
+    bs_anvil_plan_parallel_stitch,
+    bs_anvil_merge_streams_parallel,
+    bs_anvil_get_stitch_stats,
+};
+
+const bs_forge_frame_stream_stitch_v1_t *bs_forge_frame_get_stream_stitch_v1(void) {
+    return &kForgeFrameStreamStitchV1;
+}
+
+static const bs_forge_frame_hsr_deferred_v1_t kForgeFrameHsrDeferredV1 = {
+    (uint32_t)sizeof(bs_forge_frame_hsr_deferred_v1_t),
+    BS_FORGE_FRAME_HSR_DEFERRED_ABI_V1,
+    bs_anvil_plan_hsr_order,
+    bs_anvil_plan_deferred_fusion,
+    bs_anvil_get_hsr_deferred_stats,
+};
+
+const bs_forge_frame_hsr_deferred_v1_t *bs_forge_frame_get_hsr_deferred_v1(void) {
+    return &kForgeFrameHsrDeferredV1;
+}
+
+static const bs_forge_frame_upload_policy_v1_t kForgeFrameUploadPolicyV1 = {
+    (uint32_t)sizeof(bs_forge_frame_upload_policy_v1_t),
+    BS_FORGE_FRAME_UPLOAD_POLICY_ABI_V1,
+    bs_anvil_tex_note_upload,
+    bs_anvil_tex_check_cold_demote,
+    bs_anvil_emit_gen_mipmaps,
+    bs_anvil_stream_rec_gen_mipmaps,
+    bs_anvil_emit_unpack_tex,
+    bs_anvil_stream_rec_unpack_tex,
+    bs_anvil_get_upload_stats,
+};
+
+const bs_forge_frame_upload_policy_v1_t *bs_forge_frame_get_upload_policy_v1(void) {
+    return &kForgeFrameUploadPolicyV1;
+}
+
 struct bs_anvil *bs_forge_frame_create_anvil_v1(const bs_forge_services_v1_t *svc,
                                                 void (*on_remap)(void *, uint32_t, uint32_t),
                                                 void *user_ctx) {

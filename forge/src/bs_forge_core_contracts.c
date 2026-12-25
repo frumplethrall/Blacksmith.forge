@@ -276,6 +276,7 @@ int bs_forge_frame_resolve_core_v1(bs_forge_frame_contract_v1_t *out) {
     const bs_core_cmd_contract_v1_t *cc = bs_core_cmd_get_contract_v1();
     if (!cc || cc->abi_version != BS_CORE_CMD_CONTRACT_ABI_V1) return BS_FORGE_ERR_INVALID;
 
+    (void)bs_mem_zero(NULL, out, sizeof(*out));
     out->size                         = (uint32_t)sizeof(*out);
     out->abi_version                  = BS_FORGE_FRAME_CONTRACT_ABI_V1;
     out->cmd_get_stats                = cc->get_stats;

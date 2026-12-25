@@ -10,9 +10,6 @@
 #include "bs_bellows_mem_ops.h"
 #include "bs_bellows_os.h"
 
-#include <stdlib.h>
-#include <string.h>
-
 #define BS_FORGE_INLINE_JOB_MAX  256u
 #define BS_FORGE_IDLE_RETIRE_MS  500u
 
@@ -192,9 +189,17 @@ static int bs_forge_spawn_worker(bs_forge_async_t *pool, int check_demand) {
 
     uint32_t slot = (uint32_t)chosen;
     int rc = BS_FORGE_OK;
+    int skip_spawn = 0;
+    if (did_reclaim && check_demand && !pool->stop) {
+        uint32_t cur_cnt = __atomic_load_n(&pool->count, __ATOMIC_ACQUIRE);
+        uint32_t cur_act = __atomic_load_n(&pool->active_workers, __ATOMIC_ACQUIRE);
+        if (pool->idle_workers >= cur_cnt || cur_act >= pool->max_workers) skip_spawn = 1;
+    }
     if (pool->stop) {
         pool->worker_state[slot] = 0u;
         rc = BS_FORGE_ERR_INVALID;
+    } else if (skip_spawn) {
+        pool->worker_state[slot] = 0u;
     } else {
         pool->worker_args[slot].pool = pool;
         pool->worker_args[slot].slot = slot;
@@ -317,7 +322,7 @@ void bs_forge_async_destroy(bs_forge_async_t *pool) {
 
 int bs_forge_async_enqueue(bs_forge_async_t *pool, uint32_t target_subsys_id,
                            uint32_t job_kind, const void *data, uint32_t len) {
-    if (!pool || !pool->sync_init) return BS_FORGE_ERR_INVALID;
+    if (!pool || !pool->sync_init || (len > 0u && !data)) return BS_FORGE_ERR_INVALID;
 
     bs_forge_async_job_t job;
     (void)bs_mem_zero(pool->mem, &job, sizeof(job));

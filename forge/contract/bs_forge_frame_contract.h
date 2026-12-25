@@ -262,6 +262,138 @@ typedef struct bs_forge_frame_service_v1 {
 /* Populates `out` at boot/create time with direct Anvil pointers. Returns 0 on OK. */
 int bs_forge_frame_resolve_v1(bs_forge_frame_contract_v1_t *out);
 
+/* Zero-overflow const doorway into Anvil's texture usage & memoryless policy (ABI v1). */
+#define BS_FORGE_FRAME_TEX_POLICY_ABI_V1 1u
+
+typedef struct bs_forge_frame_tex_policy_v1 {
+    uint32_t size;
+    uint32_t abi_version;
+    void (*plan_tex_usage)(const bs_anvil_tex_usage_req_t *req, bs_anvil_tex_usage_plan_t *out);
+    void (*register_tex_ex)(bs_anvil_t *anvil, uint32_t slot, uint32_t gen, bs_tex_id tex_id,
+                            uint32_t w, uint32_t h, uint32_t mtl_fmt,
+                            uint32_t mips, uint32_t samples, uint8_t flags,
+                            const bs_anvil_tex_usage_plan_t *plan);
+    int  (*tex_require_usage)(bs_anvil_t *anvil, uint32_t slot, uint32_t need_bits,
+                              uint32_t *out_new_active_usage);
+    void (*tex_note_pass_use)(bs_anvil_t *anvil, uint32_t slot, int transient_only);
+    int  (*tex_note_external_read)(bs_anvil_t *anvil, uint32_t slot,
+                                   uint32_t *out_new_active_usage);
+    int  (*tex_should_promote_memless)(const bs_anvil_t *anvil, uint32_t slot);
+    void (*get_tex_policy_stats)(const bs_anvil_t *anvil, bs_anvil_tex_policy_stats_t *out);
+} bs_forge_frame_tex_policy_v1_t;
+
+const bs_forge_frame_tex_policy_v1_t *bs_forge_frame_get_tex_policy_v1(void);
+
+/* Zero-overflow const doorway into Anvil's placement-heap transient aliasing (ABI v1). */
+#define BS_FORGE_FRAME_HEAP_ALIAS_ABI_V1 1u
+
+typedef struct bs_forge_frame_heap_alias_v1 {
+    uint32_t size;
+    uint32_t abi_version;
+    int  (*heap_plan_frame)(const bs_anvil_t *anvil,
+                            const struct bs_core_heap_interval *reqs, uint32_t count,
+                            uint64_t *out_offsets, uint8_t *out_aliases,
+                            uint64_t *out_total_bytes, uint32_t *out_aliased_count);
+    int  (*transient_acquire_tex)(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc,
+                                  const struct bs_core_texture_desc *desc,
+                                  uint32_t scope_flags, uint64_t retire_serial,
+                                  bs_tex_id *out_tex, uint32_t *out_handle);
+    void (*transient_release_tex)(bs_anvil_t *anvil, uint32_t handle, uint64_t retire_serial);
+    void (*transient_get_stats)(const bs_anvil_t *anvil, bs_anvil_heap_alias_stats_t *out_stats);
+} bs_forge_frame_heap_alias_v1_t;
+
+const bs_forge_frame_heap_alias_v1_t *bs_forge_frame_get_heap_alias_v1(void);
+
+/* Zero-overflow const doorway into Anvil's subset/superset pass fusion (ABI v1). */
+#define BS_FORGE_FRAME_PASS_FUSION_ABI_V1 1u
+
+typedef struct bs_forge_frame_pass_fusion_v1 {
+    uint32_t size;
+    uint32_t abi_version;
+    int  (*plan_pass_fusion)(const bs_anvil_t *anvil,
+                             const bs_anvil_pass_spec_t *open_pass,
+                             const bs_anvil_pass_spec_t *next_pass,
+                             uint32_t fuse_flags,
+                             bs_anvil_fusion_plan_t *out_plan);
+    int  (*emit_color_attachment_map)(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc,
+                                      uint32_t count, const uint8_t *logical_to_physical);
+    int  (*stream_rec_color_attachment_map)(bs_anvil_stream_t *stream, uint32_t count,
+                                            const uint8_t *logical_to_physical);
+    int  (*stream_rec_pass_begin_ex)(bs_anvil_stream_t *stream, const bs_pass_sig_t *sig,
+                                     const struct bs_core_pass_desc *desc,
+                                     const struct bs_core_pass_ext *ext_or_null,
+                                     const bs_anvil_pass_ids_t *ids,
+                                     uint32_t fuse_flags,
+                                     bs_anvil_fusion_plan_t *out_plan);
+    void (*get_fusion_stats)(const bs_anvil_t *anvil, bs_anvil_fusion_stats_t *out_stats);
+} bs_forge_frame_pass_fusion_v1_t;
+
+const bs_forge_frame_pass_fusion_v1_t *bs_forge_frame_get_pass_fusion_v1(void);
+
+/* Zero-overflow const doorway into Anvil's stream & parallel pass stitching (ABI v1). */
+#define BS_FORGE_FRAME_STREAM_STITCH_ABI_V1 1u
+
+typedef struct bs_forge_frame_stream_stitch_v1 {
+    uint32_t size;
+    uint32_t abi_version;
+    int  (*plan_parallel_stitch)(const bs_anvil_t *anvil,
+                                 const bs_anvil_parallel_pass_info_t *segments,
+                                 uint32_t seg_count,
+                                 uint32_t *out_encoder_opts);
+    int  (*merge_streams_parallel)(bs_anvil_t *anvil,
+                                   bs_anvil_stream_t *const *streams,
+                                   struct bs_core_cmd_enc *const *encs,
+                                   uint32_t count);
+    void (*get_stitch_stats)(const bs_anvil_t *anvil,
+                             bs_anvil_stitch_stats_t *out_stats);
+} bs_forge_frame_stream_stitch_v1_t;
+
+const bs_forge_frame_stream_stitch_v1_t *bs_forge_frame_get_stream_stitch_v1(void);
+
+/* Zero-overflow const doorway into Anvil's HSR draw bucketing & deferred subpass fusion (ABI v1). */
+#define BS_FORGE_FRAME_HSR_DEFERRED_ABI_V1 1u
+
+typedef struct bs_forge_frame_hsr_deferred_v1 {
+    uint32_t size;
+    uint32_t abi_version;
+    int  (*plan_hsr_order)(bs_anvil_t *anvil,
+                           const bs_anvil_hsr_draw_t *draws,
+                           uint32_t count,
+                           uint32_t *out_order,
+                           bs_anvil_hsr_plan_t *out_plan);
+    int  (*plan_deferred_fusion)(bs_anvil_t *anvil,
+                                 const bs_anvil_rp_att_desc_t *atts,
+                                 uint32_t att_cnt,
+                                 const bs_anvil_subpass_desc_t *subs,
+                                 uint32_t sub_cnt,
+                                 bs_anvil_deferred_plan_t *out_plan);
+    void (*get_hsr_deferred_stats)(const bs_anvil_t *anvil,
+                                   bs_anvil_hsr_deferred_stats_t *out_stats);
+} bs_forge_frame_hsr_deferred_v1_t;
+
+const bs_forge_frame_hsr_deferred_v1_t *bs_forge_frame_get_hsr_deferred_v1(void);
+
+/* Zero-overflow const doorway into Anvil's upload policy, mipgen, and legacy unpack (ABI v1). */
+#define BS_FORGE_FRAME_UPLOAD_POLICY_ABI_V1 1u
+
+typedef struct bs_forge_frame_upload_policy_v1 {
+    uint32_t size;
+    uint32_t abi_version;
+    int  (*tex_note_upload)(bs_anvil_t *anvil, uint32_t slot, uint32_t *out_new_active_usage);
+    int  (*tex_check_cold_demote)(bs_anvil_t *anvil, uint32_t slot, uint32_t *out_new_active_usage);
+    int  (*emit_gen_mipmaps)(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc, bs_tex_id tex_id);
+    int  (*stream_rec_gen_mipmaps)(bs_anvil_stream_t *stream, bs_tex_id tex_id);
+    int  (*emit_unpack_tex)(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc, bs_cpso_id unpack_cpso,
+                            bs_buf_id src_buf, bs_buf_id pal_buf_or_null, bs_tex_id dst_tex,
+                            const bs_anvil_unpack_desc_t *desc);
+    int  (*stream_rec_unpack_tex)(bs_anvil_stream_t *stream, bs_cpso_id unpack_cpso,
+                                  bs_buf_id src_buf, bs_buf_id pal_buf_or_null, bs_tex_id dst_tex,
+                                  const bs_anvil_unpack_desc_t *desc);
+    void (*get_upload_stats)(const bs_anvil_t *anvil, bs_anvil_upload_stats_t *out_stats);
+} bs_forge_frame_upload_policy_v1_t;
+
+const bs_forge_frame_upload_policy_v1_t *bs_forge_frame_get_upload_policy_v1(void);
+
 #ifdef __cplusplus
 }
 #endif

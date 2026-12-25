@@ -8,7 +8,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +45,8 @@ uint32_t bs_forge_env_u32(const char *name, uint32_t default_val) {
     char *end = NULL;
     unsigned long parsed = strtoul(v, &end, 10);
     if (end == v) return default_val;
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end != '\0') return default_val;
     if (errno == ERANGE || parsed > (unsigned long)UINT32_MAX) return UINT32_MAX;
     return (uint32_t)parsed;
 }
@@ -65,7 +66,9 @@ uint32_t bs_forge_env_parse_f32_tuple(const char *val, float *out_vals, uint32_t
         if (*tok && *tok != ':') {
             char *end = NULL;
             float f = strtof(tok, &end);
-            if (end != tok && isfinite(f) && (!col || end <= col)) {
+            const char *chk = end;
+            while (chk && (!col || chk < col) && (*chk == ' ' || *chk == '\t')) chk++;
+            if (end != tok && isfinite(f) && (col ? (chk == col) : (*chk == '\0'))) {
                 out_vals[i] = f;
                 parsed++;
             }
@@ -78,8 +81,8 @@ uint32_t bs_forge_env_parse_f32_tuple(const char *val, float *out_vals, uint32_t
 typedef void (*forge_env_load_fn_t)(uint8_t *base, size_t dst_size, const bs_forge_env_spec_t *sp);
 
 static void forge_env_load_bool_impl(uint8_t *base, size_t dst_size, const bs_forge_env_spec_t *sp, int invert) {
-    if (sp->field_size != sizeof(int) || sp->offset > dst_size - sizeof(int) ||
-        (sp->offset % alignof(int)) != 0u) {
+    if (sp->field_size != sizeof(int) || sizeof(int) > dst_size ||
+        sp->offset > dst_size - sizeof(int) || (sp->offset % alignof(int)) != 0u) {
         return;
     }
     int v = bs_forge_env_bool(sp->name, sp->default_u32 != 0u ? 1 : 0);
@@ -96,8 +99,8 @@ static void forge_env_load_bool_inv(uint8_t *base, size_t dst_size, const bs_for
 }
 
 static void forge_env_load_u32(uint8_t *base, size_t dst_size, const bs_forge_env_spec_t *sp) {
-    if (sp->field_size != sizeof(uint32_t) || sp->offset > dst_size - sizeof(uint32_t) ||
-        (sp->offset % alignof(uint32_t)) != 0u) {
+    if (sp->field_size != sizeof(uint32_t) || sizeof(uint32_t) > dst_size ||
+        sp->offset > dst_size - sizeof(uint32_t) || (sp->offset % alignof(uint32_t)) != 0u) {
         return;
     }
     uint32_t v = bs_forge_env_u32(sp->name, sp->default_u32);
@@ -106,7 +109,10 @@ static void forge_env_load_u32(uint8_t *base, size_t dst_size, const bs_forge_en
 }
 
 static void forge_env_load_path_buf(uint8_t *base, size_t dst_size, const bs_forge_env_spec_t *sp) {
-    if (sp->field_size == 0u || sp->offset > dst_size - sp->field_size) return;
+    if (sp->field_size == 0u || sp->field_size > dst_size ||
+        sp->offset > dst_size - sp->field_size) {
+        return;
+    }
     const char *src = bs_forge_env_path(sp->name);
     if (!src) src = sp->default_str;
     if (src && src[0]) {

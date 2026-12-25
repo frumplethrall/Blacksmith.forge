@@ -1,6 +1,6 @@
 /*
  * Blacksmith/forge/src/bs_forge_internal.h
- * Private Forge host state (strictly C11, zero Metal/ObjC/AppKit/Win32/ring headers).
+ * Private Forge host state (strictly C23, zero Metal/ObjC/AppKit/Win32/ring headers).
  */
 #ifndef BS_FORGE_INTERNAL_H
 #define BS_FORGE_INTERNAL_H
@@ -21,7 +21,7 @@
 #include "bs_forge_sync_contract.h"
 
 #define BS_FORGE_MAX_SUBSYS        64u
-#define BS_FORGE_MAX_HOST_SERVICES 8u
+#define BS_FORGE_MAX_HOST_SERVICES 16u
 #define BS_FORGE_PROF_SAMPLES      4096u
 
 typedef struct bs_forge_subsys_prof {
@@ -49,6 +49,12 @@ typedef struct bs_forge_host_svc_slot {
     void *ptr;
 } bs_forge_host_svc_slot_t;
 
+typedef struct bs_forge_pending_reg {
+    uint32_t    service_id;
+    const char *name;
+    int         active;
+} bs_forge_pending_reg_t;
+
 struct bs_forge {
     bs_mem_t                 *mem;
     bs_forge_services_v1_t    services;
@@ -56,6 +62,7 @@ struct bs_forge {
 
     bs_rwlock_t              *reg_lock;
     bs_forge_subsys_slot_t    subsys[BS_FORGE_MAX_SUBSYS];
+    bs_forge_pending_reg_t    pending_regs[BS_FORGE_MAX_SUBSYS];
     uint32_t                  event_order[BS_FORGE_MAX_SUBSYS];
     uint32_t                  subsys_count;
     uint32_t                  next_dynamic_id;
