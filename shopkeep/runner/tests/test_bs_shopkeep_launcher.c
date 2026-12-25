@@ -1419,6 +1419,85 @@ static void test_t12_kind5c_launcher_hardening(const char *tmp) {
     printf("[PASS] T12: Kind 5C launcher hardening (reg restore/batch, DLSS system.reg preservation, strict_app_root, same-size refresh)\n");
 }
 
+static void test_t13_vineyard_app_root_drv_resolution(const char *tmp, const char *cli) {
+    char t13[512], tool_dir[560], app_data[560], app_rt[560], compat[560], gdir[560];
+    char wine_sh[600], dump[600], game_exe[600], dead_so[640], dead_x64[640];
+    snprintf(t13, sizeof(t13), "%s/t13_vineyard", tmp);
+    snprintf(tool_dir, sizeof(tool_dir), "%s/tool", t13);
+    snprintf(app_data, sizeof(app_data), "%s/appdata", t13);
+    snprintf(app_rt, sizeof(app_rt), "%s/Runtime", app_data);
+    snprintf(compat, sizeof(compat), "%s/compat", t13);
+    snprintf(gdir, sizeof(gdir), "%s/game", t13);
+    snprintf(wine_sh, sizeof(wine_sh), "%s/fake_wine.sh", t13);
+    snprintf(dump, sizeof(dump), "%s/probe.txt", t13);
+    snprintf(game_exe, sizeof(game_exe), "%s/game.exe", gdir);
+
+    /* Thin Forge app-root with ZERO Runtime/bin/drv; Vineyard driver lives in Runners/drv */
+    mk_file(tool_dir, "app-root", app_rt);
+    mk_file(app_rt, "bin/bs_forge_ingress.so", "SO");
+    mk_file(app_data, "Runners/drv/aarch64-unix/wineblacksmith.so", "VIN_SO");
+    mk_file(app_data, "Runners/drv/aarch64-windows/wineblacksmith.drv", "VIN_A64");
+    mk_file(app_data, "Runners/drv/i386-windows/wineblacksmith.drv", "VIN_I386");
+    mk_file(compat, "pfx/drive_c/windows/system32/.keep", "1");
+    mk_file(compat, "pfx/drive_c/windows/syswow64/.keep", "1");
+    mk_file(compat, "pfx/user.reg", "WINE REGISTRY Version 2\n");
+    mk_file(compat, "pfx/system.reg", "WINE REGISTRY Version 2\n");
+    mk_file(gdir, "game.exe", "MZ");
+    (void)bs_os_mkdir_p(app_data);
+    snprintf(dead_so, sizeof(dead_so), "%s/.blacksmith-app/dllpath/aarch64-unix", compat);
+    snprintf(dead_x64, sizeof(dead_x64), "%s/.blacksmith-app/dllpath/x86_64-windows", compat);
+    (void)bs_os_mkdir_p(dead_so);
+    (void)bs_os_mkdir_p(dead_x64);
+    snprintf(dead_so, sizeof(dead_so), "%s/.blacksmith-app/dllpath/aarch64-unix/wineblacksmith.so", compat);
+    snprintf(dead_x64, sizeof(dead_x64), "%s/.blacksmith-app/dllpath/x86_64-windows/wineblacksmith.drv", compat);
+    CHECK(bs_os_symlink("/nonexistent/Runtime/bin/drv/aarch64-unix/wineblacksmith.so", dead_so, 1) == 0,
+          "T13 seed dead so link");
+    CHECK(bs_os_symlink("/nonexistent/Runtime/bin/drv/x86_64-windows/wineblacksmith.drv", dead_x64, 1) == 0,
+          "T13 seed dead x64 link");
+
+    char sh_body[1024];
+    snprintf(sh_body, sizeof(sh_body),
+             "#!/bin/sh\n{\n"
+             "  grep '\"Graphics\"=' \"$WINEPREFIX/user.reg\" || true\n"
+             "  echo \"LINK=$(readlink '%s')\"\n"
+             "  [ -e \"$WINEPREFIX/drive_c/windows/system32/wineblacksmith.drv\" ] && echo 'SYS32=1'\n"
+             "} > '%s'\nexit 0\n", dead_so, dump);
+    write_str(wine_sh, sh_body);
+    (void)bs_os_chmod(wine_sh, 0755u);
+
+    (void)bs_os_setenv("STEAM_COMPAT_DATA_PATH", compat, 1);
+    (void)bs_os_setenv("STEAM_COMPAT_INSTALL_PATH", gdir, 1);
+    (void)bs_os_setenv("STEAM_COMPAT_APP_ID", "2161700", 1);
+    (void)bs_os_setenv("BLACKSMITH_WINE_LOADER", wine_sh, 1);
+    (void)bs_os_unsetenv("BLACKSMITH_DRV_DIR");
+    const char *argv[12] = {
+        cli, "--direct-wine", "--no-app-bundle", "--ignore-missing-patrons",
+        "--tool-dir", tool_dir, "--app-data-dir", app_data,
+        "waitforexitandrun", game_exe, NULL, NULL
+    };
+    char out_buf[1024];
+    size_t out_len = 0u;
+    int rc = bs_os_run_capture(argv, 15000u, out_buf, sizeof(out_buf), &out_len);
+    (void)bs_os_unsetenv("BLACKSMITH_WINE_LOADER");
+    CHECK(rc == 0, "T13 cli launch ok (rc=%d out=%s)", rc, out_buf);
+
+    char *probe = read_str(dump);
+    CHECK(probe && strstr(probe, "\"Graphics\"=\"blacksmith\"") != NULL,
+          "T13 Graphics=blacksmith (got: %s)", probe ? probe : "(null)");
+    CHECK(probe && strstr(probe, "/Runners/drv/aarch64-unix/wineblacksmith.so") != NULL,
+          "T13 replaced dead dllpath symlink (got: %s)", probe ? probe : "(null)");
+    CHECK(probe && strstr(probe, "SYS32=1") != NULL, "T13 staged system32/wineblacksmith.drv");
+    bs_os_stat_t x64_st;
+    CHECK(bs_os_lstat(dead_x64, &x64_st) != 0, "T13 pruned stale dangling x86_64-windows/wineblacksmith.drv");
+    char log_p[600];
+    snprintf(log_p, sizeof(log_p), "%s/Logs/runs/2161700_blacksmith-run.log", app_data);
+    char *rlog = read_str(log_p);
+    CHECK(rlog && strstr(rlog, "gfx=blacksmith") != NULL, "T13 run log records gfx=blacksmith");
+    bs_mem_host_free(NULL, probe);
+    bs_mem_host_free(NULL, rlog);
+    printf("[PASS] T13: Vineyard app-root driver resolution, dead symlink refresh & dangling x64 prune\n");
+}
+
 int main(int argc, char **argv) {
     const char *cli = (argc > 1 && argv[1][0]) ? argv[1] : "build/bs_shopkeep_runner";
     char tmp[512];
@@ -1438,12 +1517,13 @@ int main(int argc, char **argv) {
     test_t10_steamuser_cloud_profile(tmp, cli);
     test_t11_strict_app_root_and_long_temper(tmp, cli);
     test_t12_kind5c_launcher_hardening(tmp);
+    test_t13_vineyard_app_root_drv_resolution(tmp, cli);
 
     (void)bs_os_remove_tree(tmp);
     if (g_fails != 0) {
         fprintf(stderr, "[FAIL] test_bs_shopkeep_launcher: %d failure(s)\n", g_fails);
         return 1;
     }
-    printf("ALL 12 SHOPKEEP LAUNCHER TESTS PASSED\n");
+    printf("ALL 13 SHOPKEEP LAUNCHER TESTS PASSED\n");
     return 0;
 }
