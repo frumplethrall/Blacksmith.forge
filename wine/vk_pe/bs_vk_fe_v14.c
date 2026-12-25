@@ -689,69 +689,6 @@ VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2(VkCommandBuffer commandBuffer, V
     bs_vk_fe_cmd_write_timestamp(commandBuffer, queryPool, query, (uint64_t)stage);
 }
 
-static VkResult vk_queue_submit2_one(VkQueue queue, const VkSubmitInfo2 *s2, VkFence fence) {
-    VkCommandBuffer      cbs_stack[64];
-    VkSemaphore          wait_stack[64];
-    uint64_t             wval_stack[64];
-    VkPipelineStageFlags wstg_stack[64];
-    VkSemaphore          sig_stack[64];
-    uint64_t             val_stack[64];
-    uint32_t n  = s2->pCommandBufferInfos ? s2->commandBufferInfoCount : 0u;
-    uint32_t wc = s2->pWaitSemaphoreInfos   ? s2->waitSemaphoreInfoCount   : 0u;
-    uint32_t sc = s2->pSignalSemaphoreInfos ? s2->signalSemaphoreInfoCount : 0u;
-    if (n > 1048576u || wc > 1048576u || sc > 1048576u) return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-    VkCommandBuffer      *cbs   = (n  <= 64u) ? cbs_stack  : (VkCommandBuffer *)bs_mem_host_alloc(NULL, (size_t)n * sizeof(*cbs), 16u);
-    VkSemaphore          *waits = (wc <= 64u) ? wait_stack : (VkSemaphore *)bs_mem_host_alloc(NULL, (size_t)wc * sizeof(*waits), 16u);
-    uint64_t             *wvals = (wc <= 64u) ? wval_stack : (uint64_t *)bs_mem_host_alloc(NULL, (size_t)wc * sizeof(*wvals), 16u);
-    VkPipelineStageFlags *wstgs = (wc <= 64u) ? wstg_stack : (VkPipelineStageFlags *)bs_mem_host_alloc(NULL, (size_t)wc * sizeof(*wstgs), 16u);
-    VkSemaphore          *sigs  = (sc <= 64u) ? sig_stack  : (VkSemaphore *)bs_mem_host_alloc(NULL, (size_t)sc * sizeof(*sigs), 16u);
-    uint64_t             *vals  = (sc <= 64u) ? val_stack  : (uint64_t *)bs_mem_host_alloc(NULL, (size_t)sc * sizeof(*vals), 16u);
-    VkResult res = VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (cbs && waits && wvals && wstgs && sigs && vals) {
-        for (uint32_t j = 0u; j < n;  j++) cbs[j] = s2->pCommandBufferInfos[j].commandBuffer;
-        for (uint32_t j = 0u; j < wc; j++) {
-            waits[j] = s2->pWaitSemaphoreInfos[j].semaphore;
-            wvals[j] = s2->pWaitSemaphoreInfos[j].value;
-            wstgs[j] = (VkPipelineStageFlags)(s2->pWaitSemaphoreInfos[j].stageMask & 0xFFFFFFFFull);
-        }
-        for (uint32_t j = 0u; j < sc; j++) {
-            sigs[j] = s2->pSignalSemaphoreInfos[j].semaphore;
-            vals[j] = s2->pSignalSemaphoreInfos[j].value;
-        }
-        VkTimelineSemaphoreSubmitInfo ts = {
-            VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL,
-            wc, wc ? wvals : NULL, sc, sc ? vals : NULL
-        };
-        VkSubmitInfo si = {
-            VK_STRUCTURE_TYPE_SUBMIT_INFO, (wc || sc) ? &ts : NULL,
-            wc, wc ? waits : NULL, wc ? wstgs : NULL,
-            n,  n  ? cbs   : NULL,
-            sc, sc ? sigs  : NULL
-        };
-        res = vkQueueSubmit(queue, 1u, &si, fence);
-    }
-    if (cbs   && cbs   != cbs_stack)  bs_mem_host_free(NULL, cbs);
-    if (waits && waits != wait_stack) bs_mem_host_free(NULL, waits);
-    if (wvals && wvals != wval_stack) bs_mem_host_free(NULL, wvals);
-    if (wstgs && wstgs != wstg_stack) bs_mem_host_free(NULL, wstgs);
-    if (sigs  && sigs  != sig_stack)  bs_mem_host_free(NULL, sigs);
-    if (vals  && vals  != val_stack)  bs_mem_host_free(NULL, vals);
-    return res;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
-                                              const VkSubmitInfo2 *pSubmits, VkFence fence) {
-    if (submitCount == 0u || !pSubmits) {
-        return (fence != VK_NULL_HANDLE) ? vkQueueSubmit(queue, 0u, NULL, fence) : VK_SUCCESS;
-    }
-    for (uint32_t i = 0u; i < submitCount; i++) {
-        VkResult res = vk_queue_submit2_one(queue, &pSubmits[i], (i + 1u == submitCount) ? fence : VK_NULL_HANDLE);
-        if (res != VK_SUCCESS) return res;
-    }
-    return VK_SUCCESS;
-}
-
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pInfo) {
     if (!pInfo || pInfo->regionCount == 0u || !pInfo->pRegions) return;
     for (uint32_t i = 0u; i < pInfo->regionCount; i++) {
