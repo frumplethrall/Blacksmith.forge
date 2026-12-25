@@ -127,6 +127,30 @@ typedef struct bs_window_hotkey_table {
     bs_window_hotkey_bind_t bindings[BS_WINDOW_HOTKEY_COUNT]; /* index = hotkey_id - 1 */
 } bs_window_hotkey_table_t;
 
+#define BS_PATRON_HOTKEY_STEM_MAX   32u
+#define BS_PATRON_HOTKEY_ACTION_MAX 32u
+#define BS_PATRON_HOTKEY_LABEL_MAX  64u
+#define BS_PATRON_HOTKEY_MAX_PER    16u
+#define BS_PATRON_HOTKEY_TABLE_MAX  64u
+
+typedef struct bs_patron_hotkey_event {
+    uint32_t size; /* sizeof(bs_patron_hotkey_event_t) */
+    char     patron_stem[BS_PATRON_HOTKEY_STEM_MAX];
+    char     action_id[BS_PATRON_HOTKEY_ACTION_MAX];
+} bs_patron_hotkey_event_t;
+
+typedef struct bs_patron_hotkey_entry {
+    char                    patron_stem[BS_PATRON_HOTKEY_STEM_MAX];
+    char                    action_id[BS_PATRON_HOTKEY_ACTION_MAX];
+    bs_window_hotkey_bind_t bind;
+} bs_patron_hotkey_entry_t;
+
+typedef struct bs_window_patron_hotkey_table {
+    uint32_t                 size;  /* sizeof(bs_window_patron_hotkey_table_t) */
+    uint32_t                 count; /* 0..BS_PATRON_HOTKEY_TABLE_MAX */
+    bs_patron_hotkey_entry_t entries[BS_PATRON_HOTKEY_TABLE_MAX];
+} bs_window_patron_hotkey_table_t;
+
 #define BS_CURSOR_MAX_DIM 128u
 
 enum bs_cursor_mode {
