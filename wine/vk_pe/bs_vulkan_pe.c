@@ -278,23 +278,6 @@ static void vk_store_ensure_free_chunks(vk_dev_obj_t *dev, uint32_t min_free) {
 static int vk_query_host_caps(vk_inst_obj_t *inst, vk_ans_props_pkt_t *out);
 static const vk_wire_caps_blob_t *vk_get_caps_blob(vk_inst_obj_t *inst);
 
-static char *vk_ext_buf_copy(uint32_t count, const char *const *names) {
-    if (count == 0u || !names) return NULL;
-    size_t tot = 1u;
-    for (uint32_t i = 0u; i < count; i++) tot += (names[i] ? strlen(names[i]) : 0u) + 1u;
-    char *buf = (char *)bs_mem_host_alloc(NULL, (uint64_t)tot, 16u);
-    if (!buf) return NULL;
-    size_t pos = 0u;
-    for (uint32_t i = 0u; i < count; i++) {
-        size_t n = names[i] ? strlen(names[i]) : 0u;
-        if (n > 0u) bs_mem_copy(NULL, buf + pos, tot - pos, names[i], n);
-        buf[pos + n] = '\0';
-        pos += n + 1u;
-    }
-    buf[pos] = '\0';
-    return buf;
-}
-
 static int vk_ext_buf_has(const char *buf, const char *want) {
     if (!buf || !want) return 0;
     for (const char *p = buf; *p != '\0'; p += strlen(p) + 1u) {
@@ -303,15 +286,41 @@ static int vk_ext_buf_has(const char *buf, const char *want) {
     return 0;
 }
 
+static char *vk_ext_buf_merge(const char *old_buf, uint32_t count, const char *const *names) {
+    if (count == 0u || !names) return NULL;
+    size_t old_len = 0u;
+    if (old_buf) for (const char *p = old_buf; *p; p += strlen(p) + 1u) old_len += strlen(p) + 1u;
+    size_t tot = old_len + 1u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (names[i] && names[i][0] && !vk_ext_buf_has(old_buf, names[i])) tot += strlen(names[i]) + 1u;
+    }
+    char *buf = (char *)bs_mem_host_alloc(NULL, (uint64_t)tot, 16u);
+    if (!buf) return NULL;
+    size_t pos = 0u;
+    if (old_len > 0u) { bs_mem_copy(NULL, buf, tot, old_buf, old_len); pos = old_len; }
+    for (uint32_t i = 0u; i < count; i++) {
+        if (!names[i] || !names[i][0] || vk_ext_buf_has(old_buf, names[i])) continue;
+        size_t n = strlen(names[i]);
+        bs_mem_copy(NULL, buf + pos, tot - pos, names[i], n);
+        buf[pos + n] = '\0'; pos += n + 1u;
+    }
+    buf[pos] = '\0';
+    return buf;
+}
+
 int bs_vk_fe_inst_has_ext(VkInstance inst, const char *ext_name) {
-    const vk_inst_obj_t *io = (const vk_inst_obj_t *)inst;
-    return (io && vk_ext_buf_has(io->ext_buf, ext_name)) ? 1 : 0;
+    vk_inst_obj_t *io = (vk_inst_obj_t *)inst;
+    if (!io || !ext_name) return 0;
+    bs_vk_mutex_lock(&io->substate_lock);
+    int has = vk_ext_buf_has(io->ext_buf, ext_name);
+    bs_vk_mutex_unlock(&io->substate_lock);
+    return has;
 }
 
 int bs_vk_fe_dev_has_ext(VkDevice dev, const char *ext_name) {
     const vk_dev_obj_t *d = (const vk_dev_obj_t *)dev;
     if (!d || !ext_name) return 0;
-    return (vk_ext_buf_has(d->ext_buf, ext_name) || (d->inst && vk_ext_buf_has(d->inst->ext_buf, ext_name))) ? 1 : 0;
+    return (vk_ext_buf_has(d->ext_buf, ext_name) || bs_vk_fe_inst_has_ext((VkInstance)d->inst, ext_name)) ? 1 : 0;
 }
 
 void bs_vk_fe_inst_attach_native_window(VkInstance vk_instance, void *native_handle) {
@@ -495,9 +504,18 @@ static VkResult vk_finalize_inst_create(vk_inst_obj_t *inst, const VkInstanceCre
         *pInstance = VK_NULL_HANDLE;
         return vrc;
     }
-    bs_mem_host_free(NULL, inst->cached_caps_blob); inst->cached_caps_blob = NULL;
-    bs_mem_host_free(NULL, inst->ext_buf);
-    inst->ext_buf = pCreateInfo ? vk_ext_buf_copy(pCreateInfo->enabledExtensionCount, pCreateInfo->ppEnabledExtensionNames) : NULL;
+    if (pCreateInfo && pCreateInfo->enabledExtensionCount > 0u) {
+        bs_vk_mutex_lock(&inst->substate_lock);
+        char *merged = vk_ext_buf_merge(inst->ext_buf, pCreateInfo->enabledExtensionCount, pCreateInfo->ppEnabledExtensionNames);
+        if (merged) { bs_mem_host_free(NULL, inst->ext_buf); inst->ext_buf = merged; }
+        bs_vk_mutex_unlock(&inst->substate_lock);
+        if (!merged) {
+            if (use_wsi_destroy) vkDestroyInstance((VkInstance)inst, NULL);
+            else vk_destroy_inst_raw(inst);
+            *pInstance = VK_NULL_HANDLE;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
     *pInstance = (VkInstance)inst;
     return VK_SUCCESS;
 }
@@ -1192,7 +1210,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice,
     set_loader_magic_value(&dev->queue);
     dev->queue.dev            = dev;
     dev->inst                 = inst;
-    dev->ext_buf              = pCreateInfo ? vk_ext_buf_copy(pCreateInfo->enabledExtensionCount, pCreateInfo->ppEnabledExtensionNames) : NULL;
+    if (pCreateInfo && pCreateInfo->enabledExtensionCount > 0u) {
+        dev->ext_buf = vk_ext_buf_merge(NULL, pCreateInfo->enabledExtensionCount, pCreateInfo->ppEnabledExtensionNames);
+        if (!dev->ext_buf) { bs_mem_host_free(NULL, dev); *pDevice = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    }
     if (pCreateInfo) {
         const VkPhysicalDeviceFeatures2 *f2 = (const VkPhysicalDeviceFeatures2 *)bs_vk_fe_find_pnext_const(
             pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
