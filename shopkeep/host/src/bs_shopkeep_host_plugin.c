@@ -75,6 +75,8 @@ int bs_host_plugins_load(bs_host_plugins_t *p, bs_forge_t *forge,
     const char *load_path = dylib_path;
     char resolved_exec[1024];
     bs_patron_manifest_t manifest;
+    bs_patron_hotkey_spec_t hk_spec;
+    (void)bs_mem_zero(p->host_mem, &hk_spec, sizeof(hk_spec));
     int has_manifest = 0;
     bs_os_stat_t st;
     (void)bs_mem_zero(p->host_mem, &st, sizeof(st));
@@ -84,6 +86,7 @@ int bs_host_plugins_load(bs_host_plugins_t *p, bs_forge_t *forge,
             goto fail_release;
         }
         has_manifest = 1;
+        (void)bs_shopkeep_patron_inspect_hotkeys(dylib_path, &hk_spec);
         rc = host_plugin_check_manifest_abi(&manifest);
         if (rc != BS_FORGE_OK) goto fail_release;
         if (bs_shopkeep_patron_resolve_exec(dylib_path, resolved_exec, sizeof(resolved_exec)) !=
@@ -119,7 +122,7 @@ int bs_host_plugins_load(bs_host_plugins_t *p, bs_forge_t *forge,
     bs_host_plugin_loaded_cb_t cb  = p->on_loaded;
     void                      *ctx = p->on_loaded_ctx;
     bs_lock_unlock(&p->lock);
-    if (has_manifest && cb) cb(ctx, &manifest);
+    if (has_manifest && cb) cb(ctx, &manifest, &hk_spec);
     if (out_subsys_id) *out_subsys_id = assigned_id;
     return BS_FORGE_OK;
 
