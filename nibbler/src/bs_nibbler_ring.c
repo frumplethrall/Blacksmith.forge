@@ -29,6 +29,9 @@ static int nib_has_work_or_stop(void *ctx) {
     bs_nibbler_t *nib = (bs_nibbler_t *)ctx;
     if (atomic_load_explicit(&nib->wake_flag, memory_order_acquire) != 0ull) return 1;
     if (nib->ring_rpos_local < atomic_load_explicit(&nib->ring_wpos, memory_order_acquire)) return 1;
+    if (atomic_load_explicit(&nib->ctrl_pending_mask, memory_order_acquire) != 0u) return 1;
+    if (atomic_load_explicit(&nib->pending_frame_seq, memory_order_acquire) != 0ull) return 1;
+    if (atomic_load_explicit(&nib->td_ovf_mask, memory_order_acquire) != 0u) return 1;
     if (atomic_load_explicit(&nib->stop, memory_order_acquire) != 0u) return 1;
     uint64_t req  = atomic_load_explicit(&nib->flush_req_seq, memory_order_acquire);
     uint64_t done = atomic_load_explicit(&nib->flush_done_seq, memory_order_acquire);
@@ -82,6 +85,49 @@ static void nib_drain_ring(bs_nibbler_t *nib, int wait_inflight) {
     if (batch > 0u) atomic_store_explicit(&nib->ring_rpos, r, memory_order_release);
 }
 
+static void nib_drain_fallbacks(bs_nibbler_t *nib) {
+    uint32_t cmask = atomic_exchange_explicit(&nib->ctrl_pending_mask, 0u, memory_order_acq_rel);
+    if ((cmask & BS_NIB_CTRL_PEND_START) != 0u) {
+        bs_nib_rec_t rec;
+        (void)bs_mem_zero(nullptr, &rec, sizeof(rec));
+        rec.tag = BS_NIB_TAG_CONTROL; rec.detail_u = BS_NIB_CTRL_SESSION_START; rec.op = "session_start";
+        bs_nib_analyze_record(nib, &rec);
+    }
+    uint64_t pfseq = atomic_exchange_explicit(&nib->pending_frame_seq, 0ull, memory_order_acq_rel);
+    if (pfseq != 0ull) {
+        bs_nib_rec_t rec;
+        (void)bs_mem_zero(nullptr, &rec, sizeof(rec));
+        rec.domain  = atomic_load_explicit(&nib->pending_frame_dom, memory_order_acquire);
+        rec.op      = "frame";
+        rec.tag     = BS_NIB_TAG_FRAME;
+        rec.aux_u64 = pfseq - 1ull;
+        bs_nib_analyze_record(nib, &rec);
+    }
+    uint32_t tmask = atomic_exchange_explicit(&nib->td_ovf_mask, 0u, memory_order_acq_rel);
+    for (uint32_t m = 0u; tmask != 0u && m < BS_NIBBLER_LEAK_METRICS; m++) {
+        if ((tmask & (1u << m)) == 0u) continue;
+        bs_nib_rec_t rec;
+        (void)bs_mem_zero(nullptr, &rec, sizeof(rec));
+        rec.domain   = atomic_load_explicit(&nib->td_ovf_dom[m], memory_order_acquire);
+        rec.op       = "teardown";
+        rec.slot     = atomic_load_explicit(&nib->td_ovf_first[m], memory_order_acquire);
+        rec.gen      = atomic_load_explicit(&nib->td_ovf_last[m], memory_order_acquire);
+        rec.detail_u = atomic_load_explicit(&nib->td_ovf_live[m], memory_order_acquire);
+        rec.tag      = BS_NIB_TAG_TEARDOWN;
+        rec.aux_u64  = (uint64_t)m;
+        bs_nib_analyze_record(nib, &rec);
+    }
+    if ((cmask & BS_NIB_CTRL_PEND_SUMMARY) != 0u) {
+        bs_nib_rec_t rec;
+        (void)bs_mem_zero(nullptr, &rec, sizeof(rec));
+        rec.tag      = BS_NIB_TAG_CONTROL;
+        rec.detail_u = BS_NIB_CTRL_SUMMARY;
+        rec.aux_u64  = (uint64_t)atomic_load_explicit(&nib->pending_summary_reason, memory_order_acquire);
+        rec.op       = "summary";
+        bs_nib_analyze_record(nib, &rec);
+    }
+}
+
 static void nib_ecore_main(void *ctx) {
     bs_nibbler_t *nib = (bs_nibbler_t *)ctx;
     bs_os_thread_set_qos(BS_OS_QOS_UTILITY, 0);
@@ -94,6 +140,7 @@ static void nib_ecore_main(void *ctx) {
         int want_sync  = (fseq > fdone || stopping) ? 1 : 0;
         nib_drain_ring(nib, want_sync);
         bs_nib_analyze_drain_overflows(nib, want_sync);
+        nib_drain_fallbacks(nib);
         bs_nib_emit_flush_log(nib, (fseq > fdone) ? 1 : 0);
         if (fseq > fdone) {
             atomic_store_explicit(&nib->flush_done_seq, fseq, memory_order_release);
@@ -102,6 +149,7 @@ static void nib_ecore_main(void *ctx) {
         if (stopping) {
             nib_drain_ring(nib, 1);
             bs_nib_analyze_drain_overflows(nib, 1);
+            nib_drain_fallbacks(nib);
             bs_nib_analyze_flush_suppressed(nib);
             bs_nib_emit_close_log(nib);
             uint64_t fin = atomic_load_explicit(&nib->flush_req_seq, memory_order_acquire);
@@ -333,7 +381,10 @@ void bs_nibbler_set_mode(bs_nibbler_t *nib, uint32_t mode) {
                 bs_nib_rec_t rec;
                 (void)bs_mem_zero(nullptr, &rec, sizeof(rec));
                 rec.tag = BS_NIB_TAG_CONTROL; rec.detail_u = BS_NIB_CTRL_SESSION_START; rec.op = "session_start";
-                (void)nib_ring_push(nib, &rec, 1);
+                if (!nib_ring_push(nib, &rec, 1)) {
+                    (void)atomic_fetch_or_explicit(&nib->ctrl_pending_mask, BS_NIB_CTRL_PEND_START, memory_order_release);
+                    nib_signal_wake(nib);
+                }
                 do_flush = 1;
             }
         }
@@ -344,7 +395,11 @@ void bs_nibbler_set_mode(bs_nibbler_t *nib, uint32_t mode) {
             (void)bs_mem_zero(nullptr, &rec, sizeof(rec));
             rec.tag = BS_NIB_TAG_CONTROL; rec.detail_u = BS_NIB_CTRL_SUMMARY;
             rec.aux_u64 = BS_NIB_SUMMARY_TOGGLE_OFF; rec.op = "toggle_off";
-            (void)nib_ring_push(nib, &rec, 1);
+            if (!nib_ring_push(nib, &rec, 1)) {
+                atomic_store_explicit(&nib->pending_summary_reason, BS_NIB_SUMMARY_TOGGLE_OFF, memory_order_release);
+                (void)atomic_fetch_or_explicit(&nib->ctrl_pending_mask, BS_NIB_CTRL_PEND_SUMMARY, memory_order_release);
+                nib_signal_wake(nib);
+            }
             do_flush = 1;
         }
     }
@@ -553,8 +608,10 @@ void bs_nibbler_emit_frame(bs_nibbler_t *nib, const char *domain,
     }
     uint64_t fseq = atomic_fetch_add_explicit(&nib->frame_wseq, 1ull, memory_order_acq_rel);
     bs_nib_frame_slot_t *fs = &nib->frame_ring[fseq & BS_NIB_FRAME_RING_MASK];
+    /* 2-phase seqlock: odd=(fseq<<1)|1 prevents copy hoisting; even=(fseq+1)<<1 publishes. */
+    (void)atomic_exchange_explicit(&fs->ready_seq, (fseq << 1) | 1ull, memory_order_acq_rel);
     (void)bs_mem_copy(nullptr, &fs->data, sizeof(fs->data), sample, sizeof(*sample));
-    atomic_store_explicit(&fs->ready_seq, fseq + 1ull, memory_order_release);
+    atomic_store_explicit(&fs->ready_seq, (fseq + 1ull) << 1, memory_order_release);
 
     bs_nib_rec_t rec;
     (void)bs_mem_zero(nullptr, &rec, sizeof(rec));
@@ -563,7 +620,11 @@ void bs_nibbler_emit_frame(bs_nibbler_t *nib, const char *domain,
     rec.slot    = (uint32_t)sample->frame_n;
     rec.tag     = BS_NIB_TAG_FRAME;
     rec.aux_u64 = fseq;
-    (void)nib_ring_push(nib, &rec, 1);
+    if (!nib_ring_push(nib, &rec, 1)) {
+        atomic_store_explicit(&nib->pending_frame_dom, rec.domain, memory_order_release);
+        atomic_store_explicit(&nib->pending_frame_seq, fseq + 1ull, memory_order_release);
+        nib_signal_wake(nib);
+    }
 }
 
 BS_NIBBLE_COLD_ATTR
@@ -580,7 +641,14 @@ void bs_nibbler_emit_teardown_leak(bs_nibbler_t *nib, const char *domain, uint32
     rec.detail_u = live_count;
     rec.tag      = BS_NIB_TAG_TEARDOWN;
     rec.aux_u64  = (uint64_t)metric_id;
-    (void)nib_ring_push(nib, &rec, 1);
+    if (!nib_ring_push(nib, &rec, 1)) {
+        atomic_store_explicit(&nib->td_ovf_dom[metric_id], rec.domain, memory_order_release);
+        atomic_store_explicit(&nib->td_ovf_first[metric_id], first_slot, memory_order_release);
+        atomic_store_explicit(&nib->td_ovf_last[metric_id], last_slot, memory_order_release);
+        atomic_store_explicit(&nib->td_ovf_live[metric_id], live_count, memory_order_release);
+        (void)atomic_fetch_or_explicit(&nib->td_ovf_mask, 1u << metric_id, memory_order_release);
+        nib_signal_wake(nib);
+    }
 }
 
 BS_NIBBLE_COLD_ATTR
@@ -588,16 +656,32 @@ void bs_nibbler_emit_recreate(bs_nibbler_t *nib, const char *domain, uint32_t co
                               uint32_t slot, uint32_t gen, uint32_t width, uint32_t height) {
     if (!nib || code < BS_NIB_BUILTIN_RECREATE_LOST || code > BS_NIB_BUILTIN_RECREATE_TRANSIENT) return;
     if (atomic_load_explicit(&nib->mode, memory_order_acquire) != BS_NIBBLER_CAPTURE) return;
+    static const struct { const char *reason; uint8_t level; } kRecrOvf[4] = {
+        { "recreate_contents_lost",   (uint8_t)BS_NIB_LEVEL_WARN },
+        { "recreate_contents_copied", (uint8_t)BS_NIB_LEVEL_INFO },
+        { "recreate_after_evict",     (uint8_t)BS_NIB_LEVEL_WARN },
+        { "recreate_from_transient",  (uint8_t)BS_NIB_LEVEL_INFO },
+    };
+    uint32_t sw = (width > 0xFFFFu) ? 0xFFFFu : width;
+    uint32_t sh = (height > 0xFFFFu) ? 0xFFFFu : height;
     bs_nib_rec_t rec;
     (void)bs_mem_zero(nullptr, &rec, sizeof(rec));
     rec.domain   = (domain && domain[0] != '\0') ? domain : "nibbler";
     rec.op       = op ? op : "recreate";
     rec.slot     = slot;
     rec.gen      = gen;
-    rec.detail_u = ((width & 0xFFFFu) << 16) | (height & 0xFFFFu);
+    rec.detail_u = (sw << 16) | sh;
     rec.tag      = BS_NIB_TAG_RECREATE;
     rec.aux_u64  = (uint64_t)code;
-    (void)nib_ring_push(nib, &rec, 1);
+    if (!nib_ring_push(nib, &rec, 1)) {
+        uint32_t k = code - BS_NIB_BUILTIN_RECREATE_LOST;
+        rec.reason     = kRecrOvf[k].reason;
+        rec.level      = kRecrOvf[k].level;
+        rec.fmt_kind   = (uint8_t)BS_NIB_FMT_U16_PAIR;
+        rec.bucket     = BS_NIB_NO_BUCKET;
+        rec.detail.tag = "dims";
+        nib_record_overflow(nib, &rec);
+    }
 }
 
 BS_NIBBLE_COLD_ATTR
@@ -609,7 +693,11 @@ void bs_nibbler_request_summary(bs_nibbler_t *nib, uint32_t reason_code) {
     rec.detail_u = BS_NIB_CTRL_SUMMARY;
     rec.aux_u64  = (uint64_t)reason_code;
     rec.op       = "summary";
-    (void)nib_ring_push(nib, &rec, 1);
+    if (!nib_ring_push(nib, &rec, 1)) {
+        atomic_store_explicit(&nib->pending_summary_reason, reason_code, memory_order_release);
+        (void)atomic_fetch_or_explicit(&nib->ctrl_pending_mask, BS_NIB_CTRL_PEND_SUMMARY, memory_order_release);
+        nib_signal_wake(nib);
+    }
 }
 
 void bs_nibbler_get_stats(const bs_nibbler_t *nib, const char *domain,

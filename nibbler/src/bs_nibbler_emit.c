@@ -357,6 +357,15 @@ static bs_nibbler_archive_t *nib_open_session_archive(const bs_nibbler_t *nib,
     return nullptr;
 }
 
+static void nib_snapshot_gpu_label(bs_nibbler_t *nib, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!nib) return;
+    bs_lock_lock(&nib->ctl_lock);
+    nib_copy_str(out, cap, nib->gpu_label[0] ? nib->gpu_label : "Apple Silicon GPU");
+    bs_lock_unlock(&nib->ctl_lock);
+}
+
 void bs_nib_emit_open_log(bs_nibbler_t *nib) {
     if (!nib || nib->disable_log || nib->session_ar) return;
     char path[BS_NIB_PATH_CAP];
@@ -375,11 +384,12 @@ void bs_nib_emit_open_log(bs_nibbler_t *nib) {
         return;
     }
 
-    char wall[32], gpu_esc[128], man[384];
+    char wall[32], gpu_lbl[96], gpu_esc[128], man[384];
     if (bs_os_format_local_time(wall, sizeof(wall), "%Y-%m-%dT%H:%M:%S") != 0) {
         (void)snprintf(wall, sizeof(wall), "unknown");
     }
-    nib_sanitize_json_str(nib->gpu_label[0] ? nib->gpu_label : "Apple Silicon GPU", gpu_esc, sizeof(gpu_esc));
+    nib_snapshot_gpu_label(nib, gpu_lbl, sizeof(gpu_lbl));
+    nib_sanitize_json_str(gpu_lbl, gpu_esc, sizeof(gpu_esc));
     int mn = snprintf(man, sizeof(man),
                       "{\"schema\":1,\"format\":\"nibble\",\"kind\":\"session\",\"bs_version\":\"%s\",\"abi_gen\":%u,\"gpu\":\"%s\",\"started\":\"%s\"}\n",
                       BS_VER_STRING, BS_ABI_GEN, gpu_esc, wall);
@@ -470,7 +480,8 @@ void bs_nib_emit_header(bs_nibbler_t *nib) {
     } else {
         (void)snprintf(lim, sizeof(lim), "dynamic per-station thresholds");
     }
-    char buf[1536];
+    char gpu_lbl[96], buf[1536];
+    nib_snapshot_gpu_label(nib, gpu_lbl, sizeof(gpu_lbl));
     (void)snprintf(buf, sizeof(buf),
                    "========================================================================\n"
                    "BS_NIBBLER CAPTURE SESSION STARTED  %s\n"
@@ -480,7 +491,7 @@ void bs_nib_emit_header(bs_nibbler_t *nib) {
                    "  Limits   : %s\n"
                    "  Controls : Ctrl+Cmd+L / Ctrl+Cmd+H stops capture & writes summary\n"
                    "========================================================================",
-                   wall, nib->gpu_label[0] ? nib->gpu_label : "Apple Silicon GPU",
+                   wall, gpu_lbl,
                    cwd[0] ? cwd : "(unknown)",
                    nib->session_ar_path[0] ? nib->session_ar_path : "(stderr)", lim);
     nib_write_raw_note(nib, buf);
@@ -784,6 +795,19 @@ int bs_nibbler_archive_get_session_path(const bs_nibbler_t *nib, char *out_path,
     return has ? 0 : -1;
 }
 
+static int nib_session_readd_and_commit_locked(bs_nibbler_t *nib, int op_rc) {
+    int log_rc = 0;
+    if (nib->log_buf && nib->log_len > 0u) {
+        log_rc = bs_nibbler_archive_add_bytes(nib->session_ar, "nibble128.log",
+                                              nib->log_buf, nib->log_len);
+    }
+    int crc = bs_nibbler_archive_commit(nib->session_ar);
+    if (log_rc == 0 && crc == 0) nib->log_dirty = 0u;
+    if (op_rc != 0) return op_rc;
+    if (log_rc != 0) return log_rc;
+    return crc;
+}
+
 int bs_nibbler_archive_write_session_entry(bs_nibbler_t *nib, const char *entry_name,
                                            const void *data, size_t len) {
     if (!nib || !entry_name || entry_name[0] == '\0') return -1;
@@ -794,13 +818,7 @@ int bs_nibbler_archive_write_session_entry(bs_nibbler_t *nib, const char *entry_
     }
     bs_nib_archive_drop_tail(nib->session_ar, "nibble128.log");
     int rc = bs_nibbler_archive_add_bytes(nib->session_ar, entry_name, data, len);
-    if (nib->log_buf && nib->log_len > 0u) {
-        (void)bs_nibbler_archive_add_bytes(nib->session_ar, "nibble128.log",
-                                           nib->log_buf, nib->log_len);
-    }
-    int crc = bs_nibbler_archive_commit(nib->session_ar);
-    if (crc == 0) nib->log_dirty = 0u;
-    if (rc == 0) rc = crc;
+    rc = nib_session_readd_and_commit_locked(nib, rc);
     bs_lock_unlock(&nib->archive_lock);
     return rc;
 }
@@ -817,13 +835,7 @@ int bs_nibbler_archive_ingest_session_dir(bs_nibbler_t *nib, const char *prefix,
     }
     bs_nib_archive_drop_tail(nib->session_ar, "nibble128.log");
     int rc = bs_nibbler_archive_ingest_dir(nib->session_ar, prefix, src_dir, delete_src);
-    if (nib->log_buf && nib->log_len > 0u) {
-        (void)bs_nibbler_archive_add_bytes(nib->session_ar, "nibble128.log",
-                                           nib->log_buf, nib->log_len);
-    }
-    int crc = bs_nibbler_archive_commit(nib->session_ar);
-    if (crc == 0) nib->log_dirty = 0u;
-    if (rc == 0) rc = crc;
+    rc = nib_session_readd_and_commit_locked(nib, rc);
     if (rc == 0 && out_archive_path && out_cap > 0u && nib->session_ar_path[0] != '\0') {
         nib_copy_str(out_archive_path, out_cap, nib->session_ar_path);
     }

@@ -85,7 +85,7 @@ uint32_t bad_mask = bs_nibble128_mismatch_mask(&bound, &req); /* 0 = clean */
 
 Instead of scattering dozens of loose `.log`, `.json`, `.png`, and GPU profile files across a user's folder, Nibbler bundles every capture session into one standard PKZIP 2.0 archive ending in **`.nibble`** (which macOS and `/usr/bin/unzip` can also open directly):
 
-- **Crash-safe updates:** Every `bs_nibbler_archive_commit()` rewrites the Central Directory and End-of-Central-Directory (EOCD) cleanly and overwrites the growing tail (`nibble128.log`) in place with zero bloat—so even if a game crashes mid-session, the `.nibble` file stays valid up to the last commit.
+- **Crash-safe updates:** Every `bs_nibbler_archive_commit()` rewrites the Central Directory and End-of-Central-Directory (EOCD) cleanly, overwrites tail entries in place, and compacts non-tail replacements with zero orphaned bytes—so even if a game crashes mid-session, the `.nibble` file stays valid up to the last commit.
 - **Smart compression:** Compresses text/JSON with Bellows' raw RFC 1951 DEFLATE (`bs_os_deflate_raw`), automatically falls back to `STORE` for tiny (`< 64 B`) or already-compressed files like PNGs, and checks every extracted entry with ARM64 hardware IEEE CRC-32.
 - **Session-bound helpers for Patrons:** External Patrons (like `vk.patron`'s `Ctrl+Cmd+K` frame capture) call `bs_nibbler_archive_write_session_entry()` or `bs_nibbler_archive_ingest_session_dir()` to tuck captured frames straight into the active session's `.nibble` file under a prefix like `frames/live_001/`.
 

@@ -123,6 +123,7 @@ static void nib_record_seen_op(bs_nib_fault_ent_t *fe, const char *op) {
 
 static void nib_reset_session_state(bs_nibbler_t *nib) {
     (void)bs_mem_zero(nullptr, &nib->wd, sizeof(nib->wd));
+    atomic_store_explicit(&nib->last_frame_pushed, 0ull, memory_order_release);
     for (uint32_t i = 0u; i < nib->fault_count; i++) {
         bs_nib_fault_ent_t *fe = &nib->faults[i];
         fe->session_seen      = 0ull;
@@ -391,9 +392,12 @@ static uint32_t nib_check_thrash_cpu(bs_nibbler_t *nib, const char *domain,
 static void nib_handle_frame(bs_nibbler_t *nib, const bs_nib_rec_t *rec) {
     uint64_t fseq = rec->aux_u64;
     bs_nib_frame_slot_t *fs = &nib->frame_ring[fseq & BS_NIB_FRAME_RING_MASK];
-    if (atomic_load_explicit(&fs->ready_seq, memory_order_acquire) != fseq + 1ull) return;
+    uint64_t want = (fseq + 1ull) << 1;
+    if (atomic_load_explicit(&fs->ready_seq, memory_order_acquire) != want) return;
     bs_nibbler_frame_sample_t s;
     (void)bs_mem_copy(nullptr, &s, sizeof(s), &fs->data, sizeof(s));
+    atomic_thread_fence(memory_order_acquire);
+    if (atomic_load_explicit(&fs->ready_seq, memory_order_relaxed) != want) return;
     if (s.frame_n == 0ull) return;
 
     bs_nib_watchdog_t *w = &nib->wd;

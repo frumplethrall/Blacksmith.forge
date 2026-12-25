@@ -314,6 +314,39 @@ void bs_nib_archive_drop_tail(bs_nibbler_archive_t *ar, const char *entry_name) 
     }
 }
 
+static int zip_compact_remove_entry(bs_nibbler_archive_t *ar, uint32_t idx) {
+    if (!ar || !ar->fp || idx + 1u >= ar->count) return -1;
+    uint32_t dst_off = ar->entries[idx].local_off;
+    uint32_t src_off = ar->entries[idx + 1u].local_off;
+    if (src_off < dst_off || ar->data_end < src_off) return -1;
+    uint32_t shift = src_off - dst_off;
+    uint32_t rem   = ar->data_end - src_off;
+    bs_os_file_flush(ar->fp);
+    uint8_t chunk[16384];
+    uint32_t copied = 0u;
+    while (copied < rem) {
+        size_t want = ((rem - copied) > sizeof(chunk)) ? sizeof(chunk) : (size_t)(rem - copied);
+        if (bs_os_file_seek(ar->fp, (int64_t)(src_off + copied), BS_OS_SEEK_SET) != 0 ||
+            bs_os_file_read(ar->fp, chunk, want) != want ||
+            bs_os_file_seek(ar->fp, (int64_t)(dst_off + copied), BS_OS_SEEK_SET) != 0 ||
+            bs_os_file_write(ar->fp, chunk, want) != want) {
+            return -1;
+        }
+        copied += (uint32_t)want;
+    }
+    bs_os_file_flush(ar->fp);
+    for (uint32_t i = idx; i + 1u < ar->count; i++) {
+        (void)bs_mem_copy(ar->mem, &ar->entries[i], sizeof(ar->entries[i]),
+                          &ar->entries[i + 1u], sizeof(ar->entries[i + 1u]));
+        ar->entries[i].local_off -= shift;
+        ar->entries[i].data_end  -= shift;
+    }
+    ar->count--;
+    ar->data_end -= shift;
+    ar->dirty = 1;
+    return 0;
+}
+
 int bs_nibbler_archive_add_bytes(bs_nibbler_archive_t *ar, const char *entry_name,
                                  const void *data, size_t len) {
     if (!ar || !ar->writable || !ar->fp || !entry_name) return -1;
@@ -326,6 +359,10 @@ int bs_nibbler_archive_add_bytes(bs_nibbler_archive_t *ar, const char *entry_nam
 
     int existing = zip_find_entry(ar, norm);
     if (existing < 0 && zip_ensure_cap(ar, ar->count + 1u) != 0) return -1;
+    if (existing >= 0 && (uint32_t)existing < ar->count - 1u) {
+        if (zip_compact_remove_entry(ar, (uint32_t)existing) != 0) return -1;
+        existing = -1;
+    }
 
     uint32_t write_off = ar->data_end;
     if (existing >= 0 && (uint32_t)existing == ar->count - 1u) {
@@ -533,8 +570,9 @@ bs_nibbler_archive_t *bs_nibbler_archive_read_open(bs_mem_t *mem, const char *pa
 
     bs_nibbler_archive_t *ar = (bs_nibbler_archive_t *)bs_mem_host_calloc(mem, 1u, sizeof(*ar));
     if (!ar) return nullptr;
-    ar->mem = mem;
-    ar->fp  = bs_os_file_open(path, BS_OS_FILE_READ);
+    ar->mem     = mem;
+    ar->file_sz = st.byte_size;
+    ar->fp      = bs_os_file_open(path, BS_OS_FILE_READ);
     if (!ar->fp || zip_parse_cd(ar, st.byte_size) != 0) {
         bs_nibbler_archive_read_close(ar);
         return nullptr;
@@ -571,6 +609,8 @@ int bs_nibbler_archive_extract(const bs_nibbler_archive_t *ar, const char *entry
     if (idx < 0) return -1;
 
     const nib_zip_ent_t *e = &ar->entries[idx];
+    if (e->uncomp_size > NIB_ZIP_MAX_FILE_SZ || e->comp_size > NIB_ZIP_MAX_FILE_SZ) return -1;
+    if (e->method == NIB_ZIP_METHOD_STORE && e->comp_size != e->uncomp_size) return -1;
     uint8_t lfh[NIB_ZIP_LFH_SZ];
     if (bs_os_file_seek(ar->fp, (int64_t)e->local_off, BS_OS_SEEK_SET) != 0 ||
         bs_os_file_read(ar->fp, lfh, sizeof(lfh)) != sizeof(lfh) ||
@@ -579,6 +619,7 @@ int bs_nibbler_archive_extract(const bs_nibbler_archive_t *ar, const char *entry
     }
     uint64_t data_off = (uint64_t)e->local_off + (uint64_t)NIB_ZIP_LFH_SZ +
                         (uint64_t)zip_rd16(lfh + 26u) + (uint64_t)zip_rd16(lfh + 28u);
+    if (data_off > ar->file_sz || (uint64_t)e->comp_size > ar->file_sz - data_off) return -1;
     if (bs_os_file_seek(ar->fp, (int64_t)data_off, BS_OS_SEEK_SET) != 0) return -1;
 
     uint8_t *out = (uint8_t *)bs_mem_host_alloc(mem, (uint64_t)e->uncomp_size + 1u, 16u);

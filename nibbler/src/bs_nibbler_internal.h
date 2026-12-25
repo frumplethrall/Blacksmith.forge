@@ -59,6 +59,9 @@ enum bs_nib_ctrl_op {
     BS_NIB_CTRL_SUMMARY       = 2u
 };
 
+#define BS_NIB_CTRL_PEND_START   (1u << 0)
+#define BS_NIB_CTRL_PEND_SUMMARY (1u << 1)
+
 /* Internal extension of enum bs_nibbler_fmt_kind for built-in Nibbler watchdog/lag formatters. */
 enum bs_nib_fmt_internal {
     BS_NIB_FMT_BI_LAG      = BS_NIB_FMT_COUNT + 0u,
@@ -280,6 +283,15 @@ struct bs_nibbler {
     _Atomic uint64_t              counter_drops;
     _Alignas(64) _Atomic uint64_t pending_ovf_lo;
     _Atomic uint64_t              pending_ovf_hi;
+    _Atomic uint32_t              ctrl_pending_mask;
+    _Atomic uint32_t              pending_summary_reason;
+    _Atomic uint64_t              pending_frame_seq;
+    _Atomic(const char *)         pending_frame_dom;
+    _Atomic uint32_t              td_ovf_mask;
+    _Atomic uint32_t              td_ovf_live[BS_NIBBLER_LEAK_METRICS];
+    _Atomic uint32_t              td_ovf_first[BS_NIBBLER_LEAK_METRICS];
+    _Atomic uint32_t              td_ovf_last[BS_NIBBLER_LEAK_METRICS];
+    _Atomic(const char *)         td_ovf_dom[BS_NIBBLER_LEAK_METRICS];
     uint64_t                      ring_rpos_local; /* E-core consumer-only */
 
     /* Dynamic lock-free domain stats, overflow table, and E-core fault/station/counter tables */
