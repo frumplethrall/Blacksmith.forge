@@ -24,6 +24,7 @@ typedef int      (*bs_window_event_cb_t)(void *user_ctx, const bs_window_event_t
 typedef int      (*bs_input_event_cb_t)(void *user_ctx, const bs_input_event_t *ev);
 typedef void     (*bs_window_close_cb_t)(void *user_ctx);
 typedef void     (*bs_window_hotkey_cb_t)(void *user_ctx, uint32_t hotkey_id);
+typedef void     (*bs_window_patron_hotkey_cb_t)(void *user_ctx, const bs_patron_hotkey_event_t *ev);
 typedef int      (*bs_gamepad_event_cb_t)(void *user_ctx, const bs_gamepad_event_t *ev);
 
 typedef struct bs_window_create_info {
@@ -61,6 +62,9 @@ void         bs_window_present_iosurface(bs_window_t *win, void *iosurface_ref,
 void         bs_window_set_hotkey_cb(bs_window_t *win, bs_window_hotkey_cb_t cb, void *ctx);
 void         bs_window_set_hotkeys(bs_window_t *win, const bs_window_hotkey_table_t *table);
 void         bs_window_get_hotkeys(const bs_window_t *win, bs_window_hotkey_table_t *out_table);
+void         bs_window_set_patron_hotkey_cb(bs_window_t *win, bs_window_patron_hotkey_cb_t cb, void *ctx);
+void         bs_window_set_patron_hotkeys(bs_window_t *win, const bs_window_patron_hotkey_table_t *table);
+void         bs_window_get_patron_hotkeys(const bs_window_t *win, bs_window_patron_hotkey_table_t *out_table);
 void         bs_window_notify_present(bs_window_t *win, uint64_t flip_count);
 void         bs_window_set_fullscreen(bs_window_t *win, uint32_t enable);
 void         bs_window_set_title(bs_window_t *win, const char *utf8_title);
