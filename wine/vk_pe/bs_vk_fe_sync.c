@@ -32,6 +32,8 @@ typedef struct vk_sem_obj {
     volatile uint64_t counter;
     volatile uint64_t queued_val;  /* Highest timeline value signaled or submitted to serial GPU queue */
     volatile uint64_t max_pend_fn; /* Highest pending GPU target_frame_n (0 when pend_cnt == 0) */
+    uint64_t          poll_mfn;      /* Guarded by sem_lock: uncommitted mfn armed for poll throttle */
+    uint64_t          poll_first_ns; /* Guarded by sem_lock: monotonic ns of first poll on poll_mfn */
     uint32_t          pend_cnt;
     uint32_t          pend_cap;
     vk_sem_pend_t    *pend;
@@ -160,6 +162,10 @@ static int vk_sem_retire_locked(vk_sem_obj_t *so, uint64_t dw) {
         }
     }
     so->pend_cnt = keep;
+    if (rem_max == 0ull) {
+        so->poll_mfn      = 0ull;
+        so->poll_first_ns = 0ull;
+    }
     __atomic_store_n(&so->max_pend_fn, rem_max, __ATOMIC_RELEASE);
     if (any_done) {
         uint64_t cur = __atomic_load_n(&so->counter, __ATOMIC_ACQUIRE);
@@ -851,15 +857,35 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(VkDevice d, VkSemaphore s, const V
     }
 }
 
+static const uint64_t kVkSemPollFlushNs = 2000000ull; /* 2.0 ms poll-flush throttle window */
+
+static int vk_sem_poll_should_flush(VkDevice dev, vk_sem_obj_t *so, uint64_t mfn) {
+    int do_flush = 0;
+    vk_sync_sem_lock(dev);
+    if (mfn > bs_vk_fe_dev_last_forge_seq(dev)) {
+        uint64_t now_ns = bs_vk_os_time_ns();
+        if (so->poll_mfn != mfn || so->poll_first_ns == 0ull) {
+            so->poll_mfn      = mfn;
+            so->poll_first_ns = now_ns;
+        } else if (now_ns >= so->poll_first_ns && (now_ns - so->poll_first_ns) >= kVkSemPollFlushNs) {
+            so->poll_first_ns = now_ns; /* Re-arm before unlock so concurrent pollers do not double-flush */
+            do_flush = 1;
+        }
+    }
+    vk_sync_sem_unlock(dev);
+    return do_flush;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore, uint64_t *pValue) {
     vk_sem_obj_t *s = (vk_sem_obj_t *)(uintptr_t)semaphore;
-    if (device) vk_sync_pump_pending_submits(device);
-    if (s && (uintptr_t)s >= BS_VK_MIN_PTR_HANDLE && s->is_timeline && bs_vk_fe_dev_cli(device)) {
-        vk_sem_retire_completed(device, s);
+    VkDevice dev = device ? device : ((s && (uintptr_t)s >= BS_VK_MIN_PTR_HANDLE) ? s->dev : VK_NULL_HANDLE);
+    if (dev) vk_sync_pump_pending_submits(dev);
+    if (s && (uintptr_t)s >= BS_VK_MIN_PTR_HANDLE && s->is_timeline && bs_vk_fe_dev_cli(dev)) {
+        vk_sem_retire_completed(dev, s);
         uint64_t mfn = __atomic_load_n(&s->max_pend_fn, __ATOMIC_ACQUIRE);
-        if (mfn > bs_vk_fe_dev_last_forge_seq(device)) {
-            (void)bs_vk_fe_sync_commit_submit(device, 0u, 0ull, NULL);
-            vk_sem_retire_completed(device, s);
+        if (mfn > bs_vk_fe_dev_last_forge_seq(dev) && vk_sem_poll_should_flush(dev, s, mfn)) {
+            (void)bs_vk_fe_sync_commit_submit(dev, 0u, mfn, NULL);
+            vk_sem_retire_completed(dev, s);
         }
     }
     if (pValue) *pValue = (s && (uintptr_t)s >= BS_VK_MIN_PTR_HANDLE) ? __atomic_load_n(&s->counter, __ATOMIC_ACQUIRE) : 0ull;
@@ -889,6 +915,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(VkDevice device, const VkSemaph
             }
         }
         s->pend_cnt = keep;
+        if (rem_max == 0ull) {
+            s->poll_mfn      = 0ull;
+            s->poll_first_ns = 0ull;
+        }
         __atomic_store_n(&s->max_pend_fn, rem_max, __ATOMIC_RELEASE);
         if (dev) {
             vk_sync_sem_unlock(dev);
