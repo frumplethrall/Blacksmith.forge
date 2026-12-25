@@ -17,6 +17,7 @@
 #include "bs_forge_resource_contract.h"
 #include "bs_forge_sync_contract.h"
 #include "bs_forge_temper_contract.h"
+#include "bs_forge_window_contract.h"
 #include "bs_bellows_os.h"
 
 #include <math.h>
@@ -245,12 +246,12 @@ static void auth_dummy_shutdown(void *ctx) { bs_mem_host_free(NULL, ctx); }
 
 static int cap_fail_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
     (void)out_ctx;
-    static int kDummyCast = 1;
+    static const int kDummyCast = 1;
     if (svc && svc->register_capability) {
         bs_cap_desc_v1_t d = {
             (uint32_t)sizeof(bs_cap_desc_v1_t), BS_CAP_DOMAIN_CAST,
             "cast.vol", "cast.vol.failed.9.9", BS_CAP_VERSION(9u, 9u, 0u),
-            BS_CAP_PRIO_OVERRIDE, 1u, 0u, &kDummyCast
+            BS_CAP_PRIO_OVERRIDE, 1u, 0u, (void *)(uintptr_t)&kDummyCast
         };
         (void)svc->register_capability(svc->host_ctx, svc->self_service_id, &d);
     }
@@ -258,6 +259,230 @@ static int cap_fail_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
 }
 
 static void cap_fail_shutdown(void *ctx) { (void)ctx; }
+
+/* ---- T16: Kind 5A hardening helpers (re-entrant callback + dup-ID race + prio overlay) ---- */
+typedef struct t16_ovl_ctx {
+    uint32_t hits;
+    int      consume;
+} t16_ovl_ctx_t;
+
+static int t16_ovl_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
+    (void)svc;
+    t16_ovl_ctx_t *st = (t16_ovl_ctx_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*st));
+    if (!st) return BS_FORGE_ERR_NOMEM;
+    *out_ctx = st;
+    return BS_FORGE_OK;
+}
+static void t16_ovl_shutdown(void *ctx) { bs_mem_host_free(NULL, ctx); }
+static int t16_ovl_on_event(void *ctx, uint32_t kind, const void *body, uint32_t len) {
+    (void)kind; (void)body; (void)len;
+    t16_ovl_ctx_t *st = (t16_ovl_ctx_t *)ctx;
+    __atomic_fetch_add(&st->hits, 1u, __ATOMIC_RELAXED);
+    return st->consume ? BS_FORGE_CONSUMED : BS_FORGE_OK;
+}
+static void *t16_ovl_query(void *ctx, const char *name) {
+    return (name && strcmp(name, "t16.ovl") == 0) ? ctx : NULL;
+}
+
+typedef struct t16_reent_ctx {
+    bs_forge_t *f;
+    int         dummy;
+    int         reg_rc;
+    void       *looked_up;
+} t16_reent_ctx_t;
+
+static int t16_reent_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
+    t16_reent_ctx_t *st = (t16_reent_ctx_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*st));
+    if (!st) return BS_FORGE_ERR_NOMEM;
+    st->f = (bs_forge_t *)svc->host_ctx;
+    st->reg_rc = -99;
+    *out_ctx = st;
+    return BS_FORGE_OK;
+}
+static void t16_reent_shutdown(void *ctx) { bs_mem_host_free(NULL, ctx); }
+static int t16_reent_on_event(void *ctx, uint32_t kind, const void *body, uint32_t len) {
+    (void)kind; (void)body; (void)len;
+    t16_reent_ctx_t *st = (t16_reent_ctx_t *)ctx;
+    st->reg_rc    = bs_forge_register_host_service(st->f, "t16.reentrant.v1", &st->dummy);
+    st->looked_up = bs_forge_lookup_service(st->f, "t16.reentrant.v1");
+    return BS_FORGE_OK;
+}
+static void *t16_reent_query(void *ctx, const char *name) {
+    return (name && strcmp(name, "t16.reent.st") == 0) ? ctx : NULL;
+}
+
+typedef struct t16_dup_race {
+    bs_forge_t *f;
+    uint32_t    in_init;
+    uint32_t    release_a;
+    uint32_t    release_b;
+    int         rc_a;
+    int         rc_b;
+    int         cap_tok;
+} t16_dup_race_t;
+
+static int t16_dup_init_a(const bs_forge_services_v1_t *svc, void **out_ctx) {
+    t16_dup_race_t *r = (t16_dup_race_t *)svc->lookup_service(svc->host_ctx, "t16.dup.race");
+    if (!r) return BS_FORGE_ERR_INVALID;
+    *out_ctx = r;
+    bs_cap_desc_v1_t d = {
+        (uint32_t)sizeof(d), BS_CAP_DOMAIN_FEATURE, "feature.t16_win", "t16_win",
+        BS_CAP_VERSION(1u, 0u, 0u), BS_CAP_PRIO_DROPIN, 1u, 0u, &r->cap_tok
+    };
+    (void)svc->register_capability(svc->host_ctx, svc->self_service_id, &d);
+    __atomic_fetch_add(&r->in_init, 1u, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&r->release_a, __ATOMIC_ACQUIRE) == 0u) bs_os_thread_yield();
+    return BS_FORGE_OK;
+}
+static int t16_dup_init_b(const bs_forge_services_v1_t *svc, void **out_ctx) {
+    t16_dup_race_t *r = (t16_dup_race_t *)svc->lookup_service(svc->host_ctx, "t16.dup.race");
+    if (!r) return BS_FORGE_ERR_INVALID;
+    *out_ctx = r;
+    __atomic_fetch_add(&r->in_init, 1u, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&r->release_b, __ATOMIC_ACQUIRE) == 0u) bs_os_thread_yield();
+    return BS_FORGE_OK;
+}
+static void t16_dup_shutdown(void *ctx) { (void)ctx; }
+static void t16_dup_thr_a(void *arg) {
+    t16_dup_race_t *r = (t16_dup_race_t *)arg;
+    static const bs_forge_services_contract_v1_t kA = {
+        (uint32_t)sizeof(kA), BS_FORGE_ABI_VERSION, 0x7777u, "t16_dup_a",
+        t16_dup_init_a, t16_dup_shutdown, NULL, NULL, NULL, BS_FORGE_PRIO_NORMAL, 0u, "Dup A"
+    };
+    r->rc_a = bs_forge_register_contract_ex(r->f, &kA, NULL);
+}
+static void t16_dup_thr_b(void *arg) {
+    t16_dup_race_t *r = (t16_dup_race_t *)arg;
+    static const bs_forge_services_contract_v1_t kB = {
+        (uint32_t)sizeof(kB), BS_FORGE_ABI_VERSION, 0x7777u, "t16_dup_b",
+        t16_dup_init_b, t16_dup_shutdown, NULL, NULL, NULL, BS_FORGE_PRIO_NORMAL, 0u, "Dup B"
+    };
+    r->rc_b = bs_forge_register_contract_ex(r->f, &kB, NULL);
+}
+
+static int run_t16_kind5a_hardening(void) {
+    int ok = 1;
+
+    /* (a) Env table underflow guard + strict numeric/tuple parsing */
+    uint8_t tiny[16];
+    for (uint32_t i = 0u; i < 16u; i++) tiny[i] = 0xAAu;
+    (void)bs_os_setenv("BS_T16_U32", "7", 1);
+    (void)bs_os_setenv("BS_T16_JUNK", "42abc", 1);
+    (void)bs_os_setenv("BS_T16_PATH", "OVERFLOW!", 1);
+    const bs_forge_env_spec_t specs[2] = {
+        { "BS_T16_U32",  BS_FORGE_ENV_U32,      0u, sizeof(uint32_t), 1u, 100u, NULL },
+        { "BS_T16_PATH", BS_FORGE_ENV_PATH_BUF, 0u, 8u,               0u, 0u,   NULL },
+    };
+    bs_forge_env_load_table(tiny, 2u, specs, 2u);
+    float fv[2] = { -1.0f, -1.0f };
+    uint32_t fn = bs_forge_env_parse_f32_tuple("0.25xyz:0.75", fv, 2u);
+    if (tiny[2] != 0xAAu || tiny[3] != 0xAAu || bs_forge_env_u32("BS_T16_JUNK", 99u) != 99u ||
+        fn != 1u || fabsf(fv[1] - 0.75f) > 0.001f) {
+        ok = 0;
+    }
+    (void)bs_os_unsetenv("BS_T16_U32");
+    (void)bs_os_unsetenv("BS_T16_JUNK");
+    (void)bs_os_unsetenv("BS_T16_PATH");
+
+    /* (b) Async NULL+len>0 reject, re-entrant callback non-deadlock, dup-ID race, file profile */
+    bs_forge_create_info_t ci;
+    (void)bs_mem_zero(NULL, &ci, sizeof(ci));
+    ci.enable_profile = 1;
+    ci.temper_override = "apple_m3_pro";
+    bs_forge_t *f = bs_forge_create(&ci);
+    if (!f) return 0;
+
+    static const bs_forge_services_contract_v1_t kReent = {
+        (uint32_t)sizeof(kReent), BS_FORGE_ABI_VERSION, 0x7701u, "t16_reent",
+        t16_reent_init, t16_reent_shutdown, t16_reent_on_event, NULL, t16_reent_query,
+        BS_FORGE_PRIO_NORMAL, 0u, "Reent"
+    };
+    if (bs_forge_submit_async(f, 0x7701u, 1u, NULL, 512u) != BS_FORGE_ERR_INVALID ||
+        bs_forge_register_contract_ex(f, &kReent, NULL) != BS_FORGE_OK) {
+        ok = 0;
+    }
+    (void)bs_forge_dispatch_event(f, BS_FORGE_EVENT_USER_BASE, NULL, 0u);
+    t16_reent_ctx_t *rst = (t16_reent_ctx_t *)bs_forge_lookup_service(f, "t16.reent.st");
+    if (!rst || rst->reg_rc != BS_FORGE_OK || rst->looked_up != &rst->dummy) ok = 0;
+
+    /* Concurrent duplicate explicit service_id registration preserves winner capabilities */
+    t16_dup_race_t race;
+    (void)bs_mem_zero(NULL, &race, sizeof(race));
+    race.f = f;
+    (void)bs_forge_register_host_service(f, "t16.dup.race", &race);
+    bs_os_thread_t *ta = bs_os_thread_spawn(t16_dup_thr_a, &race);
+    uint64_t t0 = bs_os_uptime_ns();
+    while (__atomic_load_n(&race.in_init, __ATOMIC_ACQUIRE) < 1u &&
+           (bs_os_uptime_ns() - t0) < 200000000ull) {
+        bs_os_thread_yield();
+    }
+    bs_os_thread_t *tb = bs_os_thread_spawn(t16_dup_thr_b, &race);
+    bs_os_thread_join(tb);
+    __atomic_store_n(&race.release_a, 1u, __ATOMIC_RELEASE);
+    bs_os_thread_join(ta);
+    bs_cap_info_v1_t ci_win;
+    if (race.rc_a != BS_FORGE_OK || race.rc_b != BS_FORGE_ERR_DUP_ID ||
+        bs_forge_resolve_capability(f, BS_CAP_DOMAIN_FEATURE, "feature.t16_win", &ci_win) != BS_FORGE_OK) {
+        ok = 0;
+    }
+
+    /* Window v1 additive-tail size + overlong service/cap reject + pin normalization */
+    bs_forge_window_service_v1_t ws;
+    (void)bs_mem_zero(NULL, &ws, sizeof(ws));
+    ws.size = (uint32_t)offsetof(bs_forge_window_service_v1_t, set_window_title);
+    ws.abi_version = BS_FORGE_WINDOW_CONTRACT_ABI_V1;
+    (void)bs_forge_register_host_service(f, BS_FORGE_SERVICE_WINDOW_V1, &ws);
+    bs_forge_services_v1_t svc;
+    (void)bs_mem_zero(NULL, &svc, sizeof(svc));
+    svc.host_ctx = f;
+    svc.lookup_service = (void *(*)(void *, const char *))bs_forge_lookup_service;
+    const bs_forge_window_service_v1_t *got_ws = bs_forge_lookup_window_v1(&svc);
+    const bs_forge_temper_service_v1_t *got_ts = bs_forge_lookup_temper_v1(&svc);
+    int d1 = 1, d2 = 2;
+    bs_cap_desc_v1_t c1 = { (uint32_t)sizeof(c1), BS_CAP_DOMAIN_FEATURE, "feature.t16_pin",
+                            "P_Winner.v1", BS_CAP_VERSION(1u, 0u, 0u), BS_CAP_PRIO_BUILTIN, 1u, 0u, &d1 };
+    bs_cap_desc_v1_t c2 = { (uint32_t)sizeof(c2), BS_CAP_DOMAIN_FEATURE, "feature.t16_pin",
+                            "other_hi", BS_CAP_VERSION(2u, 0u, 0u), BS_CAP_PRIO_OVERRIDE, 1u, 0u, &d2 };
+    bs_cap_desc_v1_t clong = c1;
+    clong.cap_name = "feature.cap.name.that.is.way.longer.than.forty.eight.chars";
+    (void)bs_forge_register_capability(f, 0u, &c1);
+    (void)bs_forge_register_capability(f, 0u, &c2);
+    (void)bs_forge_set_cap_authority(f, "feature.t16_pin", "winner");
+    bs_cap_info_v1_t pi;
+    (void)bs_forge_resolve_capability(f, BS_CAP_DOMAIN_FEATURE, "feature.t16_pin", &pi);
+    const char *long_svc = "host.service.name.that.exceeds.forty.eight.bytes.v1";
+    if (!got_ws || !got_ts || !got_ts->profile ||
+        strcmp(got_ts->profile->win_gpu.win_gpu_id, "rtx_5070") != 0 ||
+        bs_forge_register_host_service(f, long_svc, &d1) != BS_FORGE_ERR_INVALID ||
+        bs_forge_register_capability(f, 0u, &clong) != BS_FORGE_ERR_INVALID ||
+        pi.service_ptr != &d1) {
+        ok = 0;
+    }
+
+    /* Profile file output exercises unlocked Bellows-backed p99 sort */
+    char ppath[256];
+    if (bs_os_write_temp_file("/tmp/bs_t16_prof_", "", 0u, ppath, sizeof(ppath)) == 0) {
+        bs_os_file_t *pf = bs_os_file_open(ppath, BS_OS_FILE_WRITE_TRUNC);
+        if (pf) {
+            bs_forge_print_profile(f, pf);
+            bs_os_file_close(pf);
+        }
+        size_t plen = 0u;
+        char *pbuf = (char *)bs_os_read_file_alloc(NULL, ppath, 65536u, &plen);
+        if (!pbuf || strstr(pbuf, "BS_FORGE PROFILE:") == NULL || strstr(pbuf, "t16_reent") == NULL) {
+            ok = 0;
+        }
+        if (pbuf) bs_mem_host_free(NULL, pbuf);
+        (void)bs_os_unlink(ppath);
+    } else {
+        ok = 0;
+    }
+
+    bs_forge_destroy(f);
+    if (!ok) fprintf(stderr, "[FAIL] T16_KIND5A_FORGE_HARDENING\n");
+    else printf("[PASS] T16_KIND5A_FORGE_HARDENING: env/async/reent/dup-race/caps/profile/temper exact\n");
+    return ok;
+}
 
 int main(void) {
     int fails = 0;
@@ -398,9 +623,11 @@ int main(void) {
             bs_forge_get_stats(fd, &st3);
 
             uint32_t peak_c = ad_st ? __atomic_load_n(&ad_st->conc_peak, __ATOMIC_ACQUIRE) : 0u;
+            uint32_t want_peak = (st1.async_workers_max < 8u) ? st1.async_workers_max : 8u;
+            if (want_peak < 2u) want_peak = 2u;
             if (st0.async_workers_active != 2u ||
-                peak_c < 8u ||
-                st1.async_workers_peak < 8u ||
+                peak_c < want_peak ||
+                st1.async_workers_peak < want_peak ||
                 st1.async_workers_max == 0u || st1.async_workers_max > BS_FORGE_MAX_WORKERS ||
                 st2.async_workers_active != 2u ||
                 st3.async_jobs_completed != 24ull) {
@@ -737,24 +964,38 @@ int main(void) {
         bs_forge_destroy(fc);
     }
 
-    /* T13: BS_FORGE_CONSUMED event arbitration stops propagation to lower-priority subscribers */
+    /* T13: BS_FORGE_CONSUMED event arbitration + BS_FORGE_PRIO_OVERLAY priority ordering */
     {
         bs_forge_t *fe = bs_forge_create(NULL);
+        static const bs_forge_services_contract_v1_t kOvl = {
+            (uint32_t)sizeof(kOvl), BS_FORGE_ABI_VERSION, 0u, "t13_ovl",
+            t16_ovl_init, t16_ovl_shutdown, t16_ovl_on_event, NULL, t16_ovl_query,
+            BS_FORGE_PRIO_OVERLAY, 0u, "Overlay Prio Test"
+        };
         int ok = 0;
         if (fe &&
             bs_forge_register_contract(fe, get_alpha_abi()) == BS_FORGE_OK &&
-            bs_forge_register_contract(fe, get_beta_abi()) == BS_FORGE_OK) {
+            bs_forge_register_contract(fe, get_beta_abi()) == BS_FORGE_OK &&
+            bs_forge_register_contract(fe, &kOvl) == BS_FORGE_OK) {
             alpha_service_v1_t *as = (alpha_service_v1_t *)bs_forge_lookup_service(fe, "alpha.v1");
             alpha_ctx_t *ast = as ? (alpha_ctx_t *)as->ctx : NULL;
-            if (ast) {
+            beta_ctx_t *bst = (beta_ctx_t *)bs_forge_lookup_service(fe, "beta.state");
+            t16_ovl_ctx_t *ost = (t16_ovl_ctx_t *)bs_forge_lookup_service(fe, "t16.ovl");
+            if (ast && bst && ost) {
+                /* Overlay registered LAST still runs FIRST and consumes before alpha/beta */
+                ost->consume = 1;
+                int rc0 = bs_forge_dispatch_event(fe, BS_FORGE_EVENT_INPUT, NULL, 0u);
+                uint32_t o0 = ost->hits, a0 = ast->events_seen, b0 = bst->events_seen;
+                ost->consume = 0;
                 ast->consume_events = 1;
                 int rc1 = bs_forge_dispatch_event(fe, BS_FORGE_EVENT_INPUT, NULL, 0u);
-                uint32_t seen1 = ast->events_seen;
+                uint32_t a1 = ast->events_seen, b1 = bst->events_seen;
                 ast->consume_events = 0;
                 int rc2 = bs_forge_dispatch_event(fe, BS_FORGE_EVENT_INPUT, NULL, 0u);
-                uint32_t seen2 = ast->events_seen;
-                ok = (rc1 == BS_FORGE_CONSUMED && seen1 == 1u &&
-                      rc2 == BS_FORGE_OK && seen2 == 2u);
+                uint32_t a2 = ast->events_seen, b2 = bst->events_seen;
+                ok = (rc0 == BS_FORGE_CONSUMED && o0 == 1u && a0 == 0u && b0 == 0u &&
+                      rc1 == BS_FORGE_CONSUMED && a1 == 1u && b1 == 0u &&
+                      rc2 == BS_FORGE_OK && a2 == 2u && b2 == 1u);
             }
         }
         bs_forge_destroy(fe);
@@ -762,7 +1003,7 @@ int main(void) {
             fprintf(stderr, "[FAIL] T13_EVENT_CONSUMED_ARBITRATION\n");
             fails++;
         } else {
-            printf("[PASS] T13_EVENT_CONSUMED_ARBITRATION: BS_FORGE_CONSUMED halts propagation, BS_FORGE_OK passes through\n");
+            printf("[PASS] T13_EVENT_CONSUMED_ARBITRATION: OVERLAY priority + BS_FORGE_CONSUMED halt propagation exact\n");
         }
     }
 
@@ -1028,6 +1269,8 @@ int main(void) {
                    summary, preset_cnt);
         }
     }
+
+    if (!run_t16_kind5a_hardening()) fails++;
 
     bs_core_destroy(core);
 
