@@ -484,6 +484,33 @@ static uint32_t drv_create_ingress_surface(HWND hwnd, BOOL layered, uint32_t wid
     return (rc == BS_INGRESS_OK) ? cr.out_surface_id : 0u;
 }
 
+static struct window_surface *drv_alloc_dib_surface(HWND hwnd, const RECT *surface_rect,
+                                                    uint32_t width, uint32_t height) {
+    uint64_t img_bytes = (uint64_t)width * (uint64_t)height * 4ull;
+    if (img_bytes == 0ull || img_bytes > UINT32_MAX) return NULL;
+    char bmi_buf[sizeof(BITMAPINFOHEADER) + 256u * sizeof(RGBQUAD)];
+    BITMAPINFO *info = (BITMAPINFO *)bmi_buf;
+    (void)bs_mem_zero(NULL, info, sizeof(bmi_buf));
+    info->bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    info->bmiHeader.biWidth       = (LONG)width;
+    info->bmiHeader.biHeight      = -(LONG)height; /* Top-down BGRA */
+    info->bmiHeader.biPlanes      = 1;
+    info->bmiHeader.biBitCount    = 32;
+    info->bmiHeader.biCompression = BI_RGB;
+    info->bmiHeader.biSizeImage   = (DWORD)img_bytes;
+
+    void *bits = NULL;
+    HBITMAP bitmap = NtGdiCreateDIBSection(0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, &bits);
+    if (!bitmap) return NULL;
+
+    struct window_surface *ws_base = window_surface_create(&g_bs_surface_funcs, hwnd, surface_rect, info, bitmap);
+    if (!ws_base) {
+        NtGdiDeleteObjectApp(bitmap);
+        return NULL;
+    }
+    return ws_base;
+}
+
 BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_rect,
                                   struct window_surface **surface) {
     if (!hwnd || !surface_rect || !surface) return FALSE;
@@ -501,26 +528,8 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
     uint32_t width  = (raw_w > 0) ? (uint32_t)raw_w : 1u;
     uint32_t height = (raw_h > 0) ? (uint32_t)raw_h : 1u;
 
-    char bmi_buf[sizeof(BITMAPINFOHEADER) + 256u * sizeof(RGBQUAD)];
-    BITMAPINFO *info = (BITMAPINFO *)bmi_buf;
-    (void)bs_mem_zero(NULL, info, sizeof(bmi_buf));
-    info->bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-    info->bmiHeader.biWidth       = (LONG)width;
-    info->bmiHeader.biHeight      = -(LONG)height; /* Top-down BGRA */
-    info->bmiHeader.biPlanes      = 1;
-    info->bmiHeader.biBitCount    = 32;
-    info->bmiHeader.biCompression = BI_RGB;
-    info->bmiHeader.biSizeImage   = width * height * 4u;
-
-    void *bits = NULL;
-    HBITMAP bitmap = NtGdiCreateDIBSection(0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, &bits);
-    if (!bitmap) return FALSE;
-
-    struct window_surface *ws_base = window_surface_create(&g_bs_surface_funcs, hwnd, surface_rect, info, bitmap);
-    if (!ws_base) {
-        NtGdiDeleteObjectApp(bitmap);
-        return FALSE;
-    }
+    struct window_surface *ws_base = drv_alloc_dib_surface(hwnd, surface_rect, width, height);
+    if (!ws_base) return FALSE;
 
     uint32_t slot_gen = 0u, existing_sid = 0u, existing_ovl = 0u;
     uint32_t init_w = width, init_h = height;
