@@ -861,12 +861,92 @@ static int run_t13_headless_to_gdi_ensure(const char *so_path) {
     return t13_fails;
 }
 
+typedef struct t14_ctx {
+    const unixlib_entry_t *funcs;
+    bs_wine_unix_dispatch_fn_t ensure_dispatch;
+    bs_wine_set_cmd_wake_cb_fn_t set_wake;
+    _Atomic int started, done, cb_ran, cur_rc;
+    _Atomic uint32_t start_rc;
+} t14_ctx_t;
+
+static void *t14_start_worker(void *p) {
+    t14_ctx_t *c = (t14_ctx_t *)p;
+    bs_wine_start_args_t sa;
+    bs_mem_zero(NULL, &sa, sizeof(sa));
+    sa.abi_version = BS_INGRESS_ABI_VERSION; sa.windowed = BS_INGRESS_WINDOW_GDI_ONLY;
+    sa.width = 160u; sa.height = 120u; sa.async_workers = 1u;
+    atomic_store(&c->started, 1);
+    atomic_store(&c->start_rc, c->funcs[BS_WINE_UNIX_START](&sa));
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+static void t14_main_timer_cb(void *timer, void *info) {
+    (void)timer;
+    t14_ctx_t *c = (t14_ctx_t *)info;
+    while (!atomic_load(&c->started)) usleep(500);
+    usleep(25000);
+    bs_ingress_disp_cursor_t cur;
+    bs_mem_zero(NULL, &cur, sizeof(cur));
+    cur.mode = BS_INGRESS_CURSOR_MODE_SYSTEM;
+    atomic_store(&c->cur_rc, c->ensure_dispatch(BS_INGRESS_OP_DISP_SET_CURSOR, &cur, 0u));
+    if (c->set_wake) c->set_wake(NULL);
+    atomic_store(&c->cb_ran, 1);
+}
+
+static int run_child_thread0_start_mtx(const char *so_path) {
+    alarm(3u);
+    void *h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+    if (!h || !cf) return 2;
+    t14_ctx_t ctx;
+    bs_mem_zero(NULL, &ctx, sizeof(ctx));
+    ctx.funcs = (const unixlib_entry_t *)dlsym(h, "__wine_unix_call_funcs");
+    void *s1 = dlsym(h, "bs_wine_unixlib_ensure_and_dispatch"), *s2 = dlsym(h, "bs_wine_unixlib_set_cmd_wake_cb");
+    if (s1) bs_mem_copy(NULL, &ctx.ensure_dispatch, sizeof(ctx.ensure_dispatch), &s1, sizeof(s1));
+    if (s2) bs_mem_copy(NULL, &ctx.set_wake, sizeof(ctx.set_wake), &s2, sizeof(s2));
+    if (!ctx.funcs || !ctx.funcs[BS_WINE_UNIX_START] || !ctx.funcs[BS_WINE_UNIX_STOP] || !ctx.ensure_dispatch) return 3;
+
+    typedef struct { long ver; void *info; const void *(*ret)(const void *); void (*rel)(const void *); const void *(*desc)(const void *); } cf_tctx_t;
+    void *(*pMain)(void) = NULL; double (*pNow)(void) = NULL;
+    void *(*pCreate)(void *, double, double, unsigned long, long, void (*)(void *, void *), cf_tctx_t *) = NULL;
+    void (*pAdd)(void *, void *, const void *) = NULL;
+    int32_t (*pRun)(const void *, double, unsigned char) = NULL;
+    void (*pRel)(const void *) = NULL;
+    void *s;
+    s = dlsym(cf, "CFRunLoopGetMain");         bs_mem_copy(NULL, &pMain,   sizeof(pMain),   &s, sizeof(s));
+    s = dlsym(cf, "CFAbsoluteTimeGetCurrent"); bs_mem_copy(NULL, &pNow,    sizeof(pNow),    &s, sizeof(s));
+    s = dlsym(cf, "CFRunLoopTimerCreate");     bs_mem_copy(NULL, &pCreate, sizeof(pCreate), &s, sizeof(s));
+    s = dlsym(cf, "CFRunLoopAddTimer");        bs_mem_copy(NULL, &pAdd,    sizeof(pAdd),    &s, sizeof(s));
+    s = dlsym(cf, "CFRunLoopRunInMode");       bs_mem_copy(NULL, &pRun,    sizeof(pRun),    &s, sizeof(s));
+    s = dlsym(cf, "CFRelease");                bs_mem_copy(NULL, &pRel,    sizeof(pRel),    &s, sizeof(s));
+    const void *const *pDefMode = (const void *const *)dlsym(cf, "kCFRunLoopDefaultMode");
+    if (!pMain || !pNow || !pCreate || !pAdd || !pRun || !pRel || !pDefMode || !*pDefMode) return 4;
+
+    cf_tctx_t tctx = { 0, &ctx, NULL, NULL, NULL };
+    void *tmr = pCreate(NULL, pNow() + 0.005, 0.0, 0ul, 0l, t14_main_timer_cb, &tctx);
+    if (!tmr) return 5;
+    pAdd(pMain(), tmr, *pDefMode);
+    pthread_t wth;
+    if (pthread_create(&wth, NULL, t14_start_worker, &ctx) != 0) return 6;
+    for (int i = 0; i < 40 && !atomic_load(&ctx.done); i++) (void)pRun(*pDefMode, 0.05, 0u);
+    pthread_join(wth, NULL);
+    pRel(tmr);
+    (void)ctx.funcs[BS_WINE_UNIX_STOP](NULL);
+    dlclose(h);
+    return (atomic_load(&ctx.done) && atomic_load(&ctx.start_rc) == 0u &&
+            atomic_load(&ctx.cb_ran) && atomic_load(&ctx.cur_rc) == BS_INGRESS_OK) ? 0 : 7;
+}
+
 int main(int argc, char **argv) {
     if (argc > 2 && strcmp(argv[1], "--child-exit-destructor") == 0) {
         return run_child_exit_destructor(argv[2]);
     }
     if (argc > 2 && strcmp(argv[1], "--child-dead-waiter-stop") == 0) {
         return run_child_dead_waiter_stop(argv[2]);
+    }
+    if (argc > 2 && strcmp(argv[1], "--child-thread0-start-mtx") == 0) {
+        return run_child_thread0_start_mtx(argv[2]);
     }
     if (argc > 3 && strcmp(argv[1], "--patron-rpc-only") == 0) {
         int rpc_fails = run_t12_wow64_patron_rpc(argv[2], argv[3]);
@@ -1277,6 +1357,26 @@ int main(int argc, char **argv) {
         } else {
             printf("[PASS] T13_HEADLESS_TO_GDI_ENSURE: HEADLESS -> ensure_and_dispatch(GDI_ONLY) promoted & created on-screen WindowServer window\n");
         }
+    }
+
+    /* T14: Worker unix_start(GDI_ONLY) must not hold g_wine_unix.mtx across Thread-0 CFRunLoop */
+    {
+        int t14_fails = 0;
+        pid_t cpid = -1;
+        char *cargv[4] = { argv[0], "--child-thread0-start-mtx", (char *)(uintptr_t)so_path, NULL };
+        if (posix_spawn(&cpid, argv[0], NULL, NULL, cargv, environ) != 0 || cpid <= 0) {
+            t14_fails++;
+        } else {
+            int st = 0, exited = 0;
+            for (int ms = 0; ms < 2500; ms += 25) {
+                if (waitpid(cpid, &st, WNOHANG) == cpid) { exited = 1; break; }
+                usleep(25000);
+            }
+            if (!exited) { kill(cpid, SIGKILL); waitpid(cpid, &st, 0); t14_fails++; }
+            else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) t14_fails++;
+        }
+        if (t14_fails) { fprintf(stderr, "[FAIL] T14_THREAD0_START_NO_MTX_DEADLOCK: fails=%d\n", t14_fails); fails++; }
+        else           { printf("[PASS] T14_THREAD0_START_NO_MTX_DEADLOCK: Thread-0 ensure_and_dispatch ran without deadlocking worker unix_start\n"); }
     }
 
     printf("BS_WINE_UNIXLIB_SUMMARY: fails=%d\n", fails);
