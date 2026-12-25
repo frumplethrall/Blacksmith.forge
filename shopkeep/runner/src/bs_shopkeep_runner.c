@@ -289,12 +289,21 @@ static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t 
     bs_runner_canonicalize(p->build_dir, sizeof(p->build_dir));
 
     if (req->drv_dir && req->drv_dir[0]) bs_runner_str_copy(p->drv_dir, sizeof(p->drv_dir), req->drv_dir);
-    else if (p->build_dir[0]) {
-        char d1[512], d2[512];
-        (void)bs_runner_join(d1, sizeof(d1), p->build_dir, "drv");
-        (void)bs_runner_join(d2, sizeof(d2), p->build_dir, "../wine/drv");
-        const char *dc[2] = { d1, d2 };
-        pick_first_dir(p->drv_dir, sizeof(p->drv_dir), dc, 2u);
+    else {
+        const char *env_drv = bs_os_getenv("BLACKSMITH_DRV_DIR");
+        const char *wine_dir = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_WINE);
+        char d1[512] = "", d2[512] = "", d3[512] = "", d4[512] = "";
+        if (wine_dir && wine_dir[0]) {
+            (void)bs_runner_join(d1, sizeof(d1), wine_dir, "drv");
+            (void)bs_runner_join(d2, sizeof(d2), wine_dir,
+                                 "BlacksmithWINE.app/Contents/SharedSupport/CrossOver/lib/wine");
+        }
+        if (p->build_dir[0]) {
+            (void)bs_runner_join(d3, sizeof(d3), p->build_dir, "drv");
+            (void)bs_runner_join(d4, sizeof(d4), p->build_dir, "../../vineyard/drv");
+        }
+        const char *dc[5] = { env_drv, d1, d2, d3, d4 };
+        pick_first_dir(p->drv_dir, sizeof(p->drv_dir), dc, 5u);
     }
     bs_runner_canonicalize(p->drv_dir, sizeof(p->drv_dir));
 

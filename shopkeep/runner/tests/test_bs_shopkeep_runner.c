@@ -391,6 +391,25 @@ static void populate_fake_build_dir(const char *build_dir) {
     touch_empty(build_dir, "steam_bridge/i386-windows/lsteamclient.dll");
 }
 
+static void write_temp_wine_runner_shelf(const char *tmp_dir, char *out_conf, size_t cap) {
+    char sdir[1024];
+    snprintf(sdir, sizeof(sdir), "%s/shelves_runner/shelf_wine1123", tmp_dir);
+    (void)bs_os_mkdir_p(sdir);
+    snprintf(out_conf, cap, "%s/shelf.conf", sdir);
+    write_text_file(out_conf,
+                    "id = shelf_wine1123\n"
+                    "title = Wine 11.23 + FEX-Emu (BlacksmithWINE)\n"
+                    "family = wine\n"
+                    "version = 11.23\n"
+                    "kind = runner\n"
+                    "default = 1\n"
+                    "abi = x86,x64,guest_window\n"
+                    "forbids_abi = arm64_x18,arm64ec_x18\n"
+                    "root = BlacksmithWINE.app/Contents/SharedSupport/CrossOver\n"
+                    "loader = lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine\n"
+                    "wineserver = bin/wineserver\n");
+}
+
 static void test_t3_canonical_shelves_and_authority(const char *tmp_dir) {
     char bdir[1024], pdir[1024], p[1024];
     snprintf(bdir, sizeof(bdir), "%s/fake_build", tmp_dir);
@@ -425,8 +444,12 @@ static void test_t3_canonical_shelves_and_authority(const char *tmp_dir) {
     CHECK(cat != NULL, "catalog_create");
     CHECK(bs_shopkeep_shelf_catalog_load_dir(cat, "shopkeep/runner/shelves") == BS_SHELF_OK,
           "load canonical shopkeep/runner/shelves");
-    CHECK(bs_shopkeep_shelf_catalog_count(cat) == 4u, "canonical shelf count=%u (want 4)",
+    CHECK(bs_shopkeep_shelf_catalog_count(cat) == 3u, "canonical shelf count=%u (want 3)",
           bs_shopkeep_shelf_catalog_count(cat));
+    char wine_conf[1024];
+    write_temp_wine_runner_shelf(tmp_dir, wine_conf, sizeof(wine_conf));
+    CHECK(bs_shopkeep_shelf_catalog_load_file(cat, wine_conf) == BS_SHELF_OK,
+          "load external Vineyard shelf_wine1123 fixture");
 
     /* T3a: Default policy (dxvk ranked ahead of d3d10) -> x64 + i386 dxvk.patron, vkd3d, Steamworks, Mono */
     char pconf[1024];
@@ -525,7 +548,9 @@ static void test_t4_abi_enforcement(const char *tmp_dir) {
                     "install_msi = bad-arm64.msi\n");
 
     bs_shelf_catalog_t *cat = bs_shopkeep_shelf_catalog_create(NULL);
-    CHECK(bs_shopkeep_shelf_catalog_load_file(cat, "shopkeep/runner/shelves/shelf_wine1123/shelf.conf") ==
+    char wine_conf[1024];
+    write_temp_wine_runner_shelf(tmp_dir, wine_conf, sizeof(wine_conf));
+    CHECK(bs_shopkeep_shelf_catalog_load_file(cat, wine_conf) ==
           BS_SHELF_OK, "load runner");
     CHECK(bs_shopkeep_shelf_catalog_load_file(cat, bad_conf) == BS_SHELF_OK, "load bad abi shelf");
 
