@@ -366,6 +366,19 @@ static BOOL bs_surface_flush(struct window_surface *window_surface, const RECT *
     return (rc == BS_INGRESS_OK) ? TRUE : FALSE;
 }
 
+static void drv_destroy_ingress_surface(HWND hwnd, uint32_t sid, uint32_t is_ovl) {
+    if (sid == 0u) return;
+    if (is_ovl) {
+        bs_ingress_handle_arg_t ha = { sid };
+        int rc = ingress_call(BS_INGRESS_OP_OVERLAY_DESTROY, &ha);
+        drv_trace_line("OVL_DESTROY id=%u hwnd=%p rc=%d", sid, (void *)hwnd, rc);
+    } else {
+        bs_ingress_gdi_destroy_t ds = { sid, 0u };
+        int rc = ingress_call(BS_INGRESS_OP_GDI_DESTROY, &ds);
+        drv_trace_line("DESTROY id=%u hwnd=%p rc=%d", sid, (void *)hwnd, rc);
+    }
+}
+
 static void bs_surface_destroy(struct window_surface *window_surface) {
     if (!window_surface) return;
     struct bs_window_surface *ws = (struct bs_window_surface *)window_surface;
@@ -394,17 +407,7 @@ static void bs_surface_destroy(struct window_surface *window_surface) {
     }
     pthread_mutex_unlock(&g_bridge.lock);
 
-    if (destroy_sid != 0u) {
-        if (destroy_ovl) {
-            bs_ingress_handle_arg_t ha = { destroy_sid };
-            int rc = ingress_call(BS_INGRESS_OP_OVERLAY_DESTROY, &ha);
-            drv_trace_line("OVL_DESTROY id=%u hwnd=%p rc=%d", destroy_sid, (void *)window_surface->hwnd, rc);
-        } else {
-            bs_ingress_gdi_destroy_t ds = { destroy_sid, 0u };
-            int rc = ingress_call(BS_INGRESS_OP_GDI_DESTROY, &ds);
-            drv_trace_line("DESTROY id=%u hwnd=%p rc=%d", destroy_sid, (void *)window_surface->hwnd, rc);
-        }
-    }
+    drv_destroy_ingress_surface(window_surface->hwnd, destroy_sid, destroy_ovl);
 }
 
 static const struct window_surface_funcs g_bs_surface_funcs = {
@@ -626,23 +629,17 @@ void bs_drv_destroy_window(HWND hwnd) {
     pthread_mutex_lock(&g_bridge.lock);
     bs_drv_hwnd_slot_t *s = find_hwnd_locked(hwnd);
     if (s) {
-        destroy_sid = s->surface_id;
-        destroy_ovl = s->is_overlay;
-        (void)bs_mem_zero(NULL, s, sizeof(*s));
+        if (s->surface_refs > 0u) {
+            s->destroyed = 1u;
+        } else {
+            destroy_sid = s->surface_id;
+            destroy_ovl = s->is_overlay;
+            (void)bs_mem_zero(NULL, s, sizeof(*s));
+        }
     }
     pthread_mutex_unlock(&g_bridge.lock);
 
-    if (destroy_sid != 0u) {
-        if (destroy_ovl) {
-            bs_ingress_handle_arg_t ha = { destroy_sid };
-            int rc = ingress_call(BS_INGRESS_OP_OVERLAY_DESTROY, &ha);
-            drv_trace_line("OVL_DESTROY id=%u hwnd=%p rc=%d", destroy_sid, (void *)hwnd, rc);
-        } else {
-            bs_ingress_gdi_destroy_t ds = { destroy_sid, 0u };
-            int rc = ingress_call(BS_INGRESS_OP_GDI_DESTROY, &ds);
-            drv_trace_line("DESTROY id=%u hwnd=%p rc=%d", destroy_sid, (void *)hwnd, rc);
-        }
-    }
+    drv_destroy_ingress_surface(hwnd, destroy_sid, destroy_ovl);
 }
 
 int bs_drv_gdi_has_active_surfaces(void) {
