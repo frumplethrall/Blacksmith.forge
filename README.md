@@ -1,29 +1,29 @@
 # Blacksmith Forge (`frumplethrall/Blacksmith.forge`)
 
-**Blacksmith Forge** is the core Apple Silicon **Metal 4** graphics runtime, shader compiler, render graph, and plugin platform powering [Blacksmith](https://github.com/frumplethrall/Blacksmith).
+**Blacksmith Forge** is the standalone Apple Silicon **Metal 4** graphics engine, binary AIR shader compiler, tile-based render graph, and plugin runtime at the center of the Blacksmith ecosystem.
 
-Out of the box, Forge is **100% independent of Wine, FEX, Vulkan, Direct3D, Win32, optional plugins, and desktop UI code**.
-It boots Metal 4, opens a macOS window, compiles binary AIR shaders, schedules TBDR passes, plays CoreAudio, and shuts down cleanly with **zero plugins installed**.
+Forge is the contract-bearing foundation—completely guest-blind and self-contained, with zero dependency on Wine, FEX-Emu, Vulkan, Direct3D, Win32, desktop UI code, or external plugins. It initializes Metal 4, hosts native macOS windows and CoreAudio, compiles neutral shaders directly to binary Apple Metal 4 AIR, schedules TBDR frames, and executes MetalFX and Post-FX with zero plugins installed. Native macOS applications and static recompilations link Forge directly via `blacksmith.bsmith`, while everything layered above it—desktop shells, translators, overlays, and upscalers—stays modular and replaceable behind Forge's sealed C23 doorways.
 
-- **Current Version:** `0.4.5.0` (`BS_ABI_GEN = 4`)
-- **Platform:** Apple Silicon macOS (Metal 4.0 / 4.1, arm64)
-- **Languages:** Pure C23 core, plain manual-retain-count Objective-C sealed inside `core/`, Swift C-ABI window shell (`window/`), and grandfathered C++20 inside `smelter/`
+- **Version:** `0.4.5.0` (`BS_ABI_GEN = 4`)
+- **Platform:** Apple Silicon macOS (`arm64`, Metal 4.0 / 4.1)
+- **Implementation Boundary:** Pure C23 runtime and contracts; manual-retain-count Objective-C sealed inside `core/`; Swift C-ABI window shell inside `window/`; C++20 binary compiler inside `smelter/`
+- **License:** [PolyForm Shield License 1.0.0](LICENSE) (source-available)
 
 ---
 
-## How Blacksmith Forge Works (Workshop Architecture)
+## How It Works
 
-Blacksmith is built as a strict one-way stack of single-owner **boxes**. Calls only ever flow **downward** through sealed C23 contracts—no box reaches into another box's internals, and Metal/AppKit never leak outside `core/` and `window/`.
+Forge is organized as a strict one-way stack of single-owner modules ("boxes"). Calls flow strictly downward through sealed C23 contracts—no module accesses another's internals, and Metal/AppKit never cross outside `core/` and `window/`.
 
 ```mermaid
 flowchart TD
-    APP["Blacksmith Desktop App / Native Recomp\n(frumplethrall/Blacksmith)"]
-    PAT["Optional .patron Plugins (11 external repos)\nvk · dxvk · vkd3d · d3d8 · display · gdi · overlay · spotify · dlss · fsr · xess"]
-    SK["Shopkeep (shopkeep/)\nHost Runtime (blacksmith.bsmith) · Wine Ingress · Pre-Launch Runner"]
-    FG["Forge (forge/)\nPlugin Desk · 4-Domain Capability Registry · 11 Direct Doorways"]
-    SP["Rendering Spine & Casts\nSmelter (AIR Compiler) · Tongs (Tier-2 Descriptors) · Anvil (TBDR Graph) · vol.bsmith"]
-    CW["Apple Framework Boundary\ncore/ (6 Metal 4 Lanes) · window/ (Swift AppKit, Overlays, GCMouse, Gamepads)"]
-    FD["Pure-C23 Foundation\nabi/ (17 Headers) · bellows/ (macOS OS, Host Mem, IPC, CoreAudio) · nibbler/ (.nibble Logs)"]
+    APP["Blacksmith Desktop App / Native App / Static Recomp\n(Links blacksmith.bsmith)"]
+    PAT["Optional .patron Plugins (External Repos)\nGraphics APIs · Display/GDI · Overlays · Upscalers"]
+    SK["Shopkeep (shopkeep/)\nHost Lifecycle · Wine/FEX Ingress · Pre-Launch Runner"]
+    FG["Forge (forge/)\nPlugin Host · Capability Registry · Direct C23 Doorways"]
+    SP["Rendering Spine & Casts\nSmelter (AIR Compiler) · Tongs (Descriptors) · Anvil (TBDR Graph) · vol.bsmith"]
+    CW["Apple Framework Boundary\ncore/ (6 Metal 4 Lanes) · window/ (AppKit, Overlays, Input)"]
+    FD["Pure-C23 Foundation\nabi/ (Shared Types) · bellows/ (OS, Memory, IPC, Audio) · nibbler/ (Telemetry)"]
 
     APP --> SK
     PAT --> FG
@@ -37,18 +37,18 @@ flowchart TD
     FG --> FD
 ```
 
-### Inside the 6 Metal 4 Core Lanes
+### The Six Metal 4 Core Lanes
 
-Only `core/` talks to Metal 4 and MetalFX, and calls inside `core/` follow a strict acyclic graph:
+Only `core/` interfaces with Metal 4 and MetalFX, enforced as an acyclic dependency graph:
 
 ```mermaid
 flowchart LR
-    POL["core_polish\n(MetalFX + Two-Lane Post-FX)"]
-    DSP["core_display\n(CAMetalLayer + Flip Magazine)"]
-    CMD["core_command\n(Metal 4 Encoders + GPU ICB)"]
-    SHD["core_shader\n(AIR .metallib + Async PSO Pool)"]
-    RES["core_resource\n(All GPU Memory, Heaps, RT, Tensors)"]
-    SYN["core_sync\n(MTLSharedEvent + Slab Pools + Profiler)"]
+    POL["core_polish\nMetalFX + Two-Lane Post-FX"]
+    DSP["core_display\nCAMetalLayer + Flip Magazine"]
+    CMD["core_command\nMetal 4 Encoders + GPU ICB"]
+    SHD["core_shader\nAIR .metallib + Async PSO Pool"]
+    RES["core_resource\nUnified GPU Memory, Heaps & RT"]
+    SYN["core_sync\nShared Events + Slab Pools + Profiler"]
 
     POL --> CMD
     DSP --> CMD
@@ -57,17 +57,15 @@ flowchart LR
     RES --> SYN
 ```
 
----
+### Core Subsystems
 
-## Key Capabilities
-
-- **Smelter (`smelter/`):** Guest-blind shader compiler that lowers neutral shader modules and **23** parameterized utility kernels directly into binary **Apple Metal 4 AIR (`.metallib`)**—zero SPIRV-Cross and zero runtime MSL text compilation.
-- **Tongs (`tongs/`):** Metal Tier-2 Argument Buffer planner and UMA descriptor heap engine with lock-free per-recording-stream ring slices, 128-entry pass caches, and 64-entry auto-flushing batch writers.
-- **Anvil (`anvil/`):** Apple Silicon TBDR render graph and sole GPU timeline owner. It fuses matching `bs_pass_sig_t` passes in Tile SRAM, folds clears, swaps texture handles in O(1), manages transient heaps, and orders MetalFX and Post-FX.
-- **Core Polish (`core/polish/`):** Sole `<MetalFX/MetalFX.h>` owner for Spatial, Temporal, Temporal-Denoised, and Frame Interpolation upscaling. It also runs Two-Lane Post-FX with ACES/AgX tonemapping, CAS sharpening, `.cube` 3D LUTs, Bloom, SMAA, Motion Blur, and SDR-to-EDR boost.
-- **Hardware Tempers (`forge.temper.v1`):** Probes the Apple Silicon chip (`Apple7`–`Apple11+`), CPU clusters, RAM, and live Metal 4 limits at boot. Supports downward developer overrides (`BLACKSMITH_TEMPER=apple_m1`, etc.) for cross-Mac checks.
-- **Nibbler (`nibbler/`):** Lock-free 64-byte MPSC fault/telemetry ring drained on a background efficiency core into crash-safe PKZIP 2.0 **`.nibble`** archives, with 0% overhead when off.
-- **Bellows (`bellows/`):** Sole owner of macOS and Darwin OS calls. Provides turnstile `os_unfair_lock`, zero-spin futexes, tracked host memory, raw `IOSurface`, atomic files, processes, local IPC, and lock-free CoreAudio PCM.
+- **Smelter (`smelter/`):** Guest-blind compiler that lowers neutral shader modules and built-in utility kernels straight to binary Apple Metal 4 AIR (`.metallib`)—eliminating SPIRV-Cross and runtime MSL text generation.
+- **Tongs (`tongs/`):** Metal Tier-2 Argument Buffer planner and unified memory descriptor heap manager supporting lock-free parallel recording streams and batched descriptor updates.
+- **Anvil (`anvil/`):** Apple Silicon TBDR render graph and sole GPU timeline scheduler—fusing compatible render passes in tile memory, folding redundant clears, managing transient heaps, and ordering MetalFX and Post-FX passes.
+- **Core Polish (`core/polish/`):** Sole MetalFX owner (Spatial, Temporal, Temporal-Denoised, and Frame Interpolation) alongside a configurable Two-Lane Post-FX pipeline (ACES/AgX tonemapping, CAS sharpening, 3D LUTs, Bloom, SMAA, Motion Blur, SDR-to-EDR).
+- **Hardware Tempers (`forge.temper.v1`):** Probes live Apple Silicon capabilities, memory, and Metal 4 limits at boot, with deterministic downward profile overrides for cross-hardware testing.
+- **Nibbler (`nibbler/`):** Lock-free fault logger, latency profiler, and watchdog drained on an efficiency core into crash-safe `.nibble` archives, with zero overhead when inactive.
+- **Bellows (`bellows/`):** Sole owner of macOS/Darwin OS primitives—locks, waitwords, tracked host memory, IOSurfaces, atomic file I/O, local IPC, and real-time CoreAudio output.
 
 ---
 
