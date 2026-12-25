@@ -176,13 +176,14 @@ int core_polish_pfx_place_heap_group(core_polish_pfx_t *pfx, pfx_tex_group_t *g,
         }
         *g->dst_ids[i] = created[i];
     }
+    pfx->heap_placed_dirty = 1u;
     if (out_plan) (void)bs_mem_copy(NULL, out_plan, sizeof(*out_plan), &plan, sizeof(plan));
     return BS_CORE_OK;
 }
 
 void core_polish_pfx_switch_heap_owner(core_polish_pfx_t *pfx, bs_core_cmd_enc_t *enc,
                                        uint8_t new_owner) {
-    if (pfx->heap_owner != 0u && pfx->heap_owner != new_owner) {
+    if (pfx->heap_owner != 0u && (pfx->heap_owner != new_owner || pfx->heap_placed_dirty != 0u)) {
         bs_core_stage_barrier_t sb = {
             BS_CORE_STAGE_DISPATCH_BIT | BS_CORE_STAGE_FRAGMENT_BIT | BS_CORE_STAGE_BLIT_BIT,
             BS_CORE_STAGE_DISPATCH_BIT | BS_CORE_STAGE_FRAGMENT_BIT | BS_CORE_STAGE_BLIT_BIT
@@ -194,7 +195,8 @@ void core_polish_pfx_switch_heap_owner(core_polish_pfx_t *pfx, bs_core_cmd_enc_t
             BS_CORE_VIS_OPT_DEVICE | BS_CORE_VIS_OPT_RESOURCE_ALIAS);
         pfx->stats.resource_alias_barriers++;
     }
-    pfx->heap_owner = new_owner;
+    pfx->heap_owner        = new_owner;
+    pfx->heap_placed_dirty = 0u;
 }
 
 int core_polish_pfx_install_compute_batch(core_polish_pfx_t *pfx,

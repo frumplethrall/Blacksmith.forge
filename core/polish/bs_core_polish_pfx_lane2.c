@@ -23,6 +23,28 @@ int core_polish_pfx_ensure_lane2_psos(core_polish_pfx_t *pfx) {
                                                  &pfx->lib_lane2, specs, 7u);
 }
 
+static void pfx_destroy_disabled_lane2_textures(core_polish_pfx_t *pfx, uint32_t want_mask) {
+    uint64_t retire = core_polish_pfx_next_retire_serial(pfx);
+    if ((want_mask & 1u) == 0u) {
+        core_polish_pfx_destroy_tex_list(pfx, pfx->l2_bloom, PFX_BLOOM_MAX_MIPS, retire);
+    }
+    if ((want_mask & 2u) == 0u) {
+        bs_tex_id smaa_ids[2] = { pfx->l2_smaa_edge, pfx->l2_smaa_weight };
+        core_polish_pfx_destroy_tex_list(pfx, smaa_ids, 2u, retire);
+        pfx->l2_smaa_edge.raw   = 0ull;
+        pfx->l2_smaa_weight.raw = 0ull;
+    }
+    if ((want_mask & 4u) == 0u) {
+        bs_tex_id mb_ids[2] = { pfx->l2_mb_tilemax, pfx->l2_mb_nmax };
+        core_polish_pfx_destroy_tex_list(pfx, mb_ids, 2u, retire);
+        pfx->l2_mb_tilemax.raw = 0ull;
+        pfx->l2_mb_nmax.raw    = 0ull;
+    }
+    if ((want_mask & 8u) == 0u && BS_TEX_ID_IS_VALID(pfx->l2_mb_gather)) {
+        core_polish_pfx_destroy_tex_list(pfx, &pfx->l2_mb_gather, 1u, retire);
+    }
+}
+
 int core_polish_pfx_ensure_lane2_textures(core_polish_pfx_t *pfx, uint32_t width, uint32_t height,
                                           const bs_polish_pfx_exec_plan_t *plan) {
     uint32_t want_mask = 0u;
@@ -33,6 +55,13 @@ int core_polish_pfx_ensure_lane2_textures(core_polish_pfx_t *pfx, uint32_t width
 
     if (pfx->l2_heap_gen != 0u && pfx->l2_heap_gen == pfx->heap_gen &&
         pfx->l2_w == width && pfx->l2_h == height && pfx->l2_mask == want_mask) {
+        return BS_CORE_OK;
+    }
+
+    pfx_destroy_disabled_lane2_textures(pfx, want_mask);
+    if (want_mask == 0u) {
+        pfx->l2_w = width; pfx->l2_h = height; pfx->l2_mask = 0u;
+        pfx->l2_heap_gen = pfx->heap_gen; pfx->l2_mb_gather_aliased = 0u;
         return BS_CORE_OK;
     }
 

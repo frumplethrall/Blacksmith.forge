@@ -37,10 +37,10 @@ static uint32_t polish_opt_gen(uint32_t slot, uint32_t gen) {
 
 int core_polish_calc_render_size(uint32_t out_w, uint32_t out_h, uint32_t quality,
                                  uint32_t *out_render_w, uint32_t *out_render_h) {
-    if (out_w == 0u || out_h == 0u || !out_render_w || !out_render_h) {
+    if (out_w == 0u || out_h == 0u || quality >= 6u || !out_render_w || !out_render_h) {
         return BS_CORE_ERR_INVALID;
     }
-    double scale = (quality < 6u) ? kPolishQualScales[quality] : 1.5;
+    double scale = kPolishQualScales[quality];
     uint32_t rw = (uint32_t)llround((double)out_w / scale);
     uint32_t rh = (uint32_t)llround((double)out_h / scale);
     if (rw < 16u) rw = 16u;

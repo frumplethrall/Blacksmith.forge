@@ -108,13 +108,14 @@ static int pfx_ensure_mb_gather_rpso(core_polish_pfx_t *pfx, uint32_t mtl_fmt,
         return BS_CORE_ERR_DEVICE;
     }
     pfx->sh_vt->flush_compiles(pfx->shader);
-    if (BS_PSO_ID_IS_VALID(pfx->mb_rpso[idx].rpso_id)) {
+    int was_valid = BS_PSO_ID_IS_VALID(pfx->mb_rpso[idx].rpso_id);
+    if (was_valid) {
         pfx->sh_vt->destroy_pso(pfx->shader, pfx->mb_rpso[idx].rpso_id,
                                 core_polish_pfx_next_retire_serial(pfx));
     }
     pfx->mb_rpso[idx].mtl_fmt = mtl_fmt;
     pfx->mb_rpso[idx].rpso_id = pid;
-    pfx->stats.cached_psos++;
+    if (!was_valid) pfx->stats.cached_psos++;
     *out_rpso = pid;
     return BS_CORE_OK;
 }
@@ -262,7 +263,9 @@ static int pfx_takeover_bloom(core_polish_pfx_t *pfx, bs_core_cmd_enc_t *enc,
                               const bs_polish_pfx_pyramid_desc_t *pyr) {
     if (!BS_TEX_ID_IS_VALID(ids->src_id) || !BS_TEX_ID_IS_VALID(ids->dst_id) ||
         pyr->src_width == 0u || pyr->src_height == 0u ||
-        pyr->dst_width == 0u || pyr->dst_height == 0u || pyr->mtl_fmt == 0u) {
+        pyr->dst_width == 0u || pyr->dst_height == 0u ||
+        pyr->dst_width > pyr->src_width || pyr->dst_height > pyr->src_height ||
+        pyr->mtl_fmt == 0u) {
         return BS_CORE_ERR_INVALID;
     }
     uint32_t mips = pyr->mip_count;
@@ -299,7 +302,9 @@ static int pfx_takeover_reduce(core_polish_pfx_t *pfx, bs_core_cmd_enc_t *enc,
                                const bs_polish_pfx_pyramid_desc_t *pyr) {
     if (!BS_TEX_ID_IS_VALID(ids->src_id) || !BS_TEX_ID_IS_VALID(ids->dst_id) ||
         pyr->src_width == 0u || pyr->src_height == 0u ||
-        pyr->dst_width == 0u || pyr->dst_height == 0u || pyr->mtl_fmt == 0u) {
+        pyr->dst_width == 0u || pyr->dst_height == 0u ||
+        pyr->dst_width > pyr->src_width || pyr->dst_height > pyr->src_height ||
+        pyr->mtl_fmt == 0u) {
         return BS_CORE_ERR_INVALID;
     }
     int rc = pfx_ensure_pyr_psos(pfx);

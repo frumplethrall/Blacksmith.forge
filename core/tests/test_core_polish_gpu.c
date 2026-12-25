@@ -583,6 +583,125 @@ static int test_pfx_takeovers(polish_test_ctx_t *t) {
     return 0;
 }
 
+static int test_pfx_kind3b_hardening(polish_test_ctx_t *t) {
+    int fails = 0;
+    uint32_t rw = 0u, rh = 0u;
+    int rc_badq = t->ps->vt->calc_render_size(1920u, 1080u, 99u, &rw, &rh);
+
+    /* .cube parser safety: EOF keyword, LUT_1D_SIZE, and trailing garbage rejected */
+    const char *eof_cube = "LUT_3D_SIZE";
+    const char *bad_cube =
+        "LUT_1D_SIZE 4\nLUT_3D_SIZE 2\n"
+        "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\nGARBAGE\n";
+    int rc_eof = t->ps->vt->pfx_load_cube_lut_text(t->ps->polish, eof_cube, 11u, 1.0f);
+    int rc_bad = t->ps->vt->pfx_load_cube_lut_text(t->ps->polish, bad_cube, (uint32_t)strlen(bad_cube), 1.0f);
+
+    /* CAS sharpness update must apply to GPU output, and NaN clamps to 0 */
+    bs_tex_id src = make_tex2d(t, 16u, 16u, BS_CORE_FMT_RGBA8_UNORM, 1u | 2u | 4u);
+    bs_tex_id dst_lo = make_tex2d(t, 16u, 16u, BS_CORE_FMT_RGBA8_UNORM, 1u | 2u | 4u);
+    bs_tex_id dst_hi = make_tex2d(t, 16u, 16u, BS_CORE_FMT_RGBA8_UNORM, 1u | 2u | 4u);
+    bs_tex_id hdr_src = make_tex2d(t, 16u, 16u, 115u /* RGBA16Float */, 1u | 2u | 4u);
+    bs_tex_id pq_dst  = make_tex2d(t, 16u, 16u, 115u /* RGBA16Float */, 1u | 2u | 4u);
+    uint8_t chk[16u * 16u * 4u];
+    for (uint32_t y = 0u; y < 16u; y++) {
+        for (uint32_t x = 0u; x < 16u; x++) {
+            uint8_t v = ((x + y) & 1u) ? 140u : 110u;
+            uint32_t o = (y * 16u + x) * 4u;
+            chk[o] = v; chk[o + 1u] = v; chk[o + 2u] = v; chk[o + 3u] = 255u;
+        }
+    }
+    struct bs_core_cmd_enc *cenc = t->fs->vt->enc_primary(t->fs->cmd);
+    bs_core_upload_tex_desc_t ud = { 0u, 0u, 16u, 16u, 16u * 4u, 0u };
+    t->fs->vt->enc_begin(cenc);
+    (void)t->fs->vt->upload_texture(t->fs->cmd, cenc, src, &ud, chk, (uint32_t)sizeof(chk));
+    clear_tex2d(t, cenc, hdr_src, 1.0f, 1.0f, 1.0f, 1.0f);
+
+    bs_polish_pfx_stage_params_t cp;
+    (void)bs_mem_zero(NULL, &cp, sizeof(cp));
+    cp.cas.sharpness = 0.05f;
+    (void)t->ps->vt->pfx_configure_stage(t->ps->polish, BS_POLISH_PFX_STAGE_CAS, 1u, &cp);
+    bs_polish_pfx_frame_desc_t fd;
+    (void)bs_mem_zero(NULL, &fd, sizeof(fd));
+    fd.width = 16u; fd.height = 16u; fd.dst_mtl_fmt = BS_CORE_FMT_RGBA8_UNORM;
+    fd.input_color_space = BS_POLISH_PFX_SPACE_SRGB_PERCEPTUAL;
+    fd.output_color_space = BS_POLISH_PFX_SPACE_SRGB_PERCEPTUAL;
+    bs_anvil_polish_pfx_ids_t pids;
+    (void)bs_mem_zero(NULL, &pids, sizeof(pids));
+    pids.src_color_id = src; pids.dst_color_id = dst_lo;
+    (void)t->fs->vt->emit_polish_postfx(t->fs->anvil, cenc, BS_POLISH_PFX_PHASE_PRE_FRAMEGEN, &pids, &fd);
+
+    cp.cas.sharpness = 1.0f;
+    (void)t->ps->vt->pfx_configure_stage(t->ps->polish, BS_POLISH_PFX_STAGE_CAS, 1u, &cp);
+    pids.dst_color_id = dst_hi;
+    (void)t->fs->vt->emit_polish_postfx(t->fs->anvil, cenc, BS_POLISH_PFX_PHASE_PRE_FRAMEGEN, &pids, &fd);
+
+    /* Disable CAS and verify HDR10_PQ encode maps linear 1.0 (203 nits) -> ~0.58 PQ */
+    cp.cas.sharpness = NAN;
+    (void)t->ps->vt->pfx_configure_stage(t->ps->polish, BS_POLISH_PFX_STAGE_CAS, 0u, &cp);
+    uint32_t cas_en = 99u; float cas_sh = 99.0f;
+    (void)t->ps->vt->pfx_get_cas_state(t->ps->polish, &cas_en, &cas_sh);
+    fd.input_color_space  = BS_POLISH_PFX_SPACE_LINEAR_DISPLAY;
+    fd.output_color_space = BS_POLISH_PFX_SPACE_HDR10_PQ;
+    fd.dst_mtl_fmt        = 115u;
+    pids.src_color_id = hdr_src; pids.dst_color_id = pq_dst;
+    int rc_pq = t->fs->vt->emit_polish_postfx(t->fs->anvil, cenc, BS_POLISH_PFX_PHASE_POST_FRAMEGEN, &pids, &fd);
+    t->fs->vt->enc_end(cenc);
+    commit_and_wait(t, cenc);
+
+    uint8_t out_lo[16u * 16u * 4u], out_hi[16u * 16u * 4u];
+    uint16_t pq_px[16u * 16u * 4u];
+    (void)bs_mem_zero(NULL, out_lo, sizeof(out_lo));
+    (void)bs_mem_zero(NULL, out_hi, sizeof(out_hi));
+    (void)bs_mem_zero(NULL, pq_px, sizeof(pq_px));
+    (void)readback_tex2d(t, dst_lo, 16u, 16u, 64u, out_lo, (uint32_t)sizeof(out_lo));
+    (void)readback_tex2d(t, dst_hi, 16u, 16u, 64u, out_hi, (uint32_t)sizeof(out_hi));
+    (void)readback_tex2d(t, pq_dst, 16u, 16u, 128u, pq_px, (uint32_t)sizeof(pq_px));
+    uint8_t px_lo = out_lo[(8u * 16u + 9u) * 4u];
+    uint8_t px_hi = out_hi[(8u * 16u + 9u) * 4u];
+    float pq_r = fp16_to_f32(pq_px[(8u * 16u + 8u) * 4u]);
+
+    /* Custom stage excludes tile fast path; bloom takeover rejects dst > src */
+    bs_polish_pfx_stage_desc_t csd;
+    (void)bs_mem_zero(NULL, &csd, sizeof(csd));
+    csd.kind = BS_POLISH_PFX_STAGE_CUSTOM; csd.enabled = 1u; csd.priority = 50u;
+    uint32_t csid = 0u;
+    (void)t->ps->vt->pfx_register_stage(t->ps->polish, &csd, &csid);
+    bs_polish_pfx_exec_plan_t cplan;
+    (void)bs_mem_zero(NULL, &cplan, sizeof(cplan));
+    (void)t->ps->vt->pfx_plan_frame(t->ps->polish, BS_POLISH_PFX_PHASE_POST_FRAMEGEN,
+                                    BS_POLISH_PFX_SPACE_SRGB_PERCEPTUAL,
+                                    BS_POLISH_PFX_SPACE_SRGB_PERCEPTUAL, &cplan);
+    (void)t->ps->vt->pfx_unregister_stage(t->ps->polish, csid);
+
+    bs_polish_pfx_takeover_desc_t btk;
+    (void)bs_mem_zero(NULL, &btk, sizeof(btk));
+    btk.kind = BS_POLISH_PFX_TAKEOVER_BLOOM_BLUR;
+    btk.u.pyr.src_width = 16u; btk.u.pyr.src_height = 16u;
+    btk.u.pyr.dst_width = 32u; btk.u.pyr.dst_height = 32u;
+    btk.u.pyr.mtl_fmt = 115u; btk.u.pyr.mip_count = 2u; btk.u.pyr.tap_count = 1u;
+    bs_anvil_polish_takeover_ids_t tkids = { src, { 0ull }, dst_hi };
+    int rc_btk = t->fs->vt->emit_polish_takeover(t->fs->anvil, cenc, &tkids, &btk);
+
+    int ok = (rc_badq == BS_CORE_ERR_INVALID && rc_eof == BS_CORE_ERR_INVALID &&
+              rc_bad == BS_CORE_ERR_INVALID && px_hi > px_lo + 20u &&
+              cas_en == 0u && rc_pq == BS_CORE_OK && pq_r > 0.50f && pq_r < 0.66f &&
+              cplan.tile_fast_path_ok == 0u && rc_btk == BS_ANVIL_ERR_INVALID);
+    t->rs->vt->destroy_tex(t->rs->res, src, t->frame_n);
+    t->rs->vt->destroy_tex(t->rs->res, dst_lo, t->frame_n);
+    t->rs->vt->destroy_tex(t->rs->res, dst_hi, t->frame_n);
+    t->rs->vt->destroy_tex(t->rs->res, hdr_src, t->frame_n);
+    t->rs->vt->destroy_tex(t->rs->res, pq_dst, t->frame_n);
+    if (!ok) {
+        fprintf(stderr, "[FAIL] T8_KIND3B_POLISH_HARDENING: badq=%d eof=%d bad=%d cas=(%u->%u) pq=%.3f tile=%u btk=%d\n",
+                rc_badq, rc_eof, rc_bad, px_lo, px_hi, pq_r, cplan.tile_fast_path_ok, rc_btk);
+        fails++;
+    } else {
+        printf("[PASS] T8_KIND3B_POLISH_HARDENING: CAS update(%u->%u) + .cube bounds + HDR10_PQ(%.3f) + custom/bloom guards\n",
+               px_lo, px_hi, pq_r);
+    }
+    return fails;
+}
+
 int main(void) {
     int fails = 0;
 
@@ -780,6 +899,7 @@ int main(void) {
         fails += test_pfx_lane1_config_and_tile(&t);
         fails += test_pfx_lane2_and_stream(&t);
         fails += test_pfx_takeovers(&t);
+        fails += test_pfx_kind3b_hardening(&t);
     } else {
         fails++;
     }

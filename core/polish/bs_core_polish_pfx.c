@@ -291,7 +291,8 @@ static int pfx_plan_frame_locked(const core_polish_pfx_t *pfx, uint32_t phase,
     out_plan->halo_radius       = (uint32_t)(has_smaa ? 1u : 0u) + (uint32_t)(has_cas ? 1u : 0u);
     out_plan->needs_lane2       = (has_bloom || has_smaa || has_mblur) ? 1u : 0u;
     out_plan->mblur_in_lane2    = (has_mblur && (has_smaa || has_cas)) ? 1u : 0u;
-    out_plan->tile_fast_path_ok = (!out_plan->needs_lane2 && out_plan->halo_radius == 0u) ? 1u : 0u;
+    out_plan->tile_fast_path_ok = (!out_plan->needs_lane2 && out_plan->halo_radius == 0u &&
+                                   !has_custom) ? 1u : 0u;
 
     uint32_t spec = ((input_space & 3u) << 12) | ((output_space & 3u) << 14);
     if (has_bloom)                              spec |= (1u << 0);
@@ -376,6 +377,12 @@ int core_polish_pfx_destroy_lut3d_locked(core_polish_pfx_t *pfx, uint32_t lut_id
         pfx->mem_vt->destroy_buf(pfx->res, ls->buf_id, retire_serial);
     }
     (void)bs_mem_zero(NULL, ls, sizeof(*ls));
+    if (pfx->cfg_lut_id == lut_id) {
+        pfx->cfg_lut_id = 0u;
+        if (pfx->builtin_stages[1] != 0u) {
+            (void)core_polish_pfx_set_stage_enabled_locked(pfx, pfx->builtin_stages[1], 0u);
+        }
+    }
     return BS_CORE_OK;
 }
 
@@ -554,6 +561,7 @@ static int pfx_get_or_build_lane1_cpso(core_polish_pfx_t *pfx, uint32_t custom_f
     uint32_t idx = pfx->lane1_cpso_next % PFX_LANE1_CPSO_CACHE;
     pfx->lane1_cpso_next++;
     pfx_lane1_cpso_entry_t *e = &pfx->lane1_cpso[idx];
+    int was_valid = (e->valid != 0u);
     uint64_t retire = core_polish_pfx_next_retire_serial(pfx);
     if (e->valid && BS_VFT_ID_IS_VALID(e->vft_id)) {
         pfx->sh_vt->destroy_vft(pfx->shader, e->vft_id, retire);
@@ -568,7 +576,7 @@ static int pfx_get_or_build_lane1_cpso(core_polish_pfx_t *pfx, uint32_t custom_f
     e->halo_radius  = plan->halo_radius;
     e->cpso_id      = cid;
     e->vft_id       = vid;
-    pfx->stats.cached_psos++;
+    if (!was_valid) pfx->stats.cached_psos++;
     *out_cpso = cid;
     *out_vft  = vid;
     return BS_CORE_OK;
@@ -606,13 +614,14 @@ static int pfx_get_or_build_lane1_tpso(core_polish_pfx_t *pfx, uint32_t dst_mtl_
     uint32_t idx = pfx->lane1_tpso_next % PFX_LANE1_TPSO_CACHE;
     pfx->lane1_tpso_next++;
     pfx_lane1_tpso_entry_t *e = &pfx->lane1_tpso[idx];
+    int was_valid = (e->valid != 0u);
     if (e->valid && BS_TILE_PSO_ID_IS_VALID(e->tpso_id)) {
         pfx->sh_vt->destroy_tile_pso(pfx->shader, e->tpso_id, core_polish_pfx_next_retire_serial(pfx));
     }
     e->valid       = 1u;
     e->dst_mtl_fmt = dst_mtl_fmt;
     e->tpso_id     = tid;
-    pfx->stats.cached_psos++;
+    if (!was_valid) pfx->stats.cached_psos++;
     *out_tpso = tid;
     return BS_CORE_OK;
 }
@@ -760,7 +769,14 @@ static int pfx_execute_lane1_locked(core_polish_pfx_t *pfx, bs_core_cmd_enc_t *e
     uint32_t custom_fn_id = 0u;
     pfx_fill_lane1_uniforms(pfx, phase, plan, frame, &u, &lut_buf, &custom_fn_id);
 
-    if (frame->in_open_render_pass && plan->tile_fast_path_ok && custom_fn_id == 0u) {
+    if (frame->in_open_render_pass) {
+        if (!plan->tile_fast_path_ok || custom_fn_id != 0u ||
+            ids->src_color_id.raw != ids->dst_color_id.raw) {
+            bs_nibbler_fault(pfx->nibbler, "core.polish", BS_NIB_LEVEL_ERROR,
+                             "pfx_tile_path_incompatible", __func__, phase, custom_fn_id,
+                             BS_NIB_FMT_HEX, "spec_mask", plan->spec_mask);
+            return BS_CORE_ERR_INVALID;
+        }
         bs_tile_pso_id tpso = { 0ull };
         int rc = pfx_get_or_build_lane1_tpso(pfx, frame->dst_mtl_fmt, &tpso);
         if (rc != BS_CORE_OK) return rc;

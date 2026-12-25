@@ -195,7 +195,8 @@ struct core_polish_pfx {
     uint64_t                    heap_bytes;
     uint32_t                    heap_gen;
     uint8_t                     heap_owner; /* 1=lane2, 2=pyr_bloom, 3=pyr_reduce, 4=mblur_tk, 5=alias */
-    uint8_t                     pad_ho[3];
+    uint8_t                     heap_placed_dirty;
+    uint8_t                     pad_ho[2];
 
     /* Compiled Option A shader libraries & PSOs */
     bs_lib_id                   lib_util;

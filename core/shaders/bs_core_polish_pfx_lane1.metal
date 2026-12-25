@@ -195,12 +195,44 @@ static inline float3 pfx_hdr10_pq_to_ext_srgb(float3 pq) {
     return ext;
 }
 
+static inline float pfx_pq_oetf1(float ext_val) {
+    float y   = clamp(ext_val * (203.0f / 10000.0f), 0.0f, 1.0f);
+    float ym  = pow(y, 0.1593017578125f);
+    float num = 0.8359375f + 18.8515625f * ym;
+    float den = 1.0f + 18.6875f * ym;
+    return pow(num / den, 78.84375f);
+}
+
+static inline float3 pfx_ext_srgb_to_hdr10_pq(float3 ext) {
+    float3 r2020;
+    r2020.r = max(0.6274039f * ext.r + 0.3292830f * ext.g + 0.0433131f * ext.b, 0.0f);
+    r2020.g = max(0.0690973f * ext.r + 0.9195404f * ext.g + 0.0113623f * ext.b, 0.0f);
+    r2020.b = max(0.0163914f * ext.r + 0.0880133f * ext.g + 0.8955953f * ext.b, 0.0f);
+    return float3(pfx_pq_oetf1(r2020.r), pfx_pq_oetf1(r2020.g), pfx_pq_oetf1(r2020.b));
+}
+
+static inline float3 pfx_ensure_linear(float3 c, thread uint &sp) {
+    if (sp == 2u) {
+        sp = 0u;
+        return pfx_srgb_to_lin(c);
+    }
+    if (sp == 3u) {
+        sp = 1u;
+        return pfx_hdr10_pq_to_ext_srgb(c);
+    }
+    return c;
+}
+
 static inline float3 pfx_convert_space(float3 c, uint from_sp, uint to_sp) {
     if (from_sp == to_sp) return c;
     if (from_sp == 3u) {
         c = pfx_hdr10_pq_to_ext_srgb(c);
         from_sp = 1u;
         if (from_sp == to_sp) return c;
+    }
+    if (to_sp == 3u) {
+        if (from_sp == 2u) c = pfx_srgb_to_lin(c);
+        return pfx_ext_srgb_to_hdr10_pq(c);
     }
     if (from_sp == 2u && to_sp != 2u) return pfx_srgb_to_lin(c);
     if (from_sp != 2u && to_sp == 2u) return pfx_lin_to_srgb(saturate(c));
@@ -281,15 +313,12 @@ kernel void pfx_lane1_fused(
             }
         }
         if (kHasBloom) {
-            if (cur_sp == 2u) {
-                px.rgb = pfx_srgb_to_lin(px.rgb);
-                cur_sp = 0u;
-            }
+            px.rgb = pfx_ensure_linear(px.rgb, cur_sp);
             float2 uv = (float2(gid) + 0.5f) * float2(p.inv_w, p.inv_h);
             px.rgb += bloom_tx.sample(lin_smp, uv).rgb * p.bloom_intensity;
         }
         if (kHasTonemap) {
-            if (cur_sp == 2u) px.rgb = pfx_srgb_to_lin(px.rgb);
+            px.rgb = pfx_ensure_linear(px.rgb, cur_sp);
             px.rgb = pfx_apply_tonemap(px.rgb, p);
             cur_sp = 1u;
         }
@@ -306,15 +335,12 @@ kernel void pfx_lane1_fused(
             float4 c = src_tex.read(uint2(sc));
             uint sp = kInSpace;
             if (kHasBloom) {
-                if (sp == 2u) {
-                    c.rgb = pfx_srgb_to_lin(c.rgb);
-                    sp = 0u;
-                }
+                c.rgb = pfx_ensure_linear(c.rgb, sp);
                 float2 uv = (float2(sc) + 0.5f) * float2(p.inv_w, p.inv_h);
                 c.rgb += bloom_tx.sample(lin_smp, uv).rgb * p.bloom_intensity;
             }
             if (kHasTonemap) {
-                if (sp == 2u) c.rgb = pfx_srgb_to_lin(c.rgb);
+                c.rgb = pfx_ensure_linear(c.rgb, sp);
                 c.rgb = pfx_apply_tonemap(c.rgb, p);
                 sp = 1u;
             }
@@ -428,7 +454,7 @@ kernel void pfx_lane1_tile(
     float4 px = tc.color;
     uint cur_sp = p.in_space;
     if ((p.active_mask & (1u << 2u)) != 0u) {
-        if (cur_sp == 2u) px.rgb = pfx_srgb_to_lin(px.rgb);
+        px.rgb = pfx_ensure_linear(px.rgb, cur_sp);
         px.rgb = pfx_apply_tonemap(px.rgb, p);
         cur_sp = 1u;
     }

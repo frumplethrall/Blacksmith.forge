@@ -40,6 +40,21 @@ static inline float pfx_karis_w(float3 c) {
 }
 
 /* 1-Dispatch SPD Multi-Mip Downsample: generates up to 5 mips in TG SRAM. */
+static inline float pfx_l2_pq_eotf1(float pq) {
+    float p   = pow(saturate(pq), 1.0f / 78.84375f);
+    float num = max(p - 0.8359375f, 0.0f);
+    float den = max(18.8515625f - 18.6875f * p, 1e-6f);
+    return pow(num / den, 1.0f / 0.1593017578125f) * (10000.0f / 203.0f);
+}
+
+static inline float3 pfx_l2_pq_to_ext_srgb(float3 pq) {
+    float3 r2020 = float3(pfx_l2_pq_eotf1(pq.r), pfx_l2_pq_eotf1(pq.g), pfx_l2_pq_eotf1(pq.b));
+    return float3(
+         1.6604910f * r2020.r - 0.5876411f * r2020.g - 0.0728499f * r2020.b,
+        -0.1245505f * r2020.r + 1.1328999f * r2020.g - 0.0083494f * r2020.b,
+        -0.0181508f * r2020.r - 0.1005789f * r2020.g + 1.1187297f * r2020.b);
+}
+
 kernel void pfx_bloom_spd_down(
     texture2d<float, access::read>  src_tex [[texture(0)]],
     texture2d<float, access::write> mip0    [[texture(1)]],
@@ -63,6 +78,11 @@ kernel void pfx_bloom_spd_down(
         c10 = float3(pfx_l2_srgb1(c10.r), pfx_l2_srgb1(c10.g), pfx_l2_srgb1(c10.b));
         c01 = float3(pfx_l2_srgb1(c01.r), pfx_l2_srgb1(c01.g), pfx_l2_srgb1(c01.b));
         c11 = float3(pfx_l2_srgb1(c11.r), pfx_l2_srgb1(c11.g), pfx_l2_srgb1(c11.b));
+    } else if (p.in_space == 3u) {
+        c00 = pfx_l2_pq_to_ext_srgb(c00);
+        c10 = pfx_l2_pq_to_ext_srgb(c10);
+        c01 = pfx_l2_pq_to_ext_srgb(c01);
+        c11 = pfx_l2_pq_to_ext_srgb(c11);
     }
     c00 = pfx_l2_prefilter(c00, p.threshold, p.soft_knee);
     c10 = pfx_l2_prefilter(c10, p.threshold, p.soft_knee);
@@ -143,7 +163,11 @@ struct SmaaParams {
 };
 
 static inline float pfx_smaa_luma(float3 c, uint in_space) {
-    if (in_space == 0u) {
+    if (in_space == 3u) {
+        c = pfx_l2_pq_to_ext_srgb(c);
+        c = max(c, float3(0.0f));
+        c = c / (1.0f + c);
+    } else if (in_space == 0u) {
         c = max(c, float3(0.0f));
         c = c / (1.0f + c);
     }
@@ -259,7 +283,8 @@ kernel void pfx_mblur_tilemax(
     uint2                           lid     [[thread_position_in_threadgroup]],
     uint2                           tgid    [[threadgroup_position_in_grid]],
     uint                            simd_id [[simdgroup_index_in_threadgroup]],
-    uint                            lane_id [[thread_index_in_simdgroup]]) {
+    uint                            lane_id [[thread_index_in_simdgroup]],
+    uint                            simd_per_tg [[simdgroups_per_threadgroup]]) {
     if (tgid.x >= p.tiles_w || tgid.y >= p.tiles_h) return;
     uint x0 = (p.mode == 0u) ? (tgid.x * 16u) : ((tgid.x * p.width) / p.tiles_w);
     uint x1 = (p.mode == 0u) ? min(x0 + 16u, p.width) : (((tgid.x + 1u) * p.width) / p.tiles_w);
@@ -270,8 +295,13 @@ kernel void pfx_mblur_tilemax(
     float4 best = float4(0.0f);
     float  best_k = -1.0f;
     if (p.mode != 0u) {
-        best = vel_tx.read(uint2(x0, y0), 0);
-        best_k = best.z;
+        float4 r0 = vel_tx.read(uint2(x0, y0), 0);
+        if (isfinite(r0.z)) {
+            best   = float4(isfinite(r0.x) ? r0.x : 0.0f,
+                            isfinite(r0.y) ? r0.y : 0.0f,
+                            r0.z, 0.0f);
+            best_k = r0.z;
+        }
     }
     for (uint y = y0 + lid.y; y < y1; y += 16u) {
         for (uint x = x0 + lid.x; x < x1; x += 16u) {
@@ -279,29 +309,32 @@ kernel void pfx_mblur_tilemax(
             if (p.mode == 0u) {
                 float2 v = raw.xy * float2(p.scale_x, p.scale_y) * p.shutter;
                 float l2 = dot(v, v);
-                if (l2 > best_k) {
+                if (isfinite(l2) && l2 > best_k) {
                     best_k = l2;
                     best = float4(v, l2, 1.0f);
                 }
             } else {
-                if (raw.z > best_k) {
+                if (isfinite(raw.z) && raw.z > best_k) {
                     best_k = raw.z;
-                    best = raw;
+                    best = float4(isfinite(raw.x) ? raw.x : 0.0f,
+                                  isfinite(raw.y) ? raw.y : 0.0f,
+                                  raw.z, 0.0f);
                 }
             }
         }
     }
     float sm = simd_max(best_k);
     simd_vote::vote_t bm = simd_vote::vote_t(simd_ballot(best_k == sm));
-    uint  wl = uint(ctz(bm));
+    uint  wl = (bm != 0u) ? uint(ctz(bm)) : 0u;
     float4 sb = float4(simd_shuffle(best.x, wl), simd_shuffle(best.y, wl),
                        simd_shuffle(best.z, wl), simd_shuffle(best_k, wl));
-    threadgroup float4 s_warp[8];
-    if (lane_id == 0u && simd_id < 8u) s_warp[simd_id] = sb;
+    threadgroup float4 s_warp[32];
+    if (lane_id == 0u && simd_id < 32u) s_warp[simd_id] = sb;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lid.x == 0u && lid.y == 0u) {
+        uint nw = min(max(simd_per_tg, 1u), 32u);
         float4 fin = s_warp[0];
-        for (uint w = 1u; w < 8u; w++) {
+        for (uint w = 1u; w < nw; w++) {
             if (s_warp[w].w > fin.w) fin = s_warp[w];
         }
         if (p.mode == 0u) {

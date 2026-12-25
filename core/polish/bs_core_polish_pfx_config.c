@@ -44,11 +44,15 @@ static const pfx_builtin_meta_t *pfx_find_builtin(uint32_t kind) {
     return NULL;
 }
 
+static float pfx_clamp_unit_f(float v) {
+    if (!(v >= 0.0f)) return 0.0f;
+    return (v > 1.0f) ? 1.0f : v;
+}
+
 static void pfx_clamp_params(uint32_t kind, bs_polish_pfx_stage_params_t *p) {
     switch (kind) {
         case BS_POLISH_PFX_STAGE_CAS:
-            if (p->cas.sharpness < 0.0f) p->cas.sharpness = 0.0f;
-            if (p->cas.sharpness > 1.0f) p->cas.sharpness = 1.0f;
+            p->cas.sharpness = pfx_clamp_unit_f(p->cas.sharpness);
             break;
         case BS_POLISH_PFX_STAGE_BLOOM:
             if (p->bloom.mip_count < 2u) p->bloom.mip_count = 2u;
@@ -144,7 +148,6 @@ int core_polish_pfx_configure_stage(core_polish_pfx_t *pfx, uint32_t kind, uint3
             bs_polish_pfx_stage_params_t clamped = *params;
             pfx_clamp_params(kind, &clamped);
             pfx->cas_user_sharpness = clamped.cas.sharpness;
-            pfx->cas_sharpness      = clamped.cas.sharpness;
         }
         pfx->cas_user_enabled = enabled ? 1u : 0u;
         int rc = pfx_resolve_cas_locked(pfx);
@@ -169,25 +172,88 @@ int core_polish_pfx_configure_stage(core_polish_pfx_t *pfx, uint32_t kind, uint3
     return (r1 != BS_CORE_OK) ? r1 : r2;
 }
 
+static int pfx_cube_kw_match(const char *p, size_t len, const char *kw, size_t klen) {
+    return (len >= klen && strncmp(p, kw, klen) == 0 &&
+            (len == klen || p[klen] == ' ' || p[klen] == '\t'));
+}
+
 static int pfx_is_cube_meta_line(const char *p, size_t len) {
-    return (len >= 5u  && strncmp(p, "TITLE", 5u) == 0) ||
-           (len >= 10u && strncmp(p, "DOMAIN_MIN", 10u) == 0) ||
-           (len >= 10u && strncmp(p, "DOMAIN_MAX", 10u) == 0) ||
-           (len >= 11u && strncmp(p, "LUT_1D_SIZE", 11u) == 0);
+    return pfx_cube_kw_match(p, len, "TITLE", 5u) ||
+           pfx_cube_kw_match(p, len, "DOMAIN_MIN", 10u) ||
+           pfx_cube_kw_match(p, len, "DOMAIN_MAX", 10u);
+}
+
+static int pfx_parse_ascii_u32(const char *p, const char *end, uint32_t *out_v) {
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p >= end || *p < '0' || *p > '9') return 0;
+    uint64_t val = 0ull;
+    while (p < end && *p >= '0' && *p <= '9') {
+        val = val * 10ull + (uint64_t)(*p - '0');
+        if (val > 0xFFFFFFFFull) return 0;
+        p++;
+    }
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p < end && *p != '#') return 0;
+    *out_v = (uint32_t)val;
+    return 1;
+}
+
+static int pfx_parse_ascii_f32(const char *p, const char *end, const char **out_next, float *out_v) {
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p >= end) return 0;
+    double sign = 1.0;
+    if (*p == '-') { sign = -1.0; p++; }
+    else if (*p == '+') { p++; }
+    double acc = 0.0;
+    int digits = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        acc = acc * 10.0 + (double)(*p - '0');
+        digits = 1;
+        p++;
+    }
+    if (p < end && *p == '.') {
+        p++;
+        double frac = 0.1;
+        while (p < end && *p >= '0' && *p <= '9') {
+            acc += (double)(*p - '0') * frac;
+            frac *= 0.1;
+            digits = 1;
+            p++;
+        }
+    }
+    if (!digits) return 0;
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        p++;
+        int esign = 1, edigits = 0, exp_v = 0;
+        if (p < end && *p == '-') { esign = -1; p++; }
+        else if (p < end && *p == '+') { p++; }
+        while (p < end && *p >= '0' && *p <= '9') {
+            if (exp_v < 1000) exp_v = exp_v * 10 + (*p - '0');
+            edigits = 1;
+            p++;
+        }
+        if (!edigits) return 0;
+        double p10 = 1.0;
+        for (int i = 0; i < exp_v && i < 64; i++) p10 *= 10.0;
+        if (exp_v >= 64) acc = (esign > 0) ? 1e30 : 0.0;
+        else             acc = (esign > 0) ? (acc * p10) : (acc / p10);
+    }
+    if (p < end && *p != ' ' && *p != '\t' && *p != '#') return 0;
+    float fv = (float)(sign * acc);
+    if (!(fv == fv)) return 0;
+    *out_next = p;
+    *out_v    = fv;
+    return 1;
 }
 
 static int pfx_parse_cube_rgb_line(const char *p, size_t len, float out_rgb[3]) {
-    char line[160];
-    size_t clen = (len < sizeof(line) - 1u) ? len : (sizeof(line) - 1u);
-    (void)bs_mem_copy(NULL, line, sizeof(line), p, clen);
-    line[clen] = '\0';
-    char *e1 = NULL, *e2 = NULL, *e3 = NULL;
-    float r = strtof(line, &e1);
-    float g = (e1 && e1 != line) ? strtof(e1, &e2) : 0.0f;
-    float b = (e2 && e2 != e1)   ? strtof(e2, &e3) : 0.0f;
-    if (!e3 || e3 == e2) return 0;
-    out_rgb[0] = r; out_rgb[1] = g; out_rgb[2] = b;
-    return 1;
+    const char *end = p + len;
+    const char *cur = p;
+    for (uint32_t i = 0u; i < 3u; i++) {
+        if (!pfx_parse_ascii_f32(cur, end, &cur, &out_rgb[i])) return 0;
+    }
+    while (cur < end && (*cur == ' ' || *cur == '\t')) cur++;
+    return (cur == end || *cur == '#') ? 1 : 0;
 }
 
 static int pfx_parse_cube_lut(const char *text, uint32_t byte_len,
@@ -208,18 +274,27 @@ static int pfx_parse_cube_lut(const char *text, uint32_t byte_len,
         while (p < nl && (*p == ' ' || *p == '\t')) p++;
         if (p < nl && *p != '#') {
             size_t len = (size_t)(nl - p);
-            if (len >= 11u && strncmp(p, "LUT_3D_SIZE", 11u) == 0 &&
-                (p[11] == ' ' || p[11] == '\t')) {
-                unsigned long d = strtoul(p + 11u, NULL, 10);
-                if (d < 2ul || d > 65ul) { bs_mem_host_free(NULL, rgb); return BS_CORE_ERR_INVALID; }
-                dim = (uint32_t)d;
+            if (pfx_cube_kw_match(p, len, "LUT_3D_SIZE", 11u)) {
+                uint32_t d = 0u;
+                if (len <= 11u || !pfx_parse_ascii_u32(p + 11u, nl, &d) || d < 2u || d > 65u) {
+                    bs_mem_host_free(NULL, rgb);
+                    return BS_CORE_ERR_INVALID;
+                }
+                dim = d;
                 expected = (uint64_t)dim * (uint64_t)dim * (uint64_t)dim;
                 bs_mem_host_free(NULL, rgb);
                 rgb = (float *)bs_mem_host_alloc(NULL, expected * 3ull * sizeof(float), 16u);
                 if (!rgb) return BS_CORE_ERR_DEVICE;
                 count = 0ull;
-            } else if (!pfx_is_cube_meta_line(p, len) && rgb && count < expected) {
-                if (pfx_parse_cube_rgb_line(p, len, &rgb[count * 3ull])) count++;
+            } else if (pfx_cube_kw_match(p, len, "LUT_1D_SIZE", 11u)) {
+                bs_mem_host_free(NULL, rgb);
+                return BS_CORE_ERR_INVALID;
+            } else if (!pfx_is_cube_meta_line(p, len)) {
+                if (!rgb || count >= expected || !pfx_parse_cube_rgb_line(p, len, &rgb[count * 3ull])) {
+                    bs_mem_host_free(NULL, rgb);
+                    return BS_CORE_ERR_INVALID;
+                }
+                count++;
             }
         }
         cur = nl;
@@ -308,8 +383,7 @@ int core_polish_pfx_get_cas_state(core_polish_pfx_t *pfx, uint32_t *out_enabled,
 int core_polish_pfx_set_owner_cas(core_polish_pfx_t *pfx, uint32_t owner_subsys_id,
                                   uint32_t enabled, float sharpness) {
     if (!pfx || owner_subsys_id == 0u) return BS_CORE_ERR_INVALID;
-    if (sharpness < 0.0f) sharpness = 0.0f;
-    if (sharpness > 1.0f) sharpness = 1.0f;
+    sharpness = pfx_clamp_unit_f(sharpness);
     uint32_t want_en = (enabled && sharpness > 0.0f) ? 1u : 0u;
 
     bs_lock_lock(&pfx->lock);

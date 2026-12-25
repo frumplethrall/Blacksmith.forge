@@ -38,6 +38,7 @@ typedef struct polish_fx_slot {
     id                obj;
     uint32_t          gen;
     uint32_t          kind;
+    bs_lock_t         enc_lock;
     bs_core_fx_desc_t desc;
 } polish_fx_slot_t;
 
@@ -49,7 +50,7 @@ struct bs_core_polish {
     bs_nibbler_t      *nibbler;
     core_polish_pfx_t *pfx;
     uint32_t           caps_flags;
-    bs_lock_t          slot_locks[CORE_POLISH_STRIPES];
+    core_padded_lock_t slot_locks[CORE_POLISH_STRIPES];
     core_slot_pool_t   fx_pool;
 };
 
@@ -316,7 +317,7 @@ static int polish_encode_interp(id fx_obj, const polish_encode_ctx_t *ctx) {
         fi.motionVectorScaleY = p->motion_scale_y;
         fi.deltaTime          = (p->delta_time > 0.0f) ? p->delta_time : (1.0f / 60.0f);
         fi.nearPlane          = (p->near_plane > 0.0f) ? p->near_plane : 0.1f;
-        fi.farPlane           = (p->far_plane > 0.0f) ? p->far_plane : 100.0f;
+        fi.farPlane           = (p->far_plane > 0.0f) ? p->far_plane : 1000.0f;
         fi.fieldOfView        = (p->fov_rad > 0.0f) ? p->fov_rad : 1.0472f;
         fi.aspectRatio        = (p->aspect_ratio > 0.0f) ? p->aspect_ratio : 1.0f;
         fi.depthReversed      = p->depth_reversed ? YES : NO;
@@ -391,7 +392,7 @@ static int polish_reconcile_slot(bs_core_polish_t *p, uint32_t slot, uint32_t ge
     id old_obj = nil;
     id prev_caller_ref = nil;
     int installed = 0;
-    bs_lock_t *lk = &p->slot_locks[slot & (CORE_POLISH_STRIPES - 1u)];
+    bs_lock_t *lk = &p->slot_locks[slot & (CORE_POLISH_STRIPES - 1u)].lock;
     bs_lock_lock(lk);
     if (e->gen == gen && e->obj != nil) {
         old_obj         = e->obj;
@@ -410,7 +411,9 @@ static int polish_reconcile_slot(bs_core_polish_t *p, uint32_t slot, uint32_t ge
     }
     [prev_caller_ref release];
     if (old_obj) {
+        bs_lock_lock(&e->enc_lock);
         polish_clear_tex_refs(old_obj, cur_desc->kind);
+        bs_lock_unlock(&e->enc_lock);
         core_resource_commit_install(p->res, BS_CORE_SLOT_FX_SCALER, slot, gen,
                                      new_obj, old_obj, gen);
         [old_obj release];
@@ -471,6 +474,7 @@ static int polish_resolve_texs(bs_core_polish_t *p, uint32_t kind,
     }
     if (kind == BS_CORE_FX_FRAME_INTERP && BS_TEX_ID_IS_VALID(ids->prev_color_id)) {
         t->prev = core_resource_copy_tex(p->res, ids->prev_color_id);
+        if (!t->prev) return BS_CORE_ERR_INVALID;
     }
     return BS_CORE_OK;
 }
@@ -513,7 +517,7 @@ bs_core_polish_t *core_polish_create(id<MTLDevice> device, bs_core_sync_t *sync,
     core_polish_populate_caps(device, &p->caps_flags);
     core_slot_pool_init(&p->fx_pool, (uint32_t)sizeof(polish_fx_slot_t), 5u, BS_CORE_SLOT_FX_SCALER);
     for (uint32_t i = 0u; i < CORE_POLISH_STRIPES; i++) {
-        p->slot_locks[i] = (bs_lock_t)BS_LOCK_INIT;
+        p->slot_locks[i].lock = (bs_lock_t)BS_LOCK_INIT;
     }
     return p;
 }
@@ -525,14 +529,16 @@ void core_polish_destroy(bs_core_polish_t *p) {
         for (uint32_t i = 1u; i < hw; i++) {
             polish_fx_slot_t *e = (polish_fx_slot_t *)core_slot_pool_at(&p->fx_pool, i);
             if (!e) continue;
-            bs_lock_t *lk = &p->slot_locks[i & (CORE_POLISH_STRIPES - 1u)];
+            bs_lock_t *lk = &p->slot_locks[i & (CORE_POLISH_STRIPES - 1u)].lock;
             bs_lock_lock(lk);
             id obj = e->obj;
             uint32_t kind = e->kind;
             e->obj = nil;
             bs_lock_unlock(lk);
             if (obj) {
+                bs_lock_lock(&e->enc_lock);
                 polish_clear_tex_refs(obj, kind);
+                bs_lock_unlock(&e->enc_lock);
                 core_resource_release_on_teardown(p->res, BS_CORE_SLOT_FX_SCALER, obj);
                 [obj release];
             }
@@ -604,7 +610,7 @@ static bs_fx_id polish_vt_fx_create(bs_core_polish_t *p, const bs_core_fx_desc_t
         return invalid;
     }
 
-    bs_lock_t *lk = &p->slot_locks[slot & (CORE_POLISH_STRIPES - 1u)];
+    bs_lock_t *lk = &p->slot_locks[slot & (CORE_POLISH_STRIPES - 1u)].lock;
     bs_lock_lock(lk);
     uint32_t gen = polish_next_gen(e->gen);
     e->obj  = fx_obj; /* transfers +1 */
@@ -627,7 +633,7 @@ static void polish_vt_fx_destroy(bs_core_polish_t *p, bs_fx_id fx_id, uint64_t r
     id obj = nil;
     uint32_t kind = 0u;
     int freed = 0;
-    bs_lock_t *lk = &p->slot_locks[slot & (CORE_POLISH_STRIPES - 1u)];
+    bs_lock_t *lk = &p->slot_locks[slot & (CORE_POLISH_STRIPES - 1u)].lock;
     bs_lock_lock(lk);
     if (e->gen == gen) {
         obj    = e->obj;
@@ -637,12 +643,37 @@ static void polish_vt_fx_destroy(bs_core_polish_t *p, bs_fx_id fx_id, uint64_t r
         freed  = 1;
     }
     bs_lock_unlock(lk);
+    if (obj) {
+        bs_lock_lock(&e->enc_lock);
+        polish_clear_tex_refs(obj, kind);
+        bs_lock_unlock(&e->enc_lock);
+    }
     if (freed) core_slot_pool_free(&p->fx_pool, slot);
     if (obj) {
-        polish_clear_tex_refs(obj, kind);
         core_resource_retire_obj(p->res, obj, BS_CORE_SLOT_FX_SCALER, slot, gen, retire_serial);
         [obj release];
     }
+}
+
+static int polish_encode_slot_locked(bs_core_cmd_enc_t *enc, polish_fx_slot_t *e, id fx_obj,
+                                     uint32_t kind, const bs_core_polish_fx_ids_t *tex_ids,
+                                     const polish_encode_ctx_t *ectx) {
+    int fx_encoded = 0;
+    @autoreleasepool {
+        const bs_core_fx_encode_t *params = ectx->p;
+        uint32_t cslot = params->color_slot ? params->color_slot : CORE_POLISH_ID_SLOT(tex_ids->color_id.raw);
+        uint32_t oslot = params->output_slot ? params->output_slot : CORE_POLISH_ID_SLOT(tex_ids->output_id.raw);
+        uint32_t dslot = (kind == BS_CORE_FX_SPATIAL) ? 0u
+                       : (params->depth_slot ? params->depth_slot : CORE_POLISH_ID_SLOT(tex_ids->depth_id.raw));
+        core_cmd_enc_begin_external_profiler_pass(enc, ectx->cb, BS_CORE_PROF_KIND_FX, cslot, oslot, dslot,
+                                                  (uint32_t)ectx->t->out.width, (uint32_t)ectx->t->out.height);
+        bs_lock_lock(&e->enc_lock);
+        fx_encoded = kPolishKindOps[kind].encode(fx_obj, ectx);
+        polish_clear_tex_refs(fx_obj, kind);
+        bs_lock_unlock(&e->enc_lock);
+        core_cmd_enc_end_external_profiler_pass(enc, ectx->cb, fx_encoded ? 1u : 0u);
+    }
+    return fx_encoded;
 }
 
 static int polish_vt_fx_encode(bs_core_polish_t *p, bs_core_cmd_enc_t *enc, bs_fx_id fx_id,
@@ -651,14 +682,14 @@ static int polish_vt_fx_encode(bs_core_polish_t *p, bs_core_cmd_enc_t *enc, bs_f
     if (!p || !enc || !BS_FX_ID_IS_VALID(fx_id) || !tex_ids || !params) return BS_CORE_ERR_INVALID;
     uint32_t slot = CORE_POLISH_ID_SLOT(fx_id.raw);
     uint32_t gen  = CORE_POLISH_ID_GEN(fx_id.raw);
-    const polish_fx_slot_t *e =
-        (gen != 0u) ? (const polish_fx_slot_t *)core_slot_pool_at(&p->fx_pool, slot) : NULL;
+    polish_fx_slot_t *e =
+        (gen != 0u) ? (polish_fx_slot_t *)core_slot_pool_at(&p->fx_pool, slot) : NULL;
     if (!e) return BS_CORE_ERR_INVALID;
 
     id fx_obj = nil;
     uint32_t kind = 0u;
     bs_core_fx_desc_t cur_desc = { 0 };
-    bs_lock_t *lk = &p->slot_locks[slot & (CORE_POLISH_STRIPES - 1u)];
+    bs_lock_t *lk = &p->slot_locks[slot & (CORE_POLISH_STRIPES - 1u)].lock;
     bs_lock_lock(lk);
     if (e->gen == gen && e->obj != nil) {
         fx_obj   = [e->obj retain];
@@ -707,27 +738,12 @@ static int polish_vt_fx_encode(bs_core_polish_t *p, bs_core_cmd_enc_t *enc, bs_f
         return BS_CORE_ERR_DEVICE;
     }
 
-    int fx_encoded = 0;
     uint64_t t0 = bs_nibbler_station_begin(p->nibbler);
-    @autoreleasepool {
-        uint32_t cslot = params->color_slot ? params->color_slot : CORE_POLISH_ID_SLOT(tex_ids->color_id.raw);
-        uint32_t oslot = params->output_slot ? params->output_slot : CORE_POLISH_ID_SLOT(tex_ids->output_id.raw);
-        uint32_t dslot = (kind == BS_CORE_FX_SPATIAL) ? 0u
-                       : (params->depth_slot ? params->depth_slot : CORE_POLISH_ID_SLOT(tex_ids->depth_id.raw));
-        core_cmd_enc_begin_external_profiler_pass(enc, cb, BS_CORE_PROF_KIND_FX, cslot, oslot, dslot,
-                                                  (uint32_t)texs.out.width, (uint32_t)texs.out.height);
-        polish_encode_ctx_t ectx = {
-            .cb          = cb,
-            .p           = params,
-            .t           = &texs,
-            .in_cw       = in_cw,
-            .in_ch       = in_ch,
-            .force_reset = force_reset,
-        };
-        fx_encoded = kPolishKindOps[kind].encode(fx_obj, &ectx);
-        polish_clear_tex_refs(fx_obj, kind);
-        core_cmd_enc_end_external_profiler_pass(enc, cb, fx_encoded ? 1u : 0u);
-    }
+    polish_encode_ctx_t ectx = {
+        .cb = cb, .p = params, .t = &texs,
+        .in_cw = in_cw, .in_ch = in_ch, .force_reset = force_reset,
+    };
+    int fx_encoded = polish_encode_slot_locked(enc, e, fx_obj, kind, tex_ids, &ectx);
     if (t0) {
         bs_nibbler_station_end(p->nibbler, "core.polish", "polish_encode", 2000u, t0,
                                slot, gen, __func__);
@@ -736,6 +752,12 @@ static int polish_vt_fx_encode(bs_core_polish_t *p, bs_core_cmd_enc_t *enc, bs_f
                                       fx_encoded ? 1 : 0);
     polish_release_texs(&texs);
     [fx_obj release];
+    if (!fx_encoded) {
+        bs_nibbler_fault(p->nibbler, "core.polish", BS_NIB_LEVEL_ERROR,
+                         "polish_encode_fail", __func__, slot, gen,
+                         BS_NIB_FMT_I32, "rc", (uint32_t)BS_CORE_ERR_DEVICE);
+        return BS_CORE_ERR_DEVICE;
+    }
     return BS_CORE_OK;
 }
 
