@@ -69,73 +69,54 @@ flowchart LR
 
 ---
 
-## The Blacksmith Repository Ecosystem
+## Ecosystem Architecture
 
-Blacksmith is split into clean, single-purpose repositories under **`frumplethrall`** with a strict one-way build graph:
+Forge sits at the root of a one-way build graph across the `frumplethrall` repositories:
 
 ```mermaid
 flowchart LR
     F["Blacksmith.forge\n(This Repo: Engine & Runtime)"]
     S["Blacksmith.sdk\n(SDK, Tools, Docs, Examples)"]
-    P["Blacksmith.<name>.patron\n(11 Drop-In Plugins)"]
+    P["Blacksmith.<name>.patron\n(11 Optional Plugins)"]
     SH["Blacksmith.shelves\n(Runtime & Storefront Recipes)"]
     A["Blacksmith\n(Desktop App & Masterlist)"]
 
     F -->|"sdk-payload"| S
     S -->|"build dep"| P
     S -->|"build dep"| A
-    F -. "Runtime + vol.bsmith\nupdates" .-> A
-    SH -. "Shelf updates" .-> A
-    P -. "Patron updates" .-> A
+    F -. "Runtime + Casts" .-> A
+    SH -. "Shelf Recipes" .-> A
+    P -. "Patron Bundles" .-> A
 ```
 
-| Repository | Purpose |
+| Repository | Role |
 | :--- | :--- |
-| **[frumplethrall/Blacksmith](https://github.com/frumplethrall/Blacksmith)** | macOS desktop app (`Blacksmith.app`), canonical `masterlist.json`, 1-click updates, Wine 11.23 patch series, and NotProton setup |
-| **[frumplethrall/Blacksmith.forge](https://github.com/frumplethrall/Blacksmith.forge)** | This repo — Metal 4 engine, runtime (`Blacksmith-Runtime-<ver>.zip`), `vol.bsmith` Cast, and Core SDK payload |
-| **[frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk)** | Standalone C23/C++20 SDK, `blacksmith-sdk.mk`, `bs-patron-pack`, `bs-patron-winegen`, examples, and all 7 developer guides |
-| **[frumplethrall/Blacksmith.shelves](https://github.com/frumplethrall/Blacksmith.shelves)** | Declarative runtime & storefront Shelf recipes (`shelf_mono`, `shelf_steam`) |
-| **`frumplethrall/Blacksmith.<name>.patron`** | 11 independent `.patron` plugins: vk, dxvk, vkd3d, d3d8, display, gdi, overlay, spotify, dlss, fsr, xess |
+| **[frumplethrall/Blacksmith.forge](https://github.com/frumplethrall/Blacksmith.forge)** | This repository — Metal 4 engine, runtime (`Blacksmith-Runtime-<ver>.zip`), `vol.bsmith` Cast, and SDK payload |
+| **[frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk)** | Standalone C23/C++20 SDK, build tools, examples, and developer guides |
+| **[frumplethrall/Blacksmith](https://github.com/frumplethrall/Blacksmith)** | Native macOS desktop control plane (`Blacksmith.app`) and canonical `masterlist.json` |
+| **[frumplethrall/Blacksmith.shelves](https://github.com/frumplethrall/Blacksmith.shelves)** | Declarative runtime and storefront Shelf recipes (`shelf_mono`, `shelf_steam`) |
+| **`frumplethrall/Blacksmith.<name>.patron`** | Independent drop-in `.patron` plugins (`vk`, `dxvk`, `vkd3d`, `d3d8`, `display`, `gdi`, `overlay`, `spotify`, `dlss`, `fsr`, `xess`) |
 
 ---
 
-## Quick Start (Build, Audit & Test)
+## Building, Auditing & Verification
 
-### Requirements
-- Apple Silicon Mac running macOS with Xcode Command Line Tools (`clang` / `swiftc` / Metal 4 SDK)
-- Optional (for Wine PE ingress/Vulkan DLLs): `mstorsjo/llvm-mingw` (`arm64ec-w64-mingw32-gcc` & `i686-w64-mingw32-gcc`)
-
-### Common Commands
+Requires Apple Silicon macOS with Xcode Command Line Tools (`clang`, `swiftc`, Metal 4 SDK). Building optional Wine PE bridges additionally requires `mstorsjo/llvm-mingw`.
 
 ```sh
-# 1. Build core libraries, host runtime (blacksmith.bsmith), Casts, and Wine bridges
-make all
-
-# 2. Package pre-compiled runtime distribution and Core SDK payload
-make runtime sdk-payload
-
-# 3. Run all 28 architectural & hygiene audit gates (runs before tests)
-make audit
-
-# 4. Run all standalone 0-Patron GPU & unit suites with Metal API Validation enabled
-MTL_DEBUG_LAYER=1 make test
-
-# 5. Stage signed release artifacts (Runtime zip, SDK-Payload tarball, vol.bsmith)
-make release
+make all                    # Build libraries, blacksmith.bsmith host runtime, Casts, and Wine bridges
+make runtime sdk-payload    # Stage pre-compiled runtime distribution and Core SDK payload
+make audit                  # Run all architectural, encapsulation, ABI, and hygiene audit gates
+MTL_DEBUG_LAYER=1 make test # Run standalone 0-Patron GPU and unit test suites
+make release                # Stage signed release artifacts and SHA-256 blacksmith-source.json
 ```
 
----
-
-## Release Artifacts & Valid Source Verification
-
-Every `Blacksmith.forge` GitHub Release ships a SHA-256-stamped [blacksmith-source.json](blacksmith-source.json) (`kind = "core"`) alongside three release artifacts:
-- `Blacksmith-Runtime-<ver>.zip` — Downloaded directly into `~/Library/Application Support/Blacksmith/Runtime/` by the Blacksmith desktop app
-- `Blacksmith-Forge-SDK-Payload-<ver>.tar.gz` — Consumed by `frumplethrall/Blacksmith.sdk` to build the standalone SDK
-- `vol.bsmith` — Standalone Volumetric Shadow Cast module
+Every GitHub Release publishes a SHA-256-verified [`blacksmith-source.json`](blacksmith-source.json) (`kind = "core"`) alongside `Blacksmith-Runtime-<ver>.zip`, `Blacksmith-Forge-SDK-Payload-<ver>.tar.gz`, and `vol.bsmith`.
 
 ---
 
-## Documentation & Internals
+## Documentation & Licensing
 
-- **Developer & Patron SDK Guides:** Maintained in [frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk) covering Architecture, API Reference, Recomp, Wine Bridge, Overlay, Versioning, and Masterlist specs.
-- **Internal API Map:** See [api_index/](api_index/) for every box's live public symbols, and the top-level workspace `API_INDEX.md` router (both verified automatically by Gate A14).
+- **Developer Guides:** Architecture, API Reference, Native Recomp, Wine Bridge, Overlay, Versioning, and Masterlist specifications live in [frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk).
+- **Internal API Map:** Box-level symbol tables live in [api_index/](api_index/).
+- **License:** [PolyForm Shield License 1.0.0](LICENSE) (`PolyForm-Shield-1.0.0`, source-available). Individuals, projects, and studios may inspect, modify, and ship games or non-competing applications with Blacksmith Forge (retaining the required notice); building or distributing a competing engine or runtime from Forge is prohibited.
