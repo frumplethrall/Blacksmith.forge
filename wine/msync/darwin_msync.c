@@ -25,6 +25,7 @@
 #define DMSYNC_WAITER_CAP  2048u
 #define DMSYNC_NODE_CAP    16384u
 #define DMSYNC_SPIN_ITERS  32u
+#define DMSYNC_MAX_EFAULTS 8u
 
 typedef struct darwin_msync_slot {
     _Alignas(64) _Atomic uint32_t lock;
@@ -828,22 +829,33 @@ static int slot_acquire_locked(darwin_msync_slot_t *s, uint32_t caller_tid) {
     }
 }
 
-static int sleep_on_word(_Atomic uint32_t *word, uint32_t expected, uint64_t deadline, int has_deadline) {
+static int sleep_on_word(_Atomic uint32_t *word, uint32_t expected, uint64_t deadline,
+                         int has_deadline, uint32_t *efault_streak) {
+    int r = 0;
     if (!has_deadline) {
-        int r = os_sync_wait_on_address((void *)word, (uint64_t)expected, sizeof(uint32_t),
-                                        OS_SYNC_WAIT_ON_ADDRESS_SHARED);
-        if (r < 0 && errno == ETIMEDOUT) return DMSYNC_TIMEOUT;
-        return DMSYNC_OK;
-    }
-    uint64_t t = now_ns();
-    if (t >= deadline) return DMSYNC_TIMEOUT;
-    uint64_t rem = deadline - t;
-    if (rem == 0u) return DMSYNC_TIMEOUT;
-    int r = os_sync_wait_on_address_with_timeout((void *)word, (uint64_t)expected, sizeof(uint32_t),
+        r = os_sync_wait_on_address((void *)word, (uint64_t)expected, sizeof(uint32_t),
+                                    OS_SYNC_WAIT_ON_ADDRESS_SHARED);
+    } else {
+        uint64_t t = now_ns();
+        if (t >= deadline) return DMSYNC_TIMEOUT;
+        uint64_t rem = deadline - t;
+        if (rem == 0u) return DMSYNC_TIMEOUT;
+        r = os_sync_wait_on_address_with_timeout((void *)word, (uint64_t)expected, sizeof(uint32_t),
                                                  OS_SYNC_WAIT_ON_ADDRESS_SHARED,
                                                  OS_CLOCK_MACH_ABSOLUTE_TIME, rem);
-    if (r < 0 && errno == ETIMEDOUT) return DMSYNC_TIMEOUT;
-    return DMSYNC_OK;
+    }
+    if (r >= 0) {
+        if (efault_streak) *efault_streak = 0u;
+        return DMSYNC_OK;
+    }
+    int err = errno;
+    if (err == ETIMEDOUT) return DMSYNC_TIMEOUT;
+    if (err == EINTR) return DMSYNC_OK;
+    if (err == EFAULT && efault_streak && *efault_streak < DMSYNC_MAX_EFAULTS) {
+        (*efault_streak)++;
+        return DMSYNC_OK;
+    }
+    return DMSYNC_ERR_IO;
 }
 
 /* Fast path: single object, non-alertable (the 99% hot path for DOOM Eternal's job semaphores!). */
@@ -874,11 +886,12 @@ static int wait_single_fast(darwin_msync_t *ctx, uint32_t caller_tid, uint32_t s
     }
 
     s->direct_waiters++;
+    uint32_t efaults = 0u;
     for (;;) {
         uint32_t seq = atomic_load_explicit(&s->wake_seq, memory_order_acquire);
         mlock_release(&s->lock);
 
-        int src = sleep_on_word(&s->wake_seq, seq, deadline, has_deadline);
+        int src = sleep_on_word(&s->wake_seq, seq, deadline, has_deadline, &efaults);
 
         mlock_acquire(&s->lock);
         if (s->type == DMSYNC_TYPE_NONE || s->gen != start_gen) {
@@ -895,11 +908,11 @@ static int wait_single_fast(darwin_msync_t *ctx, uint32_t caller_tid, uint32_t s
             if (out_index) *out_index = 0u;
             return rc;
         }
-        if (src == DMSYNC_TIMEOUT || (has_deadline && now_ns() >= deadline)) {
+        if (src == DMSYNC_ERR_IO || src == DMSYNC_TIMEOUT || (has_deadline && now_ns() >= deadline)) {
             int do_free = slot_release_direct_waiter_locked(s);
             mlock_release(&s->lock);
             if (do_free) push_slot_to_freelist(ctx->shm, slot);
-            return DMSYNC_TIMEOUT;
+            return (src == DMSYNC_ERR_IO) ? DMSYNC_ERR_IO : DMSYNC_TIMEOUT;
         }
         atomic_fetch_add_explicit(&ctx->spurious_wakes, 1ull, memory_order_relaxed);
     }
@@ -958,6 +971,7 @@ static int wait_any_multi(darwin_msync_t *ctx, uint32_t caller_tid,
 
     int final_rc = DMSYNC_TIMEOUT;
     uint32_t final_idx = 0u;
+    uint32_t efaults = 0u;
 
     for (;;) {
         atomic_store_explicit(&shm->waiters[w].woke, 0u, memory_order_release);
@@ -1018,7 +1032,7 @@ static int wait_any_multi(darwin_msync_t *ctx, uint32_t caller_tid,
         /* Sleep until any registered slot sets waiters[w].woke = 1 or timeout expires */
         int src = DMSYNC_OK;
         if (atomic_load_explicit(&shm->waiters[w].woke, memory_order_acquire) == 0u) {
-            src = sleep_on_word(&shm->waiters[w].woke, 0u, deadline, has_deadline);
+            src = sleep_on_word(&shm->waiters[w].woke, 0u, deadline, has_deadline, &efaults);
         }
 
         for (uint32_t r = 0u; r < reg_cnt; r++) {
@@ -1052,10 +1066,11 @@ static int wait_any_multi(darwin_msync_t *ctx, uint32_t caller_tid,
         }
         if (won) break;
 
-        if (src == DMSYNC_TIMEOUT || (has_deadline && now_ns() >= deadline)) {
-            final_rc = DMSYNC_TIMEOUT;
+        if (src == DMSYNC_ERR_IO || src == DMSYNC_TIMEOUT || (has_deadline && now_ns() >= deadline)) {
+            final_rc = (src == DMSYNC_ERR_IO) ? DMSYNC_ERR_IO : DMSYNC_TIMEOUT;
             break;
         }
+        atomic_fetch_add_explicit(&ctx->spurious_wakes, 1ull, memory_order_relaxed);
     }
 
     free_waiter_block(shm, w);
@@ -1119,6 +1134,7 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
 
     int has_deadline = 0;
     uint64_t deadline = compute_deadline_ns(timeout_ns, &has_deadline);
+    uint32_t efaults = 0u;
 
     for (;;) {
         /* Check alert slot first if alertable */
@@ -1181,13 +1197,13 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
             uint32_t seq = atomic_load_explicit(&bs->wake_seq, memory_order_acquire);
             for (uint32_t i = count; i > 0u; i--) mlock_release(&shm->slots[sorted[i - 1u]].lock);
 
-            int src = sleep_on_word(&bs->wake_seq, seq, deadline, has_deadline);
+            int src = sleep_on_word(&bs->wake_seq, seq, deadline, has_deadline, &efaults);
 
             mlock_acquire(&bs->lock);
             int do_free = slot_release_direct_waiter_locked(bs);
             mlock_release(&bs->lock);
             if (do_free) push_slot_to_freelist(shm, blk_slot);
-            (void)src;
+            if (src == DMSYNC_ERR_IO) return DMSYNC_ERR_IO;
         } else {
             /* Alertable WaitAll: release all locks, wait via multi-waiter on (blk_slot, alert_slot) */
             for (uint32_t i = count; i > 0u; i--) mlock_release(&shm->slots[sorted[i - 1u]].lock);
@@ -1227,15 +1243,15 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
 
             int src = DMSYNC_OK;
             if (!skip_sleep && atomic_load_explicit(&shm->waiters[w].woke, memory_order_acquire) == 0u) {
-                src = sleep_on_word(&shm->waiters[w].woke, 0u, deadline, has_deadline);
+                src = sleep_on_word(&shm->waiters[w].woke, 0u, deadline, has_deadline, &efaults);
             }
-            (void)src;
 
             if (reg2) unlink_node_from_slot(shm, alert_slot, n2);
             else      free_node(shm, n2);
             if (reg1) unlink_node_from_slot(shm, blk_slot, n1);
             else      free_node(shm, n1);
             free_waiter_block(shm, w);
+            if (src == DMSYNC_ERR_IO) return DMSYNC_ERR_IO;
         }
     }
 }
