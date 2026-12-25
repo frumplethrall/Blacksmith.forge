@@ -179,6 +179,8 @@ def check_payload_headers():
         "include/bs_shopkeep_version.h",
         "share/patrons.conf",
         "bin/bs-source-audit",
+        "LICENSE",
+        "NOTICE",
         "VERSION",
     ):
         req = os.path.join(PAYLOAD_DIR, req_rel)
