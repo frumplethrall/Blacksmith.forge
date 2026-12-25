@@ -15,32 +15,55 @@ import QuartzCore
 private final class BsLocked: @unchecked Sendable {
     private var value: OverlayLockedState
     private let lk: UnsafeMutablePointer<bs_lock_t>
-    init(initialState: OverlayLockedState) {
+    init?(initialState: OverlayLockedState) {
+        guard let raw = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size)) else { return nil }
         value = initialState
-        lk = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size))!
-            .assumingMemoryBound(to: bs_lock_t.self)
+        lk = raw.assumingMemoryBound(to: bs_lock_t.self)
     }
     deinit { bs_mem_host_free(nil, lk) }
     func withLock<R>(_ body: (inout OverlayLockedState) -> R) -> R {
         bs_lock_lock(lk); defer { bs_lock_unlock(lk) }; return body(&value)
     }
-    func withLockUnchecked<R>(_ body: (inout OverlayLockedState) -> R) -> R { withLock(body) }
 }
 
 private let kOverlayMaxSlots: Int = Int(BS_WINDOW_MAX_OVERLAYS)
 private let kOverlayHudMargin: CGFloat = 10.0
 
 private func anchorWeight(_ anchor: UInt32) -> (fx: CGFloat, fy: CGFloat) {
-    switch anchor {
-    case BS_OVERLAY_ANCHOR_TOP_LEFT.rawValue:     return (0.0, 1.0)
-    case BS_OVERLAY_ANCHOR_TOP_RIGHT.rawValue:    return (1.0, 1.0)
-    case BS_OVERLAY_ANCHOR_BOTTOM_LEFT.rawValue:  return (0.0, 0.0)
-    case BS_OVERLAY_ANCHOR_BOTTOM_RIGHT.rawValue: return (1.0, 0.0)
-    case BS_OVERLAY_ANCHOR_TOP_CENTER.rawValue:   return (0.5, 1.0)
-    case BS_OVERLAY_ANCHOR_CENTER_RIGHT.rawValue: return (1.0, 0.5)
-    case BS_OVERLAY_ANCHOR_CENTER_LEFT.rawValue:  return (0.0, 0.5)
-    default:                                      return (0.0, 0.0)
+    let weights: [(UInt32, CGFloat, CGFloat)] = [
+        (BS_OVERLAY_ANCHOR_TOP_LEFT.rawValue,     0.0, 1.0),
+        (BS_OVERLAY_ANCHOR_TOP_RIGHT.rawValue,    1.0, 1.0),
+        (BS_OVERLAY_ANCHOR_BOTTOM_LEFT.rawValue,  0.0, 0.0),
+        (BS_OVERLAY_ANCHOR_BOTTOM_RIGHT.rawValue, 1.0, 0.0),
+        (BS_OVERLAY_ANCHOR_TOP_CENTER.rawValue,   0.5, 1.0),
+        (BS_OVERLAY_ANCHOR_CENTER_RIGHT.rawValue, 1.0, 0.5),
+        (BS_OVERLAY_ANCHOR_CENTER_LEFT.rawValue,  0.0, 0.5),
+    ]
+    for (k, fx, fy) in weights where k == anchor { return (fx, fy) }
+    return (0.0, 0.0)
+}
+
+private struct SlotLayoutPlan {
+    let layer: CALayer
+    let frame: CGRect
+    let scale: CGFloat
+    let drawableSize: CGSize?
+
+    func apply() {
+        layer.frame = frame
+        layer.contentsScale = scale
+        if let ds = drawableSize, let ml = layer as? CAMetalLayer {
+            ml.drawableSize = ds
+        }
     }
+}
+
+private func detachOverlayLayer(_ l: CALayer, kind: UInt32) {
+    if kind == BS_OVERLAY_KIND_METAL_LAYER.rawValue, let ml = l as? CAMetalLayer {
+        ml.device = nil
+    }
+    l.contents = nil
+    l.removeFromSuperlayer()
 }
 
 private final class OverlaySlot {
@@ -59,6 +82,8 @@ private final class OverlaySlot {
     var hudPtW: CGFloat = 0.0
     var hudPtH: CGFloat = 0.0
     var layer: CALayer?
+    var pendingSurf: IOSurfaceRef?
+    var presentScheduled: Bool = false
 
     func resolveRect(pic: CGRect, bounds: CGSize, w: CGFloat, h: CGFloat) -> CGRect {
         if anchor == BS_OVERLAY_ANCHOR_CUSTOM_RECT.rawValue && hasCustomRect {
@@ -79,46 +104,39 @@ private final class OverlaySlot {
         return CGRect(x: floor(x), y: floor(y), width: w, height: h)
     }
 
-    func applyLayout(pic: CGRect, bounds: CGSize, scale: CGFloat) {
-        guard let layer else { return }
+    func buildLayoutPlan(pic: CGRect, bounds: CGSize, scale: CGFloat) -> SlotLayoutPlan? {
+        guard let layer else { return nil }
         switch kind {
         case BS_OVERLAY_KIND_METAL_LAYER.rawValue:
             let sc = scale > 0.0 ? scale : 1.0
             let w = reqW != 0 ? CGFloat(reqW) : pic.size.width
             let h = reqH != 0 ? CGFloat(reqH) : pic.size.height
             let fr = resolveRect(pic: pic, bounds: bounds, w: w, h: h)
-            layer.frame = fr
-            layer.contentsScale = sc
-            if let ml = layer as? CAMetalLayer {
-                let dw = reqW > 0 ? CGFloat(reqW) : (fr.size.width * sc)
-                let dh = reqH > 0 ? CGFloat(reqH) : (fr.size.height * sc)
-                if dw >= 1.0 && dh >= 1.0 {
-                    ml.drawableSize = CGSize(width: dw, height: dh)
-                }
-            }
+            let dw = reqW > 0 ? CGFloat(reqW) : (fr.size.width * sc)
+            let dh = reqH > 0 ? CGFloat(reqH) : (fr.size.height * sc)
+            let ds: CGSize? = (dw >= 1.0 && dh >= 1.0) ? CGSize(width: dw, height: dh) : nil
+            return SlotLayoutPlan(layer: layer, frame: fr, scale: sc, drawableSize: ds)
         case BS_OVERLAY_KIND_IOSURFACE.rawValue:
             let w = reqW != 0 ? CGFloat(reqW) : pic.size.width
             let h = reqH != 0 ? CGFloat(reqH) : pic.size.height
-            layer.frame = resolveRect(pic: pic, bounds: bounds, w: w, h: h)
-            layer.contentsScale = scale > 0.0 ? scale : 1.0
+            let fr = resolveRect(pic: pic, bounds: bounds, w: w, h: h)
+            return SlotLayoutPlan(layer: layer, frame: fr, scale: scale > 0.0 ? scale : 1.0, drawableSize: nil)
         case BS_OVERLAY_KIND_HUD.rawValue:
             let w = hudPtW > 0.0 ? hudPtW : 356.0
             let h = hudPtH > 0.0 ? hudPtH : 196.0
-            layer.frame = resolveRect(pic: pic, bounds: bounds, w: w, h: h)
-            layer.contentsScale = scale > 0.0 ? scale : 2.0
+            let fr = resolveRect(pic: pic, bounds: bounds, w: w, h: h)
+            return SlotLayoutPlan(layer: layer, frame: fr, scale: scale > 0.0 ? scale : 2.0, drawableSize: nil)
         default:
-            break
+            return nil
         }
     }
 
-    func detachLayer() {
-        guard let l = layer else { return }
-        if kind == BS_OVERLAY_KIND_METAL_LAYER.rawValue, let ml = l as? CAMetalLayer {
-            ml.device = nil
-        }
-        l.contents = nil
-        l.removeFromSuperlayer()
+    func takeLayerForDetach() -> (CALayer, UInt32)? {
+        guard let l = layer else { return nil }
         layer = nil
+        pendingSurf = nil
+        presentScheduled = false
+        return (l, kind)
     }
 }
 
@@ -168,6 +186,12 @@ private final class OverlayLockedState {
     var hudPendGen: UInt32 = 0
     var hudPendScale: CGFloat = 2.0
     var hudPendSnapBuf: UnsafeMutableRawPointer?
+    var hudCommitScheduled: Bool = false
+    var hudCommitSlot: bs_overlay_id_t = 0
+    var hudCommitGen: UInt32 = 0
+    var hudCommitSurf: IOSurfaceRef?
+    var hudCommitPtW: CGFloat = 0.0
+    var hudCommitPtH: CGFloat = 0.0
 
     var picRect: CGRect = .zero
     var viewBounds: CGSize = .zero
@@ -182,10 +206,7 @@ private final class OverlayLockedState {
     var gameIoDestroying: Bool = false
     var anyInteractive: UInt32 = 0
 
-    let s0 = OverlaySlot();  let s1 = OverlaySlot();  let s2 = OverlaySlot();  let s3 = OverlaySlot()
-    let s4 = OverlaySlot();  let s5 = OverlaySlot();  let s6 = OverlaySlot();  let s7 = OverlaySlot()
-    let s8 = OverlaySlot();  let s9 = OverlaySlot();  let s10 = OverlaySlot(); let s11 = OverlaySlot()
-    let s12 = OverlaySlot(); let s13 = OverlaySlot(); let s14 = OverlaySlot(); let s15 = OverlaySlot()
+    let slots: [OverlaySlot] = (0..<kOverlayMaxSlots).map { _ in OverlaySlot() }
 
     init(rootLayer: CALayer, gameMetalLayer: CALayer?) {
         self.rootLayer = rootLayer
@@ -201,14 +222,7 @@ private final class OverlayLockedState {
         }
     }
 
-    func slot(_ idx: Int) -> OverlaySlot {
-        switch idx {
-        case 0: return s0;   case 1: return s1;   case 2: return s2;   case 3: return s3
-        case 4: return s4;   case 5: return s5;   case 6: return s6;   case 7: return s7
-        case 8: return s8;   case 9: return s9;   case 10: return s10; case 11: return s11
-        case 12: return s12; case 13: return s13; case 14: return s14; default: return s15
-        }
-    }
+    func slot(_ idx: Int) -> OverlaySlot { slots[idx] }
 
     func recomputeInteractive() -> (changed: Bool, any: UInt32) {
         var mask: UInt32 = 0
@@ -237,13 +251,14 @@ private final class OverlayHost: @unchecked Sendable {
     init?(rootLayer: CALayer, gameMetalLayer: CALayer?, onInteractive: bs_overlay_interactive_cb_t?, cbCtx: UnsafeMutableRawPointer?) {
         let locked = OverlayLockedState(rootLayer: rootLayer, gameMetalLayer: gameMetalLayer)
         guard locked.hudPendSnapBuf != nil else { return nil }
+        guard let boxLock = BsLocked(initialState: locked) else { return nil }
         let snapBytes = UInt64(MemoryLayout<bs_window_hud_snapshot_t>.size)
         guard let workBuf = bs_mem_host_calloc(nil, 1, snapBytes) else { return nil }
         self.hudWorkSnapBuf = workBuf
         self.onInteractiveChanged = onInteractive
         self.cbCtx = cbCtx
         self.hudQueue = DispatchQueue(label: "com.blacksmith.window.hud", qos: .utility)
-        self.state = BsLocked(initialState: locked)
+        self.state = boxLock
     }
 
     deinit {
@@ -262,33 +277,45 @@ private final class OverlayHost: @unchecked Sendable {
             st.hostAlive = false
             st.hudDestroying = true
             st.hudPending = false
+            st.hudCommitScheduled = false
+            st.hudCommitSurf = nil
             st.gameIoDestroying = true
             st.gameIoScheduled = false
             st.gameIoPendingSurf = nil
+            for i in 0..<kOverlayMaxSlots {
+                let sl = st.slot(i)
+                sl.pendingSurf = nil
+                sl.presentScheduled = false
+            }
         }
         // Drain any in-flight background HUD raster job cleanly (never waits on Thread 0).
         hudQueue.sync {}
         bs_win_run_main_sync {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            self.state.withLock { st in
-                for i in 0..<kOverlayMaxSlots {
+            for i in 0..<kOverlayMaxSlots {
+                let pair: (CALayer, UInt32)? = self.state.withLock { st in
                     let sl = st.slot(i)
-                    sl.detachLayer()
+                    let p = sl.takeLayerForDetach()
                     sl.used = false
                     sl.gen &+= 1
+                    return p
                 }
-                if let gl = st.gameIosurfaceLayer {
-                    gl.contents = nil
-                    gl.removeFromSuperlayer()
-                    st.gameIosurfaceLayer = nil
-                }
-                if let gml = st.gameMetalLayer {
-                    gml.isHidden = false
-                    st.gameMetalLayer = nil
-                }
-                st.rootLayer = nil
+                if let (l, k) = pair { detachOverlayLayer(l, kind: k) }
             }
+            let gameLayers: (CALayer?, CALayer?) = self.state.withLock { st in
+                let gl = st.gameIosurfaceLayer
+                st.gameIosurfaceLayer = nil
+                let gml = st.gameMetalLayer
+                st.gameMetalLayer = nil
+                st.rootLayer = nil
+                return (gl, gml)
+            }
+            if let gl = gameLayers.0 {
+                gl.contents = nil
+                gl.removeFromSuperlayer()
+            }
+            if let gml = gameLayers.1 { gml.isHidden = false }
             CATransaction.commit()
             CATransaction.flush()
         }
@@ -300,28 +327,31 @@ private final class OverlayHost: @unchecked Sendable {
 
     func updateLayout(picRect: CGRect, viewBounds: CGSize, backingScale: CGFloat) {
         let sc = backingScale > 0.0 ? backingScale : 1.0
-        state.withLock { st in
+        let gameLayer: CALayer? = state.withLock { st in
             st.picRect = picRect
             st.viewBounds = viewBounds
             st.backingScale = sc
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            if let gl = st.gameIosurfaceLayer {
-                gl.frame = picRect
-                gl.contentsScale = sc
-            }
-            for i in 0..<kOverlayMaxSlots {
-                let sl = st.slot(i)
-                if sl.used && sl.layer != nil && sl.kind < BS_OVERLAY_KIND_COUNT.rawValue {
-                    sl.applyLayout(pic: picRect, bounds: viewBounds, scale: sc)
-                }
-            }
-            CATransaction.commit()
+            return st.gameIosurfaceLayer
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let gl = gameLayer {
+            gl.frame = picRect
+            gl.contentsScale = sc
+        }
+        for i in 0..<kOverlayMaxSlots {
+            let plan: SlotLayoutPlan? = state.withLock { st in
+                let sl = st.slot(i)
+                guard sl.used && sl.kind < BS_OVERLAY_KIND_COUNT.rawValue else { return nil }
+                return sl.buildLayoutPlan(pic: picRect, bounds: viewBounds, scale: sc)
+            }
+            plan?.apply()
+        }
+        CATransaction.commit()
     }
 
     private func drainGameIosurfaceOnMain() {
-        let commit: (CALayer, IOSurfaceRef, CALayer?, CALayer?, Bool)? = state.withLockUnchecked { st in
+        let commit: (CALayer, IOSurfaceRef, CALayer?, CALayer?, Bool, Bool)? = state.withLock { st in
             let surf = st.gameIoPendingSurf
             st.gameIoPendingSurf = nil
             st.gameIoScheduled = false
@@ -344,9 +374,9 @@ private final class OverlayHost: @unchecked Sendable {
                 gl = created
                 needAttach = true
             }
-            return (gl, surf, root, st.gameMetalLayer, needAttach)
+            return (gl, surf, root, st.gameMetalLayer, needAttach, st.gameIoEdr != 0)
         }
-        guard let (gl, surf, root, gml, needAttach) = commit else { return }
+        guard let (gl, surf, root, gml, needAttach, isEdr) = commit else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if needAttach, let root {
@@ -355,6 +385,10 @@ private final class OverlayHost: @unchecked Sendable {
         if let gml, !gml.isHidden {
             gml.isHidden = true
         }
+        let wantRange: CALayer.DynamicRange = isEdr ? .high : .standard
+        if gl.preferredDynamicRange != wantRange { gl.preferredDynamicRange = wantRange }
+        let wantHeadroom: CGFloat = isEdr ? 2.0 : 0.0
+        if gl.contentsHeadroom != wantHeadroom { gl.contentsHeadroom = wantHeadroom }
         gl.contents = surf
         CATransaction.commit()
     }
@@ -383,19 +417,23 @@ private final class OverlayHost: @unchecked Sendable {
         state.withLock { ($0.hasGameIosurface, $0.gameIoW, $0.gameIoH) }
     }
 
-    func slotCreate(kind: UInt32, anchor: UInt32, zOrder: Int32, width: UInt32, height: UInt32) -> bs_overlay_id_t {
+    func slotCreate(kind: UInt32, anchor: UInt32, zOrder: Int32, width: UInt32, height: UInt32, name: String?) -> bs_overlay_id_t {
         guard kind < BS_OVERLAY_KIND_COUNT.rawValue else { return 0 }
         var outId: bs_overlay_id_t = 0
         bs_win_run_main_sync {
-            outId = self.state.withLock { st -> bs_overlay_id_t in
-                guard let root = st.rootLayer else { return 0 }
+            let created: (bs_overlay_id_t, CALayer, CALayer, SlotLayoutPlan?)? = self.state.withLock { st in
+                guard st.hostAlive, let root = st.rootLayer else { return nil }
                 var freeIdx: Int?
                 for i in 0..<kOverlayMaxSlots {
                     if !st.slot(i).used { freeIdx = i; break }
                 }
                 guard let idx = freeIdx,
                       let layer = makeOverlayLayer(kind: kind, width: width, height: height, scale: st.backingScale)
-                else { return 0 }
+                else { return nil }
+
+                if let name, !name.isEmpty { layer.name = name }
+                layer.zPosition = CGFloat(zOrder > 0 ? zOrder + 2 : 2)
+                layer.isHidden = false
 
                 let sl = st.slot(idx)
                 sl.gen &+= 1
@@ -412,54 +450,59 @@ private final class OverlayHost: @unchecked Sendable {
                 sl.customRect = .zero
                 sl.hudPtW = 0.0
                 sl.hudPtH = 0.0
+                sl.pendingSurf = nil
+                sl.presentScheduled = false
                 sl.layer = layer
-
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layer.zPosition = CGFloat(zOrder > 0 ? zOrder + 2 : 2)
-                layer.isHidden = false
-                sl.applyLayout(pic: st.picRect, bounds: st.viewBounds, scale: st.backingScale)
-                root.addSublayer(layer)
-                CATransaction.commit()
-                return bs_overlay_id_t(idx + 1)
+                let plan = sl.buildLayoutPlan(pic: st.picRect, bounds: st.viewBounds, scale: st.backingScale)
+                return (bs_overlay_id_t(idx + 1), root, layer, plan)
             }
+            guard let (slotId, root, layer, plan) = created else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            plan?.apply()
+            root.addSublayer(layer)
+            CATransaction.commit()
+            outId = slotId
         }
         return outId
     }
 
     func slotDestroy(id: bs_overlay_id_t) {
         guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS else { return }
-        var changed = false
+        var fireCb = false
         var any: UInt32 = 0
         bs_win_run_main_sync {
-            let r: (didClear: Bool, changed: Bool, any: UInt32) = self.state.withLock { st in
+            let r: ((CALayer, UInt32)?, Bool, UInt32) = self.state.withLock { st in
                 let sl = st.slot(Int(id - 1))
-                guard sl.used else { return (false, false, 0) }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                sl.detachLayer()
-                CATransaction.commit()
+                guard sl.used else { return (nil, false, 0) }
+                let pair = sl.takeLayerForDetach()
                 sl.used = false
                 sl.gen &+= 1
                 sl.interactive = false
                 sl.visible = false
                 let res = st.recomputeInteractive()
-                return (true, res.changed, res.any)
+                return (pair, st.hostAlive && res.changed, res.any)
             }
-            changed = r.changed
-            any = r.any
-            if r.didClear { CATransaction.flush() }
+            if let (layer, kind) = r.0 {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                detachOverlayLayer(layer, kind: kind)
+                CATransaction.commit()
+                CATransaction.flush()
+            }
+            fireCb = r.1
+            any = r.2
         }
-        if changed, let cb = onInteractiveChanged {
+        if fireCb, let cb = onInteractiveChanged {
             cb(cbCtx, any)
         }
     }
 
     func slotMetalLayerPointer(id: bs_overlay_id_t) -> UnsafeMutableRawPointer? {
         guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS else { return nil }
-        return state.withLockUnchecked { st in
+        return state.withLock { st in
             let sl = st.slot(Int(id - 1))
-            guard sl.used, sl.kind == BS_OVERLAY_KIND_METAL_LAYER.rawValue, let l = sl.layer else {
+            guard st.hostAlive, sl.used, sl.kind == BS_OVERLAY_KIND_METAL_LAYER.rawValue, let l = sl.layer else {
                 return nil
             }
             return Unmanaged.passUnretained(l).toOpaque()
@@ -468,52 +511,86 @@ private final class OverlayHost: @unchecked Sendable {
 
     func slotPresentIosurface(id: bs_overlay_id_t, surf: IOSurfaceRef, w: UInt32, h: UInt32) -> Int32 {
         guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS else { return BS_WINDOW_ERR_INVALID.rawValue }
-        let cap: (gen: UInt32, kind: UInt32)? = state.withLock { st in
+        let cap: (gen: UInt32, needSched: Bool)? = state.withLock { st in
+            guard st.hostAlive else { return nil }
             let sl = st.slot(Int(id - 1))
             guard sl.used, sl.kind == BS_OVERLAY_KIND_IOSURFACE.rawValue else { return nil }
             if w > 0 { sl.reqW = w }
             if h > 0 { sl.reqH = h }
-            return (sl.gen, sl.kind)
+            sl.pendingSurf = surf
+            let needSched = !sl.presentScheduled
+            if needSched { sl.presentScheduled = true }
+            return (sl.gen, needSched)
         }
-        guard let (capGen, capKind) = cap else { return BS_WINDOW_ERR_INVALID.rawValue }
+        guard let (capGen, needSched) = cap else { return BS_WINDOW_ERR_INVALID.rawValue }
+        guard needSched else { return BS_WINDOW_OK.rawValue }
         bs_win_run_main_async { [weak self] in
             guard let self else { return }
-            self.state.withLock { st in
-                guard st.hostAlive else { return }
+            let work: (IOSurfaceRef, SlotLayoutPlan)? = self.state.withLock { st in
                 let sl = st.slot(Int(id - 1))
-                guard sl.used, sl.gen == capGen, sl.kind == capKind, let layer = sl.layer else { return }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layer.contents = surf
-                sl.applyLayout(pic: st.picRect, bounds: st.viewBounds, scale: st.backingScale)
-                CATransaction.commit()
+                let s = sl.pendingSurf
+                sl.pendingSurf = nil
+                sl.presentScheduled = false
+                guard st.hostAlive, sl.used, sl.gen == capGen, sl.kind == BS_OVERLAY_KIND_IOSURFACE.rawValue,
+                      let s, let plan = sl.buildLayoutPlan(pic: st.picRect, bounds: st.viewBounds, scale: st.backingScale)
+                else { return nil }
+                return (s, plan)
             }
+            guard let (s, plan) = work else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            plan.layer.contents = s
+            plan.apply()
+            CATransaction.commit()
         }
         return BS_WINDOW_OK.rawValue
     }
 
     private func commitHudSurfaceOnMain(slotId: bs_overlay_id_t, capGen: UInt32, surf: IOSurfaceRef, ptW: CGFloat, ptH: CGFloat) {
+        let needSched: Bool = state.withLock { st in
+            guard st.hostAlive, !st.hudDestroying else { return false }
+            st.hudCommitSlot = slotId
+            st.hudCommitGen = capGen
+            st.hudCommitSurf = surf
+            st.hudCommitPtW = ptW
+            st.hudCommitPtH = ptH
+            if !st.hudCommitScheduled {
+                st.hudCommitScheduled = true
+                return true
+            }
+            return false
+        }
+        guard needSched else { return }
         bs_win_run_main_async { [weak self] in
             guard let self else { return }
-            let work: (CALayer, Bool, CGRect, CGFloat)? = self.state.withLockUnchecked { st in
-                guard st.hostAlive, !st.hudDestroying else { return nil }
-                let sl = st.slot(Int(slotId - 1))
-                guard sl.used, sl.gen == capGen, sl.kind == BS_OVERLAY_KIND_HUD.rawValue, let layer = sl.layer else {
+            let work: (CALayer, IOSurfaceRef, Bool, CGRect, CGFloat)? = self.state.withLock { st in
+                let surf = st.hudCommitSurf
+                let sid = st.hudCommitSlot
+                let cgen = st.hudCommitGen
+                let pw = st.hudCommitPtW
+                let ph = st.hudCommitPtH
+                st.hudCommitSurf = nil
+                st.hudCommitScheduled = false
+                guard st.hostAlive, !st.hudDestroying, let surf, sid >= 1 && sid <= BS_WINDOW_MAX_OVERLAYS else {
+                    return nil
+                }
+                let sl = st.slot(Int(sid - 1))
+                guard sl.used, sl.gen == cgen, sl.kind == BS_OVERLAY_KIND_HUD.rawValue, let layer = sl.layer else {
                     return nil
                 }
                 var needLayout = false
                 var newFrame = CGRect.zero
                 var newScale: CGFloat = 2.0
-                if sl.hudPtW != ptW || sl.hudPtH != ptH {
-                    sl.hudPtW = ptW
-                    sl.hudPtH = ptH
-                    newFrame = sl.resolveRect(pic: st.picRect, bounds: st.viewBounds, w: ptW, h: ptH)
+                if sl.hudPtW != pw || sl.hudPtH != ph {
+                    sl.hudPtW = pw
+                    sl.hudPtH = ph
+                    newFrame = sl.resolveRect(pic: st.picRect, bounds: st.viewBounds, w: pw, h: ph)
                     newScale = st.backingScale > 0.0 ? st.backingScale : 2.0
                     needLayout = true
                 }
-                return (layer, needLayout, newFrame, newScale)
+                return (layer, surf, needLayout, newFrame, newScale)
             }
-            guard let (layer, needLayout, newFrame, newScale) = work else { return }
+            guard let (layer, surf, needLayout, newFrame, newScale) = work else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.contents = surf
@@ -529,7 +606,7 @@ private final class OverlayHost: @unchecked Sendable {
         guard let workBuf = hudWorkSnapBuf else { return }
         let snapBytes = UInt64(MemoryLayout<bs_window_hud_snapshot_t>.size)
         while true {
-            let job: (bs_overlay_id_t, UInt32, CGFloat)? = state.withLockUnchecked { st in
+            let job: (bs_overlay_id_t, UInt32, CGFloat)? = state.withLock { st in
                 guard st.hostAlive, !st.hudDestroying, st.hudPending, let pendBuf = st.hudPendSnapBuf else {
                     st.hudPending = false
                     st.hudScheduled = false
@@ -571,7 +648,7 @@ private final class OverlayHost: @unchecked Sendable {
     func slotUpdateHud(id: bs_overlay_id_t, snap: UnsafePointer<bs_window_hud_snapshot_t>) -> Int32 {
         guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS else { return BS_WINDOW_ERR_INVALID.rawValue }
         let snapBytes = UInt64(MemoryLayout<bs_window_hud_snapshot_t>.size)
-        let result: (ok: Bool, needSched: Bool) = state.withLockUnchecked { st in
+        let result: (ok: Bool, needSched: Bool) = state.withLock { st in
             let sl = st.slot(Int(id - 1))
             guard st.hostAlive, !st.hudDestroying, sl.used, sl.kind == BS_OVERLAY_KIND_HUD.rawValue,
                   let pendBuf = st.hudPendSnapBuf
@@ -599,6 +676,7 @@ private final class OverlayHost: @unchecked Sendable {
     func slotSetVisible(id: bs_overlay_id_t, visible: Bool) {
         guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS else { return }
         let res: (capGen: UInt32, capKind: UInt32, changed: Bool, any: UInt32)? = state.withLock { st in
+            guard st.hostAlive else { return nil }
             let sl = st.slot(Int(id - 1))
             guard sl.used else { return nil }
             sl.visible = visible
@@ -608,15 +686,17 @@ private final class OverlayHost: @unchecked Sendable {
         guard let (capGen, capKind, changed, any) = res else { return }
         bs_win_run_main_async { [weak self] in
             guard let self else { return }
-            self.state.withLock { st in
-                guard st.hostAlive else { return }
+            let work: (CALayer, Bool)? = self.state.withLock { st in
+                guard st.hostAlive else { return nil }
                 let sl = st.slot(Int(id - 1))
-                guard sl.used, sl.gen == capGen, sl.kind == capKind, let layer = sl.layer else { return }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layer.isHidden = !sl.visible
-                CATransaction.commit()
+                guard sl.used, sl.gen == capGen, sl.kind == capKind, let layer = sl.layer else { return nil }
+                return (layer, !sl.visible)
             }
+            guard let (layer, hidden) = work else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.isHidden = hidden
+            CATransaction.commit()
         }
         if changed, let cb = onInteractiveChanged {
             cb(cbCtx, any)
@@ -626,6 +706,7 @@ private final class OverlayHost: @unchecked Sendable {
     func slotSetAnchor(id: bs_overlay_id_t, anchor: UInt32) {
         guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS, anchor < BS_OVERLAY_ANCHOR_COUNT.rawValue else { return }
         let cap: (UInt32, UInt32)? = state.withLock { st in
+            guard st.hostAlive else { return nil }
             let sl = st.slot(Int(id - 1))
             guard sl.used else { return nil }
             sl.anchor = anchor
@@ -636,8 +717,11 @@ private final class OverlayHost: @unchecked Sendable {
     }
 
     func slotSetCustomRect(id: bs_overlay_id_t, x: Float, y: Float, w: Float, h: Float) {
-        guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS, w > 0.0, h > 0.0 else { return }
+        guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS,
+              x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0.0, h > 0.0
+        else { return }
         let cap: (UInt32, UInt32)? = state.withLock { st in
+            guard st.hostAlive else { return nil }
             let sl = st.slot(Int(id - 1))
             guard sl.used else { return nil }
             sl.anchor = BS_OVERLAY_ANCHOR_CUSTOM_RECT.rawValue
@@ -652,22 +736,25 @@ private final class OverlayHost: @unchecked Sendable {
     private func scheduleSlotRelayout(id: bs_overlay_id_t, capGen: UInt32, capKind: UInt32) {
         bs_win_run_main_async { [weak self] in
             guard let self else { return }
-            self.state.withLock { st in
-                guard st.hostAlive else { return }
+            let plan: SlotLayoutPlan? = self.state.withLock { st in
+                guard st.hostAlive else { return nil }
                 let sl = st.slot(Int(id - 1))
-                guard sl.used, sl.gen == capGen, sl.kind == capKind, sl.layer != nil else { return }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                sl.applyLayout(pic: st.picRect, bounds: st.viewBounds, scale: st.backingScale)
-                CATransaction.commit()
+                guard sl.used, sl.gen == capGen, sl.kind == capKind else { return nil }
+                return sl.buildLayoutPlan(pic: st.picRect, bounds: st.viewBounds, scale: st.backingScale)
             }
+            guard let plan else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            plan.apply()
+            CATransaction.commit()
         }
     }
 
     func slotSetOpacity(id: bs_overlay_id_t, opacity raw: Float) {
         guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS else { return }
-        let op = min(max(raw, 0.0), 1.0)
+        let op: Float = raw.isFinite ? min(max(raw, 0.0), 1.0) : 1.0
         let cap: (UInt32, UInt32)? = state.withLock { st in
+            guard st.hostAlive else { return nil }
             let sl = st.slot(Int(id - 1))
             guard sl.used else { return nil }
             sl.opacity = op
@@ -676,15 +763,17 @@ private final class OverlayHost: @unchecked Sendable {
         guard let (capGen, capKind) = cap else { return }
         bs_win_run_main_async { [weak self] in
             guard let self else { return }
-            self.state.withLock { st in
-                guard st.hostAlive else { return }
+            let work: (CALayer, Float)? = self.state.withLock { st in
+                guard st.hostAlive else { return nil }
                 let sl = st.slot(Int(id - 1))
-                guard sl.used, sl.gen == capGen, sl.kind == capKind, let layer = sl.layer else { return }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layer.opacity = sl.opacity
-                CATransaction.commit()
+                guard sl.used, sl.gen == capGen, sl.kind == capKind, let layer = sl.layer else { return nil }
+                return (layer, sl.opacity)
             }
+            guard let (layer, opacity) = work else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.opacity = opacity
+            CATransaction.commit()
         }
     }
 
@@ -706,6 +795,7 @@ private final class OverlayHost: @unchecked Sendable {
     func slotSetInteractive(id: bs_overlay_id_t, interactive: Bool) {
         guard id >= 1 && id <= BS_WINDOW_MAX_OVERLAYS else { return }
         let res = state.withLock { st -> (changed: Bool, any: UInt32, unhide: (UInt32, UInt32)?) in
+            guard st.hostAlive else { return (false, 0, nil) }
             let sl = st.slot(Int(id - 1))
             guard sl.used else { return (false, 0, nil) }
             sl.interactive = interactive
@@ -720,17 +810,17 @@ private final class OverlayHost: @unchecked Sendable {
         if let (capGen, capKind) = res.unhide {
             bs_win_run_main_async { [weak self] in
                 guard let self else { return }
-                self.state.withLock { st in
-                    guard st.hostAlive else { return }
+                let layer: CALayer? = self.state.withLock { st in
+                    guard st.hostAlive else { return nil }
                     let sl = st.slot(Int(id - 1))
-                    guard sl.used, sl.gen == capGen, sl.kind == capKind, sl.visible, let layer = sl.layer else {
-                        return
-                    }
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    layer.isHidden = false
-                    CATransaction.commit()
+                    guard sl.used, sl.gen == capGen, sl.kind == capKind, sl.visible else { return nil }
+                    return sl.layer
                 }
+                guard let layer else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.isHidden = false
+                CATransaction.commit()
             }
         }
         if res.changed, let cb = onInteractiveChanged {
@@ -836,12 +926,14 @@ public func bs_win_ovl_slot_create(
 ) -> bs_overlay_id_t {
     guard let host, let desc else { return 0 }
     let obj = Unmanaged<OverlayHost>.fromOpaque(UnsafeMutableRawPointer(host)).takeUnretainedValue()
+    let nameStr: String? = desc.pointee.name.flatMap { $0[0] != 0 ? String(cString: $0) : nil }
     return obj.slotCreate(
         kind: desc.pointee.kind,
         anchor: desc.pointee.anchor,
         zOrder: desc.pointee.z_order,
         width: desc.pointee.width,
-        height: desc.pointee.height
+        height: desc.pointee.height,
+        name: nameStr
     )
 }
 

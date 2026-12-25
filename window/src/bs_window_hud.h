@@ -19,7 +19,7 @@ extern "C" {
 typedef struct bs_window_hud_renderer bs_window_hud_renderer_t;
 
 /* Create/destroy an opaque off-thread HUD renderer (cached sRGB colorspace, CTFonts,
- * CGColors, and 3-slot sRGB BGRA8 IOSurfaceRef ring; 100% bs_mem allocation). */
+ * CGColors, and sRGB BGRA8 IOSurfaceRef ring backed by Bellows host memory). */
 bs_window_hud_renderer_t *bs_window_hud_renderer_create(void);
 void                      bs_window_hud_renderer_destroy(bs_window_hud_renderer_t *renderer);
 

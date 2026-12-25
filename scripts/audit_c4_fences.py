@@ -210,7 +210,7 @@ FOS_WINDOW_OBJC_CLASSES = frozenset({
     "NSTimer", "NSTrackingArea", "NSView", "NSWindow", "OS_dispatch_queue",
 })
 FOS_WINDOW_C_PREFIXES = (
-    "_CFArray", "_CFAttributedString", "_CFRunLoop",
+    "_CADynamicRange", "_CFArray", "_CFAttributedString", "_CFRunLoop",
     "_CG", "_CH", "_CT", "_GC",
     "_kCA", "_kCFAllocator", "_kCFBoolean", "_kCFRunLoop", "_kCG", "_kCT",
     "_NSApp", "_NSCalibrated", "_NSDefaultRunLoopMode", "_NSRunLoop", "_NSSelectorFromString",

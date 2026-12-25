@@ -11,7 +11,6 @@ import AppKit
 import BsWindowC
 import CoreFoundation
 import CoreGraphics
-import Darwin
 import Foundation
 import QuartzCore
 
@@ -114,10 +113,13 @@ public func bs_win_run_main_sync(_ block: (@convention(block) () -> Void)?) {
         }
     }
     CFRunLoopWakeUp(rl)
-    _ = bs_waitword_wait(wwPtr, mainSyncPred, raw, UInt32.max)
+    let waitRc = bs_waitword_wait(wwPtr, mainSyncPred, raw, UInt32.max)
     bs_lock_lock(lkPtr)
+    let finished = raw.advanced(by: doneOff).assumingMemoryBound(to: Int32.self).pointee != 0
     bs_lock_unlock(lkPtr)
-    bs_mem_host_free(nil, raw)
+    if waitRc == Int32(BS_FUTEX_OK) && finished {
+        bs_mem_host_free(nil, raw)
+    }
 }
 
 @_cdecl("bs_win_post_app_stop")
@@ -138,6 +140,11 @@ public func bs_win_post_app_stop() {
     }
 }
 
+private func clampNonNegInt32(_ v: CGFloat) -> Int32 {
+    guard v.isFinite && v > 0.0 else { return 0 }
+    return v >= CGFloat(Int32.max) ? Int32.max : Int32(v)
+}
+
 @_cdecl("bs_win_client_pos_from_event")
 public func bs_win_client_pos_from_event(
     _ view: NSView?,
@@ -152,10 +159,8 @@ public func bs_win_client_pos_from_event(
     }
     let p = view.convert(event.locationInWindow, from: nil)
     let h = view.bounds.size.height
-    let cx = max(Int32(p.x), 0)
-    let cy = max(Int32(h - p.y), 0)
-    ox?.pointee = cx
-    oy?.pointee = cy
+    ox?.pointee = clampNonNegInt32(p.x)
+    oy?.pointee = clampNonNegInt32(h - p.y)
 }
 
 @_cdecl("bs_win_create_standard_nswindow")
@@ -206,6 +211,7 @@ public func bs_win_query_display_for_screen(
     var w: UInt32 = 1920
     var h: UInt32 = 1080
     var hz: UInt32 = 60
+    var gotModeSize = false
     if let mode = CGDisplayCopyDisplayMode(did) {
         let pw = mode.pixelWidth
         let ph = mode.pixelHeight
@@ -213,6 +219,7 @@ public func bs_win_query_display_for_screen(
         if pw >= 320 && ph >= 240 {
             w = UInt32(pw)
             h = UInt32(ph)
+            gotModeSize = true
         }
         if rr >= 24.0 && rr <= 1000.0 {
             hz = UInt32(rr + 0.5)
@@ -223,10 +230,10 @@ public func bs_win_query_display_for_screen(
             let fps = sc.maximumFramesPerSecond
             if fps >= 24 && fps <= 1000 { hz = UInt32(fps) }
         }
-        if w == 1920 && h == 1080 {
+        if !gotModeSize {
             let scale = sc.backingScaleFactor > 0.0 ? sc.backingScaleFactor : 1.0
-            let sw = UInt32(sc.frame.size.width * scale + 0.5)
-            let sh = UInt32(sc.frame.size.height * scale + 0.5)
+            let sw = UInt32(max(sc.frame.size.width * scale + 0.5, 0.0))
+            let sh = UInt32(max(sc.frame.size.height * scale + 0.5, 0.0))
             if sw >= 320 && sh >= 240 {
                 w = sw
                 h = sh
@@ -309,25 +316,15 @@ private func addStandardModes(
     count: inout UInt32,
     curHz: UInt32
 ) {
-    addStandardModePair(modes, count: &count, w: 640,  h: 480,  curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 800,  h: 600,  curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1024, h: 768,  curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1280, h: 720,  curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1280, h: 800,  curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1280, h: 960,  curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1280, h: 1024, curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1366, h: 768,  curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1440, h: 900,  curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1600, h: 900,  curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1600, h: 1200, curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1680, h: 1050, curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1920, h: 1080, curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 1920, h: 1200, curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 2560, h: 1080, curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 2560, h: 1440, curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 2560, h: 1600, curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 3440, h: 1440, curHz: curHz)
-    addStandardModePair(modes, count: &count, w: 3840, h: 2160, curHz: curHz)
+    let std: [(UInt32, UInt32)] = [
+        (640, 480),   (800, 600),   (1024, 768),  (1280, 720),  (1280, 800),
+        (1280, 960),  (1280, 1024), (1366, 768),  (1440, 900),  (1600, 900),
+        (1600, 1200), (1680, 1050), (1920, 1080), (1920, 1200), (2560, 1080),
+        (2560, 1440), (2560, 1600), (3440, 1440), (3840, 2160),
+    ]
+    for (w, h) in std {
+        addStandardModePair(modes, count: &count, w: w, h: h, curHz: curHz)
+    }
 }
 
 private func populateGpuName(
@@ -490,22 +487,10 @@ private final class CursorCacheEntry {
 }
 
 private final class CursorCache {
-    private let e0 = CursorCacheEntry()
-    private let e1 = CursorCacheEntry()
-    private let e2 = CursorCacheEntry()
-    private let e3 = CursorCacheEntry()
-    private let e4 = CursorCacheEntry()
-    private let e5 = CursorCacheEntry()
-    private let e6 = CursorCacheEntry()
-    private let e7 = CursorCacheEntry()
+    private let entries: [CursorCacheEntry] = (0..<kCursorCacheCap).map { _ in CursorCacheEntry() }
     private var clock: UInt64 = 0
 
-    private func entry(_ idx: Int) -> CursorCacheEntry {
-        switch idx {
-        case 0: return e0; case 1: return e1; case 2: return e2; case 3: return e3
-        case 4: return e4; case 5: return e5; case 6: return e6; default: return e7
-        }
-    }
+    private func entry(_ idx: Int) -> CursorCacheEntry { entries[idx] }
 
     func clearAll() {
         autoreleasepool {

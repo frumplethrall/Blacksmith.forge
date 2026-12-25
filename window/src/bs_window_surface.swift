@@ -16,10 +16,10 @@ import QuartzCore
 private final class BsLocked: @unchecked Sendable {
     private var value: SurfaceLockedState
     private let lk: UnsafeMutablePointer<bs_lock_t>
-    init(initialState: SurfaceLockedState) {
+    init?(initialState: SurfaceLockedState) {
+        guard let raw = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size)) else { return nil }
         value = initialState
-        lk = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size))!
-            .assumingMemoryBound(to: bs_lock_t.self)
+        lk = raw.assumingMemoryBound(to: bs_lock_t.self)
     }
     deinit { bs_mem_host_free(nil, lk) }
     func withLock<R>(_ body: (inout SurfaceLockedState) -> R) -> R {
@@ -41,18 +41,30 @@ private func swClampDim(_ v: UInt32, fallback: UInt32) -> UInt32 {
     return min(max(eff, kSwMinDim), kSwMaxDim)
 }
 
+private func swClampScrollInt32(_ v: CGFloat) -> Int32 {
+    guard v.isFinite else { return 0 }
+    let scaled = Double(v) * 120.0
+    let clamped = min(max(scaled, Double(Int32.min)), Double(Int32.max))
+    return Int32(llround(clamped))
+}
+
+private func swPrimaryScreenTop() -> CGFloat {
+    let sc = NSScreen.screens.first ?? NSScreen.main
+    return sc.map { $0.frame.origin.y + $0.frame.size.height } ?? 1080.0
+}
+
 private func swDesktopToAppKitContent(x: Int32, y: Int32, w: UInt32, h: UInt32) -> NSRect {
-    let screenTop: CGFloat = NSScreen.main.map { $0.frame.origin.y + $0.frame.size.height } ?? 1080.0
+    let screenTop = swPrimaryScreenTop()
     let appKitY = screenTop - CGFloat(y) - CGFloat(h)
     return NSRect(x: CGFloat(x), y: appKitY, width: CGFloat(w), height: CGFloat(h))
 }
 
 private func swAppKitContentToDesktop(_ content: NSRect) -> (x: Int32, y: Int32, w: UInt32, h: UInt32) {
-    let screenTop: CGFloat = NSScreen.main.map { $0.frame.origin.y + $0.frame.size.height } ?? 1080.0
-    let dx = Int32(llround(Double(content.origin.x)))
-    let dy = Int32(llround(Double(screenTop - content.origin.y - content.size.height)))
-    let dw: UInt32 = content.size.width > 0.0 ? UInt32(llround(Double(content.size.width))) : 0
-    let dh: UInt32 = content.size.height > 0.0 ? UInt32(llround(Double(content.size.height))) : 0
+    let screenTop = swPrimaryScreenTop()
+    let dx = Int32(llround(min(max(Double(content.origin.x), Double(Int32.min)), Double(Int32.max))))
+    let dy = Int32(llround(min(max(Double(screenTop - content.origin.y - content.size.height), Double(Int32.min)), Double(Int32.max))))
+    let dw: UInt32 = content.size.width > 0.0 ? UInt32(llround(min(Double(content.size.width), Double(UInt32.max)))) : 0
+    let dh: UInt32 = content.size.height > 0.0 ? UInt32(llround(min(Double(content.size.height), Double(UInt32.max)))) : 0
     return (dx, dy, dw, dh)
 }
 
@@ -68,6 +80,10 @@ private final class SurfaceLockedState {
     var presentedHeight: UInt32 = 0
     var presentCount: UInt64 = 0
     var title: String = "Window"
+    var pendingImg: CGImage?
+    var pendingW: UInt32 = 0
+    var pendingH: UInt32 = 0
+    var presentScheduled: Bool = false
 }
 
 private final class BSSurfaceView: NSView {
@@ -135,13 +151,23 @@ private final class BSSurfaceView: NSView {
     override func mouseUp(with event: NSEvent)        { emitMouseButton(event, button: 0, down: false) }
     override func rightMouseDown(with event: NSEvent) { emitMouseButton(event, button: 1, down: true) }
     override func rightMouseUp(with event: NSEvent)   { emitMouseButton(event, button: 1, down: false) }
-    override func otherMouseDown(with event: NSEvent) { emitMouseButton(event, button: UInt32(event.buttonNumber), down: true) }
-    override func otherMouseUp(with event: NSEvent)   { emitMouseButton(event, button: UInt32(event.buttonNumber), down: false) }
+    func clearButtonMask() { btnMask = 0 }
+
+    override func otherMouseDown(with event: NSEvent) {
+        let bn = event.buttonNumber
+        guard bn >= 0 && bn < 8 else { return }
+        emitMouseButton(event, button: UInt32(bn), down: true)
+    }
+    override func otherMouseUp(with event: NSEvent) {
+        let bn = event.buttonNumber
+        guard bn >= 0 && bn < 8 else { return }
+        emitMouseButton(event, button: UInt32(bn), down: false)
+    }
 
     override func scrollWheel(with event: NSEvent) {
         guard let owner else { return }
-        let dx = Int32(llround(Double(event.scrollingDeltaX * 120.0)))
-        let dy = Int32(llround(Double(event.scrollingDeltaY * 120.0)))
+        let dx = swClampScrollInt32(event.scrollingDeltaX)
+        let dy = swClampScrollInt32(event.scrollingDeltaY)
         owner.emitInputEvent(type: BS_SURFACE_INPUT_MOUSEWHEEL.rawValue, code: 0, x: dx, y: dy)
     }
 }
@@ -179,6 +205,7 @@ private final class BSSurfaceWindowDelegate: NSObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ note: Notification) {
+        owner?.onResignKey()
         owner?.emitWindowEvent(type: BS_SURFACE_WIN_EVENT_FOCUS.rawValue, x: 0, y: 0, w: 0, h: 0, flags: 0)
     }
 
@@ -195,7 +222,7 @@ private final class SurfaceWindowBox: @unchecked Sendable {
     private let onWindowEvent: bs_surface_window_event_cb_t?
     private let onInputEvent: bs_surface_input_event_cb_t?
     private let userCtx: UnsafeMutableRawPointer?
-    private let state = BsLocked(initialState: SurfaceLockedState())
+    private let state: BsLocked
 
     // Thread-0 AppKit-confined objects
     private var window: NSWindow?
@@ -203,28 +230,32 @@ private final class SurfaceWindowBox: @unchecked Sendable {
     private var delegate: BSSurfaceWindowDelegate?
     private var surfaceLayer: CALayer?
 
-    init(
+    init?(
         onWindowEvent: bs_surface_window_event_cb_t?,
         onInputEvent: bs_surface_input_event_cb_t?,
         userCtx: UnsafeMutableRawPointer?
     ) {
+        guard let locked = BsLocked(initialState: SurfaceLockedState()) else { return nil }
         self.onWindowEvent = onWindowEvent
         self.onInputEvent = onInputEvent
         self.userCtx = userCtx
+        self.state = locked
     }
 
-    func setupOnMain(x: Int32, y: Int32, w: UInt32, h: UInt32, visible: Bool, title: String) {
+    func onResignKey() { view?.clearButtonMask() }
+
+    func setupOnMain(x: Int32, y: Int32, w: UInt32, h: UInt32, visible: Bool, title: String) -> Bool {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.regular)
 
         var contentRect = swDesktopToAppKitContent(x: x, y: y, w: w, h: h)
-        if x == 0 && y == 0, let sc = NSScreen.main {
+        if x == 0 && y == 0, let sc = NSScreen.screens.first ?? NSScreen.main {
             let vis = sc.visibleFrame
             contentRect.origin.x = vis.origin.x + floor((vis.size.width - CGFloat(w)) * 0.5)
             contentRect.origin.y = vis.origin.y + floor((vis.size.height - CGFloat(h)) * 0.5)
         }
 
-        guard let win = bs_win_create_standard_nswindow(contentRect, title) else { return }
+        guard let win = bs_win_create_standard_nswindow(contentRect, title) else { return false }
         let v = BSSurfaceView(frame: NSRect(x: 0.0, y: 0.0, width: CGFloat(w), height: CGFloat(h)))
         v.wantsLayer = true
         v.owner = self
@@ -260,6 +291,7 @@ private final class SurfaceWindowBox: @unchecked Sendable {
         } else {
             win.orderOut(nil)
         }
+        return true
     }
 
     func updateGeometry(x: Int32, y: Int32, w: UInt32, h: UInt32) {
@@ -299,7 +331,7 @@ private final class SurfaceWindowBox: @unchecked Sendable {
         }
         let tightStride = UInt64(width) * 4
         guard UInt64(stride) >= tightStride else { return BS_SURFACE_WIN_ERR_INVALID.rawValue }
-        if state.withLock({ $0.closed }) { return BS_SURFACE_WIN_ERR_CLOSED.rawValue }
+        if state.withLock({ !$0.alive || $0.closed }) { return BS_SURFACE_WIN_ERR_CLOSED.rawValue }
 
         let totalBytes = tightStride * UInt64(height)
         guard let owned = bs_mem_host_alloc(nil, totalBytes, 16) else {
@@ -342,28 +374,43 @@ private final class SurfaceWindowBox: @unchecked Sendable {
             return BS_SURFACE_WIN_ERR_NOMEM.rawValue
         }
 
+        let sched: (ok: Bool, needSched: Bool) = state.withLock { st in
+            guard st.alive, !st.closed else { return (false, false) }
+            st.pendingImg = img
+            st.pendingW = width
+            st.pendingH = height
+            let need = !st.presentScheduled
+            if need { st.presentScheduled = true }
+            return (true, need)
+        }
+        guard sched.ok else { return BS_SURFACE_WIN_ERR_CLOSED.rawValue }
+        guard sched.needSched else { return BS_SURFACE_WIN_OK.rawValue }
         bs_win_run_main_async { [weak self] in
-            guard let self, let layer = self.surfaceLayer else { return }
-            let canCommit = self.state.withLock { st -> Bool in
-                guard st.alive, !st.closed else { return false }
-                st.presentedWidth = width
-                st.presentedHeight = height
+            guard let self else { return }
+            let commitImg: CGImage? = self.state.withLock { st in
+                let cur = st.pendingImg
+                let pw = st.pendingW
+                let ph = st.pendingH
+                st.pendingImg = nil
+                st.presentScheduled = false
+                guard st.alive, !st.closed, let cur else { return nil }
+                st.presentedWidth = pw
+                st.presentedHeight = ph
                 st.presentCount &+= 1
-                return true
+                return cur
             }
-            if canCommit {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layer.contents = img
-                CATransaction.commit()
-            }
+            guard let commitImg, let layer = self.surfaceLayer else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contents = commitImg
+            CATransaction.commit()
         }
         return BS_SURFACE_WIN_OK.rawValue
     }
 
     func setTitle(_ title: String) -> Int32 {
         let ok = state.withLock { st -> Bool in
-            guard !st.closed else { return false }
+            guard st.alive, !st.closed else { return false }
             st.title = title
             return true
         }
@@ -379,7 +426,7 @@ private final class SurfaceWindowBox: @unchecked Sendable {
         let cw = swClampDim(width, fallback: 640)
         let ch = swClampDim(height, fallback: 480)
         let ok = state.withLock { st -> Bool in
-            guard !st.closed else { return false }
+            guard st.alive, !st.closed else { return false }
             st.x = x; st.y = y; st.width = cw; st.height = ch; st.visible = visible
             return true
         }
@@ -401,7 +448,7 @@ private final class SurfaceWindowBox: @unchecked Sendable {
     }
 
     func requestClose() -> Int32 {
-        if state.withLock({ $0.closed }) { return BS_SURFACE_WIN_ERR_CLOSED.rawValue }
+        if state.withLock({ !$0.alive || $0.closed }) { return BS_SURFACE_WIN_ERR_CLOSED.rawValue }
         bs_win_run_main_sync { [weak self] in
             guard let self, self.state.withLock({ $0.alive }) else { return }
             self.window?.close()
@@ -437,7 +484,11 @@ private final class SurfaceWindowBox: @unchecked Sendable {
     }
 
     func shutdown() {
-        state.withLock { $0.alive = false }
+        state.withLock { st in
+            st.alive = false
+            st.pendingImg = nil
+            st.presentScheduled = false
+        }
         bs_win_run_main_sync {
             autoreleasepool {
                 self.surfaceLayer?.contents = nil
@@ -475,14 +526,16 @@ public func bs_surface_window_create(
         title = "Window"
     }
 
-    let box = SurfaceWindowBox(
+    guard let box = SurfaceWindowBox(
         onWindowEvent: info?.pointee.on_window_event,
         onInputEvent: info?.pointee.on_input_event,
         userCtx: info?.pointee.user_ctx
-    )
+    ) else { return nil }
+    var setupOk = false
     bs_win_run_main_sync {
-        box.setupOnMain(x: x, y: y, w: initW, h: initH, visible: visible, title: title)
+        setupOk = box.setupOnMain(x: x, y: y, w: initW, h: initH, visible: visible, title: title)
     }
+    guard setupOk else { return nil }
     return OpaquePointer(Unmanaged.passRetained(box).toOpaque())
 }
 
@@ -555,9 +608,9 @@ private final class SurfaceAppLoopBox: @unchecked Sendable {
     // Thread-0 AppKit-confined ownership flag
     private var ownsAppLoop: Bool = false
 
-    init() {
-        lk = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size))!
-            .assumingMemoryBound(to: bs_lock_t.self)
+    init?() {
+        guard let raw = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size)) else { return nil }
+        lk = raw.assumingMemoryBound(to: bs_lock_t.self)
     }
 
     deinit { bs_mem_host_free(nil, lk) }
@@ -607,7 +660,7 @@ private final class SurfaceAppLoopBox: @unchecked Sendable {
 
 @_cdecl("bs_surface_app_loop_create")
 public func bs_surface_app_loop_create() -> OpaquePointer? {
-    let box = SurfaceAppLoopBox()
+    guard let box = SurfaceAppLoopBox() else { return nil }
     return OpaquePointer(Unmanaged.passRetained(box).toOpaque())
 }
 

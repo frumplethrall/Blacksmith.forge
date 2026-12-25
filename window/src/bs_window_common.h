@@ -4,7 +4,7 @@
  *
  * Pure ObjC/C extern "C" header (zero C++ templates, zero Metal, zero Forge,
  * zero mutable globals, zero static inline functions) — imported by Swift via
- * window/src/module.modulemap and by legacy bs_window.mm until Wave 6B-3.
+ * window/src/module.modulemap.
  */
 #ifndef BS_WINDOW_COMMON_H
 #define BS_WINDOW_COMMON_H
@@ -33,7 +33,7 @@ void bs_win_run_main_loop_entry(void (^block)(void));
 void bs_win_run_main_async(void (^block)(void));
 
 /* Execute block inside @autoreleasepool inline if already on Thread 0, else
- * run synchronously on Thread 0's CFRunLoop using a dispatch semaphore (never
+ * run synchronously on Thread 0's CFRunLoop using Bellows bs_waitword_t (never
  * dispatch_sync(dispatch_get_main_queue()) so raw CFRunLoop / Wine hosts never deadlock). */
 void bs_win_run_main_sync(void (^block)(void));
 
@@ -62,7 +62,7 @@ void bs_win_publish_display_state_labeled(const char *path,
                                           const bs_display_metrics_t *metrics,
                                           const char *gpu_label);
 
-/* Opaque per-view custom RGBA NSCursor LRU cache (NSCalibratedRGBColorSpace, 100% bs_mem). */
+/* Opaque per-view custom RGBA NSCursor LRU cache (NSCalibratedRGBColorSpace, Bellows host memory). */
 typedef struct bs_win_cursor_cache bs_win_cursor_cache_t;
 bs_win_cursor_cache_t *bs_win_cursor_cache_create(void);
 void                   bs_win_cursor_cache_destroy(bs_win_cursor_cache_t *cache);

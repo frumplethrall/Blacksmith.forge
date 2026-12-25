@@ -14,7 +14,7 @@ import CoreText
 import Foundation
 import IOSurface
 
-private let kHudRingSlots: Int = 3
+private let kHudRingSlots: Int = 4
 private let kHudPadX: CGFloat = 12.0
 private let kHudPadY: CGFloat = 10.0
 private let kHudWidthPt: CGFloat = 448.0
@@ -66,13 +66,13 @@ private func fmtUInt(_ v: UInt32, width: Int) -> String {
 }
 
 private func fmtFixed0(_ v: Float, width: Int) -> String {
-    let clamped = v.isFinite ? v : 0.0
+    let clamped = v.isFinite ? min(max(Double(v), -1e12), 1e12) : 0.0
     let rounded = Int64(clamped.rounded())
     return padLeft(String(rounded), width: width)
 }
 
 private func fmtFixed1(_ v: Float, width: Int) -> String {
-    let clamped = v.isFinite ? v : 0.0
+    let clamped = v.isFinite ? min(max(Double(v), -1e11), 1e11) : 0.0
     let tenths = Int64((clamped * 10.0).rounded())
     let sign = tenths < 0 ? "-" : ""
     let mag = tenths < 0 ? -tenths : tenths
@@ -119,9 +119,7 @@ private final class HudRenderer {
     private let attrSubApi: CFDictionary
     private let attrTinyMuted: CFDictionary
 
-    private var ring0: OpaquePointer?
-    private var ring1: OpaquePointer?
-    private var ring2: OpaquePointer?
+    private let ringBuf: UnsafeMutablePointer<OpaquePointer?>
     private var ringIdx: Int = 0
     private var ringPxW: Int = 0
     private var ringPxH: Int = 0
@@ -147,6 +145,10 @@ private final class HudRenderer {
             let cMuted = makeSrgbColor(cs, 0.86, 0.88, 0.92, 0.95)
         else { return nil }
 
+        guard let rawRing = bs_mem_host_calloc(nil, UInt64(kHudRingSlots), UInt64(MemoryLayout<OpaquePointer?>.stride)) else {
+            return nil
+        }
+        self.ringBuf       = rawRing.assumingMemoryBound(to: OpaquePointer?.self)
         self.srgbCs        = cs
         self.colVal        = cVal
         self.attrBigGpu    = makeTextAttrs(fBig,  cGpu)
@@ -164,22 +166,7 @@ private final class HudRenderer {
 
     deinit {
         releaseRing()
-    }
-
-    private func ringSlot(_ idx: Int) -> OpaquePointer? {
-        switch idx {
-        case 0: return ring0
-        case 1: return ring1
-        default: return ring2
-        }
-    }
-
-    private func setRingSlot(_ idx: Int, _ surf: OpaquePointer?) {
-        switch idx {
-        case 0: ring0 = surf
-        case 1: ring1 = surf
-        default: ring2 = surf
-        }
+        bs_mem_host_free(nil, ringBuf)
     }
 
     private func releaseBg() {
@@ -193,9 +180,9 @@ private final class HudRenderer {
     }
 
     private func releaseRing() {
-        if let s = ring0 { bs_mem_iosurface_destroy(s); ring0 = nil }
-        if let s = ring1 { bs_mem_iosurface_destroy(s); ring1 = nil }
-        if let s = ring2 { bs_mem_iosurface_destroy(s); ring2 = nil }
+        for i in 0..<kHudRingSlots {
+            if let s = ringBuf[i] { bs_mem_iosurface_destroy(s); ringBuf[i] = nil }
+        }
         ringPxW = 0
         ringPxH = 0
         ringBpr = 0
@@ -204,10 +191,11 @@ private final class HudRenderer {
     }
 
     private func ensureRing(pxW: Int, pxH: Int) -> Bool {
-        if ringPxW == pxW && ringPxH == pxH && ring0 != nil { return true }
+        if ringPxW == pxW && ringPxH == pxH && ringBuf[0] != nil { return true }
         releaseRing()
         guard pxW > 0, pxH > 0, pxW <= 4096, pxH <= 4096 else { return false }
 
+        let minBpr = UInt32(pxW * 4)
         var pitch: UInt32 = 0
         for i in 0..<kHudRingSlots {
             guard let surf = bs_mem_iosurface_create(
@@ -216,12 +204,19 @@ private final class HudRenderer {
                 releaseRing()
                 return false
             }
+            var slotPitch: UInt32 = 0
+            bs_mem_iosurface_get_info(surf, nil, nil, &slotPitch)
             if i == 0 {
-                bs_mem_iosurface_get_info(surf, nil, nil, &pitch)
+                pitch = slotPitch
             }
-            setRingSlot(i, surf)
+            if slotPitch < minBpr || slotPitch != pitch {
+                bs_mem_iosurface_destroy(surf)
+                releaseRing()
+                return false
+            }
+            ringBuf[i] = surf
         }
-        guard pitch > 0 else {
+        guard pitch >= minBpr else {
             releaseRing()
             return false
         }
@@ -355,7 +350,7 @@ private final class HudRenderer {
         var peak: Float = 16.7
         for i in 0..<n {
             let v = graphPtr[i]
-            if v > peak { peak = v }
+            if v.isFinite && v > peak { peak = v }
         }
         let maxMs: Float = (peak <= 16.7) ? 16.7 : ((peak <= 33.4) ? 33.4 : ((peak <= 50.0) ? 50.0 : 66.7))
 
@@ -378,7 +373,8 @@ private final class HudRenderer {
             let x0 = rect.origin.x + CGFloat(maxSamples - n) * step
             ctx.beginPath()
             for i in 0..<n {
-                let v = min(max(graphPtr[i], 0.0), maxMs)
+                let rawV = graphPtr[i]
+                let v = rawV.isFinite ? min(max(rawV, 0.0), maxMs) : 0.0
                 let px = x0 + CGFloat(i) * step
                 let py = rect.origin.y + 2.0 + CGFloat(v / maxMs) * (rect.size.height - 4.0)
                 if i == 0 { ctx.move(to: CGPoint(x: px, y: py)) }
@@ -416,7 +412,7 @@ private final class HudRenderer {
 
             guard ensureRing(pxW: pxW, pxH: pxH),
                   ensureBg(pxW: pxW, pxH: pxH, scale: scale, uiScale: uiScale, baseW: baseW, baseH: baseH),
-                  let surf = ringSlot(ringIdx),
+                  let surf = ringBuf[ringIdx],
                   let bg = bgBuf
             else { return nil }
             ringIdx = (ringIdx + 1) % kHudRingSlots
@@ -424,6 +420,7 @@ private final class HudRenderer {
             var lockPitch: UInt32 = 0
             guard let base = bs_mem_iosurface_lock(surf, 0, &lockPitch) else { return nil }
             defer { bs_mem_iosurface_unlock(surf, 0) }
+            guard Int(lockPitch) == ringBpr else { return nil }
             bs_mem_copy(nil, base, UInt64(bgBytes), bg, UInt64(bgBytes))
 
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue

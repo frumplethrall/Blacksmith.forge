@@ -11,23 +11,21 @@ import AppKit
 import BsWindowC
 import CoreFoundation
 import CoreGraphics
-import Darwin
 import Foundation
 import QuartzCore
 
 private final class BsLocked: @unchecked Sendable {
     private var value: WindowLockedState
     private let lk: UnsafeMutablePointer<bs_lock_t>
-    init(initialState: WindowLockedState) {
+    init?(initialState: WindowLockedState) {
+        guard let raw = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size)) else { return nil }
         value = initialState
-        lk = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size))!
-            .assumingMemoryBound(to: bs_lock_t.self)
+        lk = raw.assumingMemoryBound(to: bs_lock_t.self)
     }
     deinit { bs_mem_host_free(nil, lk) }
     func withLock<R>(_ body: (inout WindowLockedState) -> R) -> R {
         bs_lock_lock(lk); defer { bs_lock_unlock(lk) }; return body(&value)
     }
-    func withLockUnchecked<R>(_ body: (inout WindowLockedState) -> R) -> R { withLock(body) }
 }
 
 private let kCursorMaxPixels: Int = Int(BS_CURSOR_MAX_DIM * BS_CURSOR_MAX_DIM)
@@ -44,15 +42,22 @@ private func writeLine(_ fp: OpaquePointer, _ text: String) {
     }
 }
 
+private func clampInt32(_ v: Double) -> Int32 {
+    guard v.isFinite else { return 0 }
+    return Int32(min(max(v, Double(Int32.min)), Double(Int32.max)))
+}
+
 private func formatF1(_ v: Double) -> String {
-    let tenths = Int64((v * 10.0).rounded())
+    let clamped = v.isFinite ? min(max(v, -1e11), 1e11) : 0.0
+    let tenths = Int64((clamped * 10.0).rounded())
     let sign = tenths < 0 ? "-" : ""
     let mag = tenths < 0 ? -tenths : tenths
     return "\(sign)\(mag / 10).\(mag % 10)"
 }
 
 private func formatF2(_ v: Double) -> String {
-    let hundredths = Int64((v * 100.0).rounded())
+    let clamped = v.isFinite ? min(max(v, -1e10), 1e10) : 0.0
+    let hundredths = Int64((clamped * 100.0).rounded())
     let sign = hundredths < 0 ? "-" : ""
     let mag = hundredths < 0 ? -hundredths : hundredths
     let frac = mag % 100
@@ -188,7 +193,7 @@ private final class InputTelemetryLogger {
 }
 
 // ============================================================================
-// Locked Cross-Thread Window State (100% bs_mem for 64 KiB cursor buffer)
+// Locked Cross-Thread Window State (Bellows host memory for 64 KiB cursor buffer)
 // ============================================================================
 
 private struct CursorDebugFields: Sendable {
@@ -199,6 +204,8 @@ private struct CursorDebugFields: Sendable {
 
 private final class WindowLockedState {
     var alive: Bool = true
+    var hasWindow: Bool = false
+    var appLoopPending: Bool = false
     var btnMask: UInt32 = 0
     var presentedFlips: UInt64 = 0
     var firstFrameRaised: Bool = false
@@ -509,7 +516,7 @@ private final class BSMetalHostView: NSView {
 
     func syncGameCursorFromInproc() {
         guard let owner, let applyBuf = cursorApplyBuf else { return }
-        let snap: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, Int)? = owner.state.withLockUnchecked { st in
+        let snap: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, Int)? = owner.state.withLock { st in
             guard st.cursorPendingSeq != st.cursorAppliedSeq else { return nil }
             let seq = st.cursorPendingSeq
             let mode = st.cursorPendingMode
@@ -990,12 +997,15 @@ private final class BSMetalHostView: NSView {
                 fracDY = 0.0
                 return
             }
-            fracDX += Double(event.deltaX)
-            fracDY += Double(event.deltaY)
-            let dx = Int32(fracDX)
-            let dy = Int32(fracDY)
-            fracDX -= Double(dx)
-            fracDY -= Double(dy)
+            let evDx = Double(event.deltaX)
+            let evDy = Double(event.deltaY)
+            guard evDx.isFinite && evDy.isFinite else { return }
+            fracDX += evDx
+            fracDY += evDy
+            let dx = clampInt32(fracDX)
+            let dy = clampInt32(fracDY)
+            fracDX = min(max(fracDX, Double(Int32.min)), Double(Int32.max)) - Double(dx)
+            fracDY = min(max(fracDY, Double(Int32.min)), Double(Int32.max)) - Double(dy)
             let mask = btnMask | 0x8000_0000
             let isDrag = event.type == .leftMouseDragged || event.type == .rightMouseDragged ||
                 event.type == .otherMouseDragged || btnMask != 0
@@ -1101,9 +1111,9 @@ private final class BSMetalHostView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         guard gameFocused else { return }
-        var dy = Int32(event.deltaY * 120.0)
-        let dx = Int32(event.deltaX * 120.0)
-        if dy == 0 && event.scrollingDeltaY != 0.0 {
+        var dy = clampInt32(Double(event.deltaY) * 120.0)
+        let dx = clampInt32(Double(event.deltaX) * 120.0)
+        if dy == 0 && event.scrollingDeltaY.isFinite && event.scrollingDeltaY != 0.0 {
             dy = event.scrollingDeltaY > 0.0 ? 120 : -120
         }
         if dy != 0 || dx != 0 {
@@ -1223,7 +1233,11 @@ private final class BSWindowDelegate: NSObject, NSWindowDelegate {
         hostView?.setGameFocusedEnabled(false)
         owner?.emitWindowEvent(type: BS_WINDOW_EVENT_CLOSE.rawValue, w: 0, h: 0, flags: 0)
         owner?.fireCloseRequested()
-        NSApp.stop(nil)
+        let closingWin = note.object as? NSWindow
+        let hasOtherVisible = NSApp.windows.contains { $0 !== closingWin && $0.isVisible && $0.contentView != nil }
+        if owner?.ownsAppLoop == true && !hasOtherVisible {
+            bs_win_post_app_stop()
+        }
     }
 }
 
@@ -1283,7 +1297,7 @@ private func computeInitialFrame(width: UInt32, height: UInt32, targetDisplay: U
 // ============================================================================
 
 private final class WindowBox: @unchecked Sendable {
-    let state = BsLocked(initialState: WindowLockedState())
+    let state: BsLocked
     private let onWindowEvent: bs_window_event_cb_t?
     private let onInputEvent: bs_input_event_cb_t?
     private let onCloseRequested: bs_window_close_cb_t?
@@ -1297,7 +1311,10 @@ private final class WindowBox: @unchecked Sendable {
     var ownsAppLoop = false, fullscreenRequested = false, fullscreenEntering = false
     var rawMouse: OpaquePointer?, gamepad: OpaquePointer?, overlayHost: OpaquePointer?
 
-    init(info: UnsafePointer<bs_window_create_info_t>?) {
+    init?(info: UnsafePointer<bs_window_create_info_t>?) {
+        let initial = WindowLockedState()
+        guard initial.cursorPendingRgba != nil, let locked = BsLocked(initialState: initial) else { return nil }
+        state = locked
         onWindowEvent = info?.pointee.on_window_event
         onInputEvent = info?.pointee.on_input_event
         onCloseRequested = info?.pointee.on_close_requested
@@ -1328,12 +1345,13 @@ private final class WindowBox: @unchecked Sendable {
 
     func setBaseTitle(_ title: String) { onMainDeferredIfAlive { $0.view?.baseTitle = title; $0.view?.updateWindowTitle() } }
 
-    func setupOnCurrentThread(frame: NSRect, title: String, disableRawMouse: Bool) {
+    func setupOnMain(width: UInt32, height: UInt32, targetDisplay: UInt32, title: String, disableRawMouse: Bool) -> Bool {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.regular)
 
+        let frame = computeInitialFrame(width: width, height: height, targetDisplay: targetDisplay)
         let initTitle = "\(title) [Click to capture | Ctrl+Cmd+F fullscreen]"
-        guard let win = bs_win_create_standard_nswindow(frame, initTitle) else { return }
+        guard let win = bs_win_create_standard_nswindow(frame, initTitle) else { return false }
         win.collectionBehavior = .fullScreenPrimary
         NSEvent.isMouseCoalescingEnabled = true
 
@@ -1391,10 +1409,8 @@ private final class WindowBox: @unchecked Sendable {
 
         win.makeKeyAndOrderFront(nil)
         NSApp.finishLaunching()
-        if bs_os_getenv("MTLF_BS_ACTIVATE") != nil {
-            NSApp.activate(ignoringOtherApps: true)
-            win.makeKeyAndOrderFront(nil)
-        }
+        state.withLock { $0.hasWindow = true }
+        return true
     }
 
     func emitWindowEvent(type: UInt32, w: UInt32, h: UInt32, flags: UInt32) {
@@ -1413,13 +1429,13 @@ private final class WindowBox: @unchecked Sendable {
     func fireCloseRequested() { onCloseRequested?(userCtx) }
 
     func fireHotkey(_ hk: UInt32) {
-        let pair = state.withLockUnchecked { ($0.onHotkey, $0.hotkeyCtx) }
+        let pair = state.withLock { ($0.onHotkey, $0.hotkeyCtx) }
         if let cb = pair.0 { cb(pair.1, hk) }
     }
 
     func matchAndFireHotkey(_ kc: UInt16, mods: NSEvent.ModifierFlags) -> Bool {
         let bm = bs_win_mods_from_nsevent_flags(mods.rawValue)
-        let hk = state.withLockUnchecked { st -> UInt32 in var t = st.hotkeys; return bs_win_hotkeys_match(&t, kc, bm) }
+        let hk = state.withLock { st -> UInt32 in var t = st.hotkeys; return bs_win_hotkeys_match(&t, kc, bm) }
         if hk != 0 { fireHotkey(hk); return true }
         return false
     }
@@ -1459,7 +1475,7 @@ private final class WindowBox: @unchecked Sendable {
     func setCursor(_ snap: UnsafePointer<bs_cursor_snapshot_t>) {
         let mode = snap.pointee.mode, w = snap.pointee.width, h = snap.pointee.height
         let hx = snap.pointee.hotspot_x, hy = snap.pointee.hotspot_y, rgba = snap.pointee.rgba
-        state.withLockUnchecked { st in
+        state.withLock { st in
             st.cursorPendingMode = mode
             st.cursorPendingW = 0; st.cursorPendingH = 0; st.cursorPendingHx = 0; st.cursorPendingHy = 0
             if mode == BS_CURSOR_MODE_CUSTOM.rawValue, let rgba,
@@ -1486,19 +1502,24 @@ private final class WindowBox: @unchecked Sendable {
     }
 
     func fillCursorDebugState(_ out: UnsafeMutablePointer<bs_cursor_debug_state_t>) {
-        let dbg = state.withLock { $0.dbg }
+        let (alive, dbg) = state.withLock { ($0.alive, $0.dbg) }
         out.pointee.effective_mode = dbg.mode
         out.pointee.width = dbg.w; out.pointee.height = dbg.h
         out.pointee.hotspot_x = dbg.hx; out.pointee.hotspot_y = dbg.hy
         out.pointee.mouse_captured = dbg.cap; out.pointee.os_cursor_hidden = dbg.hid
         out.pointee.non_zero_alpha_pixels = dbg.nza
         out.pointee.cursor_clip_mode = dbg.clip; out.pointee.cursor_warped_center = dbg.warps
-        if let rm = rawMouse {
+        if alive, let rm = rawMouse {
             var rms = bs_raw_mouse_stats_t()
             bs_raw_mouse_get_stats(rm, &rms)
             out.pointee.raw_mouse_active = rms.capture_active
             out.pointee.raw_mouse_devices = rms.connected_devices
         }
+    }
+
+    func metalLayerPointer() -> UnsafeMutableRawPointer? {
+        guard state.withLock({ $0.alive && $0.hasWindow }) else { return nil }
+        return metalLayer.map { Unmanaged.passUnretained($0).toOpaque() }
     }
 
     func bindDisplayMetrics(_ metrics: UnsafeMutablePointer<bs_display_metrics_t>) {
@@ -1526,8 +1547,9 @@ private final class WindowBox: @unchecked Sendable {
     }
 
     func notifyPresent(flipCount: UInt64) {
-        guard window != nil, flipCount > 0 else { return }
+        guard flipCount > 0 else { return }
         let shouldRaise = state.withLock { st -> Bool in
+            guard st.alive && st.hasWindow else { return false }
             st.presentedFlips = flipCount
             if st.firstFrameRaised { return false }
             st.firstFrameRaised = true
@@ -1573,7 +1595,7 @@ private final class WindowBox: @unchecked Sendable {
     }
 
     func setFullscreen(_ want: Bool) {
-        guard window != nil else { return }
+        guard state.withLock({ $0.alive && $0.hasWindow }) else { return }
         onMainAsyncIfAlive { box in
             guard let w = box.window else { return }
             let isFs = w.styleMask.contains(.fullScreen)
@@ -1587,20 +1609,31 @@ private final class WindowBox: @unchecked Sendable {
     }
 
     func ensureAppLoop() {
-        guard window != nil else { return }
+        let shouldSchedule = state.withLock { st -> Bool in
+            guard st.alive && st.hasWindow && !st.appLoopPending else { return false }
+            st.appLoopPending = true
+            return true
+        }
+        guard shouldSchedule else { return }
         onMainDeferredIfAlive { box in
             guard let w = box.window else { return }
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true); w.makeKeyAndOrderFront(nil)
         }
         bs_win_run_main_loop_entry { [weak self] in
-            guard let self, self.state.withLock({ $0.alive }), self.window != nil else { return }
+            guard let self else { return }
+            let runNow = self.state.withLock { st -> Bool in
+                let ok = st.alive && st.hasWindow && st.appLoopPending
+                st.appLoopPending = false
+                return ok
+            }
+            guard runNow, self.window != nil else { return }
             if !NSApp.isRunning { self.ownsAppLoop = true; NSApp.run() }
         }
     }
 
     func destroy() {
-        state.withLock { $0.alive = false }
+        state.withLock { st in st.alive = false; st.hasWindow = false; st.appLoopPending = false }
         bs_win_run_main_sync {
             autoreleasepool {
                 self.invalidatePostFlipTimers()
@@ -1617,8 +1650,11 @@ private final class WindowBox: @unchecked Sendable {
                 self.window = nil
             }
             bs_win_flush_windowserver()
-            while NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) != nil {}
-            if self.ownsAppLoop { self.ownsAppLoop = false; bs_win_post_app_stop() }
+            let hasLiveWindow = NSApp.windows.contains { $0.isVisible && $0.contentView != nil }
+            if !hasLiveWindow {
+                while NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) != nil {}
+            }
+            if self.ownsAppLoop && !hasLiveWindow { self.ownsAppLoop = false; bs_win_post_app_stop() }
         }
         if let gp = gamepad { bs_gamepad_destroy(gp); gamepad = nil }
         if let rm = rawMouse { bs_raw_mouse_destroy(rm); rawMouse = nil }
@@ -1636,20 +1672,16 @@ private func boxFrom(_ ptr: OpaquePointer?) -> WindowBox? {
 
 @_cdecl("bs_window_create")
 public func bs_window_create(_ info: UnsafePointer<bs_window_create_info_t>?) -> OpaquePointer? {
-    autoreleasepool {
-        let frame = computeInitialFrame(
-            width: info?.pointee.width ?? 0,
-            height: info?.pointee.height ?? 0,
-            targetDisplay: info?.pointee.target_display ?? 0
-        )
-        let box = WindowBox(info: info)
-        box.setupOnCurrentThread(
-            frame: frame,
-            title: cStringFrom(info?.pointee.title, fallback: "Blacksmith \(BS_VER_STRING)"),
-            disableRawMouse: (info?.pointee.disable_raw_mouse ?? 0) != 0
-        )
-        return OpaquePointer(Unmanaged.passRetained(box).toOpaque())
-    }
+    guard let box = WindowBox(info: info) else { return nil }
+    let w = info?.pointee.width ?? 0
+    let h = info?.pointee.height ?? 0
+    let disp = info?.pointee.target_display ?? 0
+    let title = cStringFrom(info?.pointee.title, fallback: "Blacksmith \(BS_VER_STRING)")
+    let noRaw = (info?.pointee.disable_raw_mouse ?? 0) != 0
+    var ok = false
+    bs_win_run_main_sync { ok = box.setupOnMain(width: w, height: h, targetDisplay: disp, title: title, disableRawMouse: noRaw) }
+    guard ok else { return nil }
+    return OpaquePointer(Unmanaged.passRetained(box).toOpaque())
 }
 
 @_cdecl("bs_window_destroy")
@@ -1679,94 +1711,61 @@ public func bs_window_get_cursor_debug_state(_ win: OpaquePointer?, _ out: Unsaf
 @_cdecl("bs_window_bind_display_metrics")
 public func bs_window_bind_display_metrics(_ win: OpaquePointer?, _ metrics: UnsafeMutablePointer<bs_display_metrics_t>?) { if let box = boxFrom(win), let metrics { box.bindDisplayMetrics(metrics) } }
 @_cdecl("bs_window_get_metal_layer")
-public func bs_window_get_metal_layer(_ win: OpaquePointer?) -> UnsafeMutableRawPointer? { boxFrom(win)?.metalLayer.map { Unmanaged.passUnretained($0).toOpaque() } }
+public func bs_window_get_metal_layer(_ win: OpaquePointer?) -> UnsafeMutableRawPointer? { boxFrom(win)?.metalLayerPointer() }
 @_cdecl("bs_window_present_iosurface")
 public func bs_window_present_iosurface(_ win: OpaquePointer?, _ iosurfaceRef: UnsafeMutableRawPointer?, _ w: UInt32, _ h: UInt32, _ isEdr: UInt32) { boxFrom(win)?.presentIosurface(iosurfaceRef, w: w, h: h, isEdr: isEdr) }
 @_cdecl("bs_window_set_hotkey_cb")
-public func bs_window_set_hotkey_cb(_ win: OpaquePointer?, _ cb: bs_window_hotkey_cb_t?, _ ctx: UnsafeMutableRawPointer?) { boxFrom(win)?.state.withLockUnchecked { $0.onHotkey = cb; $0.hotkeyCtx = ctx } }
+public func bs_window_set_hotkey_cb(_ win: OpaquePointer?, _ cb: bs_window_hotkey_cb_t?, _ ctx: UnsafeMutableRawPointer?) { boxFrom(win)?.state.withLock { $0.onHotkey = cb; $0.hotkeyCtx = ctx } }
 @_cdecl("bs_window_set_hotkeys")
-public func bs_window_set_hotkeys(_ win: OpaquePointer?, _ table: UnsafePointer<bs_window_hotkey_table_t>?) { boxFrom(win)?.state.withLockUnchecked { bs_win_hotkeys_copy_validated(&$0.hotkeys, table) } }
+public func bs_window_set_hotkeys(_ win: OpaquePointer?, _ table: UnsafePointer<bs_window_hotkey_table_t>?) { boxFrom(win)?.state.withLock { bs_win_hotkeys_copy_validated(&$0.hotkeys, table) } }
 @_cdecl("bs_window_get_hotkeys")
 public func bs_window_get_hotkeys(_ win: OpaquePointer?, _ out: UnsafeMutablePointer<bs_window_hotkey_table_t>?) {
     guard let out else { return }
-    if let box = boxFrom(win) { out.pointee = box.state.withLockUnchecked { $0.hotkeys } } else { bs_win_hotkeys_init_defaults(out) }
+    if let box = boxFrom(win) { out.pointee = box.state.withLock { $0.hotkeys } } else { bs_win_hotkeys_init_defaults(out) }
 }
 
 @_cdecl("bs_window_overlay_create")
-public func bs_window_overlay_create(_ w: OpaquePointer?, _ d: UnsafePointer<bs_overlay_desc_t>?) -> bs_overlay_id_t {
-    boxFrom(w)?.overlayHost.map { bs_win_ovl_slot_create($0, d) } ?? 0
-}
-
+public func bs_window_overlay_create(_ w: OpaquePointer?, _ d: UnsafePointer<bs_overlay_desc_t>?) -> bs_overlay_id_t { boxFrom(w)?.overlayHost.map { bs_win_ovl_slot_create($0, d) } ?? 0 }
 @_cdecl("bs_window_overlay_destroy")
-public func bs_window_overlay_destroy(_ w: OpaquePointer?, _ id: bs_overlay_id_t) {
-    if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_destroy(ovl, id) }
-}
-
+public func bs_window_overlay_destroy(_ w: OpaquePointer?, _ id: bs_overlay_id_t) { if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_destroy(ovl, id) } }
 @_cdecl("bs_window_overlay_get_metal_layer")
-public func bs_window_overlay_get_metal_layer(_ w: OpaquePointer?, _ id: bs_overlay_id_t) -> UnsafeMutableRawPointer? {
-    boxFrom(w)?.overlayHost.flatMap { bs_win_ovl_slot_get_metal_layer($0, id) }
-}
-
+public func bs_window_overlay_get_metal_layer(_ w: OpaquePointer?, _ id: bs_overlay_id_t) -> UnsafeMutableRawPointer? { boxFrom(w)?.overlayHost.flatMap { bs_win_ovl_slot_get_metal_layer($0, id) } }
 @_cdecl("bs_window_overlay_present_iosurface")
-public func bs_window_overlay_present_iosurface(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ s: UnsafeMutableRawPointer?, _ tw: UInt32, _ th: UInt32) -> Int32 {
-    boxFrom(w)?.overlayHost.map { bs_win_ovl_slot_present_iosurface($0, id, s, tw, th) } ?? BS_WINDOW_ERR_INVALID.rawValue
-}
-
+public func bs_window_overlay_present_iosurface(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ s: UnsafeMutableRawPointer?, _ tw: UInt32, _ th: UInt32) -> Int32 { boxFrom(w)?.overlayHost.map { bs_win_ovl_slot_present_iosurface($0, id, s, tw, th) } ?? BS_WINDOW_ERR_INVALID.rawValue }
 @_cdecl("bs_window_overlay_update_hud")
-public func bs_window_overlay_update_hud(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ sn: UnsafePointer<bs_window_hud_snapshot_t>?) -> Int32 {
-    boxFrom(w)?.overlayHost.map { bs_win_ovl_slot_update_hud($0, id, sn) } ?? BS_WINDOW_ERR_INVALID.rawValue
-}
-
+public func bs_window_overlay_update_hud(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ sn: UnsafePointer<bs_window_hud_snapshot_t>?) -> Int32 { boxFrom(w)?.overlayHost.map { bs_win_ovl_slot_update_hud($0, id, sn) } ?? BS_WINDOW_ERR_INVALID.rawValue }
 @_cdecl("bs_window_overlay_set_visible")
-public func bs_window_overlay_set_visible(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ vis: UInt32) {
-    if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_visible(ovl, id, vis) }
-}
-
+public func bs_window_overlay_set_visible(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ vis: UInt32) { if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_visible(ovl, id, vis) } }
 @_cdecl("bs_window_overlay_set_anchor")
-public func bs_window_overlay_set_anchor(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ a: UInt32) {
-    if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_anchor(ovl, id, a) }
-}
-
+public func bs_window_overlay_set_anchor(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ a: UInt32) { if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_anchor(ovl, id, a) } }
 @_cdecl("bs_window_overlay_set_custom_rect")
-public func bs_window_overlay_set_custom_rect(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ x: Float, _ y: Float, _ rw: Float, _ rh: Float) {
-    if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_custom_rect(ovl, id, x, y, rw, rh) }
-}
-
+public func bs_window_overlay_set_custom_rect(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ x: Float, _ y: Float, _ rw: Float, _ rh: Float) { if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_custom_rect(ovl, id, x, y, rw, rh) } }
 @_cdecl("bs_window_overlay_set_opacity")
-public func bs_window_overlay_set_opacity(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ op: Float) {
-    if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_opacity(ovl, id, op) }
-}
-
+public func bs_window_overlay_set_opacity(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ op: Float) { if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_opacity(ovl, id, op) } }
 @_cdecl("bs_window_overlay_set_interactive")
-public func bs_window_overlay_set_interactive(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ i: UInt32) {
-    if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_interactive(ovl, id, i) }
-}
-
+public func bs_window_overlay_set_interactive(_ w: OpaquePointer?, _ id: bs_overlay_id_t, _ i: UInt32) { if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_slot_set_interactive(ovl, id, i) } }
 @_cdecl("bs_window_overlay_any_interactive")
-public func bs_window_overlay_any_interactive(_ w: OpaquePointer?) -> UInt32 {
-    boxFrom(w)?.overlayHost.map { bs_win_ovl_any_interactive($0) } ?? 0
-}
-
+public func bs_window_overlay_any_interactive(_ w: OpaquePointer?) -> UInt32 { boxFrom(w)?.overlayHost.map { bs_win_ovl_any_interactive($0) } ?? 0 }
 @_cdecl("bs_window_get_picture_rect")
-public func bs_window_get_picture_rect(_ w: OpaquePointer?, _ r: UnsafeMutablePointer<bs_window_rect_t>?) {
-    if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_get_picture_rect(ovl, r) }
-    else if let r { bs_mem_zero(nil, r, UInt64(MemoryLayout<bs_window_rect_t>.size)) }
-}
+public func bs_window_get_picture_rect(_ w: OpaquePointer?, _ r: UnsafeMutablePointer<bs_window_rect_t>?) { if let ovl = boxFrom(w)?.overlayHost { bs_win_ovl_get_picture_rect(ovl, r) } else if let r { bs_mem_zero(nil, r, UInt64(MemoryLayout<bs_window_rect_t>.size)) } }
 
 @_cdecl("bs_window_notify_present")
 public func bs_window_notify_present(_ win: OpaquePointer?, _ flipCount: UInt64) { boxFrom(win)?.notifyPresent(flipCount: flipCount) }
-
 @_cdecl("bs_window_set_fullscreen")
 public func bs_window_set_fullscreen(_ win: OpaquePointer?, _ enable: UInt32) { boxFrom(win)?.setFullscreen(enable != 0) }
 @_cdecl("bs_window_set_title")
 public func bs_window_set_title(_ win: OpaquePointer?, _ title: UnsafePointer<CChar>?) { if let t = title, t[0] != 0 { boxFrom(win)?.setBaseTitle(String(cString: t)) } }
-
 @_cdecl("bs_window_ensure_app_loop")
 public func bs_window_ensure_app_loop(_ win: OpaquePointer?) { boxFrom(win)?.ensureAppLoop() }
-
 @_cdecl("bs_window_run_loop")
 public func bs_window_run_loop(_ win: OpaquePointer?) {
-    autoreleasepool { NSApp.run(); boxFrom(win)?.invalidatePostFlipTimers() }
+    autoreleasepool {
+        weak let weakBox = boxFrom(win)
+        let prevOwns = weakBox?.ownsAppLoop ?? false
+        weakBox?.ownsAppLoop = true
+        NSApp.run()
+        if let b = weakBox { b.ownsAppLoop = prevOwns; b.invalidatePostFlipTimers() }
+    }
 }
 
 @_cdecl("bs_window_post_quit")

@@ -17,10 +17,10 @@ import GameController
 private final class BsLocked: @unchecked Sendable {
     private var value: GamepadLockedState
     private let lk: UnsafeMutablePointer<bs_lock_t>
-    init(initialState: GamepadLockedState) {
+    init?(initialState: GamepadLockedState) {
+        guard let raw = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size)) else { return nil }
         value = initialState
-        lk = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size))!
-            .assumingMemoryBound(to: bs_lock_t.self)
+        lk = raw.assumingMemoryBound(to: bs_lock_t.self)
     }
     deinit { bs_mem_host_free(nil, lk) }
     func withLock<R>(_ body: (inout GamepadLockedState) -> R) -> R {
@@ -96,13 +96,20 @@ private final class GamepadLockedState {
 }
 
 private func floatToS16(_ v: Float) -> Int16 {
+    guard v.isFinite else { return 0 }
     let clamped = min(max(v, -1.0), 1.0)
     return Int16(clamped * 32767.0)
 }
 
 private func floatToU16(_ v: Float) -> UInt16 {
+    guard v.isFinite else { return 0 }
     let clamped = min(max(v, 0.0), 1.0)
     return UInt16(clamped * 65535.0)
+}
+
+private func clampUnit(_ v: Float) -> Float {
+    guard v.isFinite else { return 0.0 }
+    return min(max(v, 0.0), 1.0)
 }
 
 private func readButtonMask(_ eg: GCExtendedGamepad) -> UInt32 {
@@ -151,14 +158,16 @@ private final class GamepadEngine: @unchecked Sendable {
     private let onEvent: bs_gamepad_event_cb_t?
     private let ctx: UnsafeMutableRawPointer?
     private let queue: DispatchQueue
-    private let state = BsLocked(initialState: GamepadLockedState())
+    private let state: BsLocked
     private var connectObs: NSObjectProtocol?
     private var disconnectObs: NSObjectProtocol?
 
-    init(onEvent: bs_gamepad_event_cb_t?, ctx: UnsafeMutableRawPointer?) {
+    init?(onEvent: bs_gamepad_event_cb_t?, ctx: UnsafeMutableRawPointer?) {
+        guard let locked = BsLocked(initialState: GamepadLockedState()) else { return nil }
         self.onEvent = onEvent
         self.ctx = ctx
         self.queue = DispatchQueue(label: "com.blacksmith.gamepad", qos: .userInteractive)
+        self.state = locked
     }
 
     func start() {
@@ -176,30 +185,37 @@ private final class GamepadEngine: @unchecked Sendable {
                     self?.detachController(ctrl)
                 }
             }
-            for ctrl in GCController.controllers() {
-                attachController(ctrl)
+            let existing = GCController.controllers()
+            if !existing.isEmpty {
+                queue.async { [weak self] in
+                    guard let self else { return }
+                    for ctrl in existing { self.attachController(ctrl) }
+                }
             }
         }
     }
 
     func shutdown() {
-        state.withLock { $0.alive = false }
+        let tornDown: ([GCController], [CHHapticEngine]) = state.withLock { st in
+            st.alive = false
+            var ctrls: [GCController] = []
+            var engines: [CHHapticEngine] = []
+            for i in 0..<kGamepadMaxPlayers {
+                let slot = st.slot(i)
+                if let c = slot.ctrl { ctrls.append(c); slot.ctrl = nil }
+                if let e = slot.hapticEngine { engines.append(e); slot.hapticEngine = nil }
+            }
+            return (ctrls, engines)
+        }
         autoreleasepool {
             let nc = NotificationCenter.default
             if let obs = connectObs    { nc.removeObserver(obs); connectObs = nil }
             if let obs = disconnectObs { nc.removeObserver(obs); disconnectObs = nil }
-            state.withLock { st in
-                for i in 0..<kGamepadMaxPlayers {
-                    let slot = st.slot(i)
-                    if let c = slot.ctrl {
-                        c.extendedGamepad?.valueChangedHandler = nil
-                        c.handlerQueue = DispatchQueue.main
-                    }
-                    slot.hapticEngine?.stop(completionHandler: nil)
-                    slot.hapticEngine = nil
-                    slot.ctrl = nil
-                }
+            for c in tornDown.0 {
+                c.extendedGamepad?.valueChangedHandler = nil
+                c.handlerQueue = DispatchQueue.main
             }
+            for e in tornDown.1 { e.stop(completionHandler: nil) }
         }
         queue.sync {}
     }
@@ -213,16 +229,31 @@ private final class GamepadEngine: @unchecked Sendable {
 
     func setRumble(playerIndex: UInt32, lowFreq: Float, highFreq: Float, durationMs: UInt32) -> Int32 {
         guard playerIndex < UInt32(kGamepadMaxPlayers) else { return BS_WINDOW_ERR_INVALID.rawValue }
-        let lo = min(max(lowFreq, 0.0), 1.0)
-        let hi = min(max(highFreq, 0.0), 1.0)
+        let lo = clampUnit(lowFreq)
+        let hi = clampUnit(highFreq)
         return autoreleasepool {
-            let eng: CHHapticEngine? = state.withLock { st in
+            let snap: (GCController, CHHapticEngine?)? = state.withLock { st in
+                guard st.alive else { return nil }
                 let slot = st.slot(Int(playerIndex))
-                guard let ctrl = slot.ctrl, let haptics = ctrl.haptics else { return nil }
-                if let existing = slot.hapticEngine { return existing }
-                let created = haptics.createEngine(withLocality: .default)
-                slot.hapticEngine = created
-                return created
+                guard let ctrl = slot.ctrl else { return nil }
+                return (ctrl, slot.hapticEngine)
+            }
+            guard let (ctrl, existing) = snap else { return BS_WINDOW_ERR_INVALID.rawValue }
+            let eng: CHHapticEngine?
+            if let existing {
+                eng = existing
+            } else if let created = ctrl.haptics?.createEngine(withLocality: .default) {
+                let installed: CHHapticEngine? = state.withLock { st in
+                    let slot = st.slot(Int(playerIndex))
+                    guard st.alive, slot.ctrl === ctrl else { return nil }
+                    if let winner = slot.hapticEngine { return winner }
+                    slot.hapticEngine = created
+                    return created
+                }
+                if installed !== created { created.stop(completionHandler: nil) }
+                eng = installed
+            } else {
+                eng = nil
             }
             guard let eng else { return BS_WINDOW_ERR_INVALID.rawValue }
             let intensity = max(lo, hi)
@@ -312,13 +343,11 @@ private final class GamepadEngine: @unchecked Sendable {
     }
 
     private func detachController(_ ctrl: GCController) {
-        let detached: (Int, GamepadSnapshot, Bool)? = state.withLock { st in
+        let detached: (Int, GamepadSnapshot, Bool, CHHapticEngine?)? = state.withLock { st in
             for i in 0..<kGamepadMaxPlayers {
                 let slot = st.slot(i)
                 guard slot.ctrl === ctrl else { continue }
-                ctrl.extendedGamepad?.valueChangedHandler = nil
-                ctrl.handlerQueue = DispatchQueue.main
-                slot.hapticEngine?.stop(completionHandler: nil)
+                let eng = slot.hapticEngine
                 slot.hapticEngine = nil
                 slot.ctrl = nil
                 let nextSeq = slot.snapshot.seq &+ 1
@@ -326,11 +355,15 @@ private final class GamepadEngine: @unchecked Sendable {
                 cleared.playerIndex = UInt32(i)
                 cleared.seq = nextSeq
                 slot.snapshot = cleared
-                return (i, cleared, st.alive)
+                return (i, cleared, st.alive, eng)
             }
             return nil
         }
-        if let (slot, snap, alive) = detached, alive {
+        guard let (slot, snap, alive, eng) = detached else { return }
+        ctrl.extendedGamepad?.valueChangedHandler = nil
+        ctrl.handlerQueue = DispatchQueue.main
+        eng?.stop(completionHandler: nil)
+        if alive {
             dispatchCallback(eventType: BS_GAMEPAD_EVENT_DISCONNECTED.rawValue, playerIndex: UInt32(slot), snap: snap)
         }
     }
@@ -338,10 +371,10 @@ private final class GamepadEngine: @unchecked Sendable {
 
 @_cdecl("bs_gamepad_create")
 public func bs_gamepad_create(_ deps: UnsafePointer<bs_gamepad_deps_t>?) -> OpaquePointer? {
-    let engine = GamepadEngine(
+    guard let engine = GamepadEngine(
         onEvent: deps?.pointee.on_event,
         ctx: deps?.pointee.ctx
-    )
+    ) else { return nil }
     engine.start()
     return OpaquePointer(Unmanaged.passRetained(engine).toOpaque())
 }

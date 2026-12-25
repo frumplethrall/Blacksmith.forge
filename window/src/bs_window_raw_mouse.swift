@@ -8,7 +8,6 @@
  * ZERO mutable globals (Gate A6a). ZERO raw libc memory primitives (Gate A21).
  */
 import BsWindowC
-import Darwin
 import Dispatch
 import Foundation
 import GameController
@@ -16,10 +15,10 @@ import GameController
 private final class BsLocked: @unchecked Sendable {
     private var value: RawMouseSharedState
     private let lk: UnsafeMutablePointer<bs_lock_t>
-    init(initialState: RawMouseSharedState) {
+    init?(initialState: RawMouseSharedState) {
+        guard let raw = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size)) else { return nil }
         value = initialState
-        lk = bs_mem_host_calloc(nil, 1, UInt64(MemoryLayout<bs_lock_t>.size))!
-            .assumingMemoryBound(to: bs_lock_t.self)
+        lk = raw.assumingMemoryBound(to: bs_lock_t.self)
     }
     deinit { bs_mem_host_free(nil, lk) }
     func withLock<R>(_ body: (inout RawMouseSharedState) -> R) -> R {
@@ -40,52 +39,29 @@ private struct RawMouseSharedState {
 }
 
 private struct FixedMouseSlots {
-    private var s0: GCMouse?;  private var s1: GCMouse?;  private var s2: GCMouse?;  private var s3: GCMouse?
-    private var s4: GCMouse?;  private var s5: GCMouse?;  private var s6: GCMouse?;  private var s7: GCMouse?
-    private var s8: GCMouse?;  private var s9: GCMouse?;  private var s10: GCMouse?; private var s11: GCMouse?
-    private var s12: GCMouse?; private var s13: GCMouse?; private var s14: GCMouse?; private var s15: GCMouse?
+    private var slots: [GCMouse?] = Array(repeating: nil, count: kRawMouseMaxDevices)
     private(set) var count: Int = 0
-
-    private func get(_ idx: Int) -> GCMouse? {
-        switch idx {
-        case 0: return s0;   case 1: return s1;   case 2: return s2;   case 3: return s3
-        case 4: return s4;   case 5: return s5;   case 6: return s6;   case 7: return s7
-        case 8: return s8;   case 9: return s9;   case 10: return s10; case 11: return s11
-        case 12: return s12; case 13: return s13; case 14: return s14; case 15: return s15
-        default: return nil
-        }
-    }
-
-    private mutating func set(_ idx: Int, _ val: GCMouse?) {
-        switch idx {
-        case 0: s0 = val;   case 1: s1 = val;   case 2: s2 = val;   case 3: s3 = val
-        case 4: s4 = val;   case 5: s5 = val;   case 6: s6 = val;   case 7: s7 = val
-        case 8: s8 = val;   case 9: s9 = val;   case 10: s10 = val; case 11: s11 = val
-        case 12: s12 = val; case 13: s13 = val; case 14: s14 = val; case 15: s15 = val
-        default: break
-        }
-    }
 
     func contains(_ mouse: GCMouse) -> Bool {
         for i in 0..<count {
-            if get(i) === mouse { return true }
+            if slots[i] === mouse { return true }
         }
         return false
     }
 
     mutating func append(_ mouse: GCMouse) -> Bool {
         guard count < kRawMouseMaxDevices, !contains(mouse) else { return false }
-        set(count, mouse)
+        slots[count] = mouse
         count += 1
         return true
     }
 
     mutating func remove(_ mouse: GCMouse) {
         for i in 0..<count {
-            if get(i) === mouse {
+            if slots[i] === mouse {
                 let last = count - 1
-                set(i, get(last))
-                set(last, nil)
+                slots[i] = slots[last]
+                slots[last] = nil
                 count = last
                 return
             }
@@ -94,8 +70,8 @@ private struct FixedMouseSlots {
 
     mutating func drain(_ body: (GCMouse) -> Void) {
         for i in 0..<count {
-            if let m = get(i) { body(m) }
-            set(i, nil)
+            if let m = slots[i] { body(m) }
+            slots[i] = nil
         }
         count = 0
     }
@@ -106,7 +82,7 @@ private final class RawMouseEngine: @unchecked Sendable {
     private let onOverlayHotkey: bs_raw_mouse_overlay_hotkey_cb_t?
     private let ctx: UnsafeMutableRawPointer?
     private let queue: DispatchQueue
-    private let shared = BsLocked(initialState: RawMouseSharedState())
+    private let shared: BsLocked
 
     // Queue-confined state (accessed strictly on `queue`)
     private var connectObs: NSObjectProtocol?
@@ -118,15 +94,17 @@ private final class RawMouseEngine: @unchecked Sendable {
     private var fracDx: Double = 0.0
     private var fracDy: Double = 0.0
 
-    init(
+    init?(
         onDelta: bs_raw_mouse_delta_cb_t,
         onOverlayHotkey: bs_raw_mouse_overlay_hotkey_cb_t?,
         ctx: UnsafeMutableRawPointer?
     ) {
+        guard let locked = BsLocked(initialState: RawMouseSharedState()) else { return nil }
         self.onDelta = onDelta
         self.onOverlayHotkey = onOverlayHotkey
         self.ctx = ctx
         self.queue = DispatchQueue(label: "com.blacksmith.raw_mouse", qos: .userInteractive)
+        self.shared = locked
     }
 
     func setCapture(_ active: Bool) {
@@ -192,12 +170,15 @@ private final class RawMouseEngine: @unchecked Sendable {
             return
         }
         // GCMouseInput uses Cartesian Y-up (+dy = up); Win32 RAWMOUSE.lLastY is Y-down.
+        guard dx.isFinite && dy.isFinite else { return }
         fracDx += Double(dx)
         fracDy += Double(-dy)
-        let ix = Int32(fracDx)
-        let iy = Int32(fracDy)
-        fracDx -= Double(ix)
-        fracDy -= Double(iy)
+        let cx = min(max(fracDx, Double(Int32.min)), Double(Int32.max))
+        let cy = min(max(fracDy, Double(Int32.min)), Double(Int32.max))
+        let ix = Int32(cx)
+        let iy = Int32(cy)
+        fracDx = cx - Double(ix)
+        fracDy = cy - Double(iy)
         if ix != 0 || iy != 0 {
             shared.withLock { $0.packetsEmitted &+= 1 }
             onDelta(ctx, ix, iy)
@@ -328,11 +309,11 @@ private final class RawMouseEngine: @unchecked Sendable {
 @_cdecl("bs_raw_mouse_create")
 public func bs_raw_mouse_create(_ deps: UnsafePointer<bs_raw_mouse_deps_t>?) -> OpaquePointer? {
     guard let deps, let onDelta = deps.pointee.on_delta else { return nil }
-    let engine = RawMouseEngine(
+    guard let engine = RawMouseEngine(
         onDelta: onDelta,
         onOverlayHotkey: deps.pointee.on_overlay_hotkey,
         ctx: deps.pointee.ctx
-    )
+    ) else { return nil }
     return OpaquePointer(Unmanaged.passRetained(engine).toOpaque())
 }
 
