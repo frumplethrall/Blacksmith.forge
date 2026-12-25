@@ -266,6 +266,49 @@ _Static_assert(sizeof(bs_ingress_gdi_title_t) == 264u, "bs_ingress_gdi_title_t A
 _Static_assert(sizeof(bs_ingress_gdi_frame_t) == 24u, "bs_ingress_gdi_frame_t ABI size");
 _Static_assert(sizeof(bs_ingress_gdi_destroy_t) == 8u, "bs_ingress_gdi_destroy_t ABI size");
 
+#define BS_INGRESS_OVERLAY_KIND_CPU_BGRA 3u
+
+typedef struct bs_ingress_overlay_create {
+    uint32_t kind;
+    uint32_t anchor;
+    int32_t  z_order;
+    uint32_t width;
+    uint32_t height;
+    uint32_t interactive;
+    uint64_t name_ptr;
+    uint32_t out_overlay_id;
+    uint32_t reserved;
+} bs_ingress_overlay_create_t;
+
+typedef struct bs_ingress_overlay_flag {
+    uint32_t overlay_id;
+    uint32_t flag;
+} bs_ingress_overlay_flag_t;
+
+typedef struct bs_ingress_overlay_upload_bgra {
+    uint32_t overlay_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t src_pitch;
+    uint32_t bottom_up;
+    uint32_t reserved;
+    uint64_t pixels_ptr;
+} bs_ingress_overlay_upload_bgra_t;
+
+typedef struct bs_ingress_overlay_rect {
+    uint32_t overlay_id;
+    uint32_t reserved;
+    float    x;
+    float    y;
+    float    w;
+    float    h;
+} bs_ingress_overlay_rect_t;
+
+_Static_assert(sizeof(bs_ingress_overlay_create_t) == 40u, "bs_ingress_overlay_create_t ABI size");
+_Static_assert(sizeof(bs_ingress_overlay_flag_t) == 8u, "bs_ingress_overlay_flag_t ABI size");
+_Static_assert(sizeof(bs_ingress_overlay_upload_bgra_t) == 32u, "bs_ingress_overlay_upload_bgra_t ABI size");
+_Static_assert(sizeof(bs_ingress_overlay_rect_t) == 24u, "bs_ingress_overlay_rect_t ABI size");
+
 typedef struct bs_ingress_uma_info {
     uint64_t out_base_ptr;
     uint32_t out_byte_size;

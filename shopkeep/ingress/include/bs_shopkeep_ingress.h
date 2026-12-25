@@ -141,18 +141,6 @@ typedef struct bs_ingress_postfx_stats {
     uint64_t out_stats_ptr;     /* bs_polish_pfx_stats_t* */
 } bs_ingress_postfx_stats_t;
 
-typedef struct bs_ingress_overlay_create {
-    uint32_t kind;              /* enum bs_overlay_kind */
-    uint32_t anchor;            /* enum bs_overlay_anchor */
-    int32_t  z_order;
-    uint32_t width;
-    uint32_t height;
-    uint32_t interactive;
-    uint64_t name_ptr;          /* Optional const char* */
-    uint32_t out_overlay_id;
-    uint32_t reserved;
-} bs_ingress_overlay_create_t;
-
 typedef struct bs_ingress_overlay_present_iosurf {
     uint32_t overlay_id;
     uint32_t width;
@@ -160,32 +148,6 @@ typedef struct bs_ingress_overlay_present_iosurf {
     uint32_t reserved;
     uint64_t iosurface_ref;     /* IOSurfaceRef */
 } bs_ingress_overlay_present_iosurf_t;
-
-#define BS_INGRESS_OVERLAY_KIND_CPU_BGRA 3u
-
-typedef struct bs_ingress_overlay_flag {
-    uint32_t overlay_id;
-    uint32_t flag;              /* interactive or visible (0/1) */
-} bs_ingress_overlay_flag_t;
-
-typedef struct bs_ingress_overlay_upload_bgra {
-    uint32_t overlay_id;
-    uint32_t width;
-    uint32_t height;
-    uint32_t src_pitch;
-    uint32_t bottom_up;
-    uint32_t reserved;
-    uint64_t pixels_ptr;        /* const void* BGRA8 */
-} bs_ingress_overlay_upload_bgra_t;
-
-typedef struct bs_ingress_overlay_rect {
-    uint32_t overlay_id;
-    uint32_t reserved;
-    float    x;
-    float    y;
-    float    w;
-    float    h;
-} bs_ingress_overlay_rect_t;
 
 typedef void (*bs_ingress_cmd_wake_cb_t)(void *user_ctx);
 
