@@ -47,8 +47,9 @@ enum bs_forge_event_kind {
     BS_FORGE_EVENT_GPU_FAULT = 3u, /* Payload: uint32_t fault_code */
     BS_FORGE_EVENT_SHUTDOWN  = 4u, /* Payload: none */
     BS_FORGE_EVENT_GAMEPAD   = 5u, /* Payload: bs_gamepad_event_t */
-    BS_FORGE_EVENT_HOTKEY    = 6u, /* Payload: uint32_t hotkey_id (enum bs_window_hotkey_id) */
-    BS_FORGE_EVENT_USER_BASE = 0x1000u,
+    BS_FORGE_EVENT_HOTKEY        = 6u, /* Payload: uint32_t hotkey_id (enum bs_window_hotkey_id) */
+    BS_FORGE_EVENT_PATRON_HOTKEY = 7u, /* Payload: bs_patron_hotkey_event_t */
+    BS_FORGE_EVENT_USER_BASE     = 0x1000u,
 };
 
 /* Unified drag-and-drop capability domains (Casts, Polishes, Drivers, Features). */
