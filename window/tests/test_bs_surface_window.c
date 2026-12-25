@@ -11,6 +11,7 @@
  *   T4: Multi-instance isolation & closing one window fires CLOSE callback
  *       without affecting the sibling window
  */
+#include "bs_window.h"
 #include "bs_window_surface.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -291,6 +292,38 @@ int main(void) {
         } else {
             printf("[PASS] T6_KIND3C_APPLOOP_AND_COALESCE: app_loop dedup/cancel + coalesced bg present (cnt=%llu)\n",
                    (unsigned long long)pst.present_count);
+        }
+    }
+
+    /* T7: bs_window_set_app_icon_path validates paths and loads valid Windows .ico */
+    {
+        int rc_null = bs_window_set_app_icon_path(NULL);
+        int rc_miss = bs_window_set_app_icon_path("/tmp/bs_missing_dock_icon_xyz.ico");
+        const char *ico_p = "/tmp/bs_test_surface_dock_icon.ico";
+        const char *bad_p = "/tmp/bs_test_surface_dock_bad.ico";
+        /* Minimal valid 2x2 32bpp Windows .ico (6 + 16 + 40 + 16 XOR + 8 AND = 86 bytes) */
+        uint8_t ico[86];
+        bs_mem_zero(NULL, ico, sizeof(ico));
+        ico[2] = 1u; ico[4] = 1u;                                     /* ICONDIR: type=1, count=1 */
+        ico[6] = 2u; ico[7] = 2u; ico[10] = 1u; ico[12] = 32u;        /* 2x2, 1 plane, 32bpp */
+        ico[14] = 64u; ico[18] = 22u;                                 /* size=64, offset=22 */
+        ico[22] = 40u; ico[26] = 2u; ico[30] = 4u;                    /* BITMAPINFOHEADER: w=2, h=2*2 */
+        ico[34] = 1u; ico[36] = 32u;                                  /* planes=1, bitCount=32 */
+        for (size_t i = 0u; i < 16u; i++) ico[62u + i] = 0xFFu;       /* 2x2 opaque white BGRA */
+        FILE *fp = fopen(ico_p, "wb");
+        if (fp) { fwrite(ico, 1u, sizeof(ico), fp); fclose(fp); }
+        FILE *fb = fopen(bad_p, "wb");
+        if (fb) { fwrite("NOTANICO", 1u, 8u, fb); fclose(fb); }
+        int rc_ok  = bs_window_set_app_icon_path(ico_p);
+        int rc_bad = bs_window_set_app_icon_path(bad_p);
+        remove(ico_p);
+        remove(bad_p);
+        if (rc_null != -1 || rc_miss != -1 || rc_bad != -1 || rc_ok != 0) {
+            fprintf(stderr, "[FAIL] T7_APP_ICON: null=%d miss=%d bad=%d ok=%d\n",
+                    rc_null, rc_miss, rc_bad, rc_ok);
+            fails++;
+        } else {
+            printf("[PASS] T7_APP_ICON: bs_window_set_app_icon_path rejects invalid & loads .ico\n");
         }
     }
 
