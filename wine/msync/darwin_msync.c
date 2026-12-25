@@ -191,11 +191,13 @@ static int slot_try_complete_deferred_free_locked(darwin_msync_slot_t *s) {
 /* Caller holds s->lock. Returns 1 if deferred free is complete and caller must push `slot`. */
 static int slot_release_direct_waiter_locked(darwin_msync_slot_t *s) {
     if (s->direct_waiters > 0u) s->direct_waiters--;
+    if (s->direct_waiters == 0u && s->mw_waiters == 0u) s->pulse_credits = 0u;
     return slot_try_complete_deferred_free_locked(s);
 }
 
 static int slot_release_multi_waiter_locked(darwin_msync_slot_t *s) {
     if (s->mw_waiters > 0u) s->mw_waiters--;
+    if (s->direct_waiters == 0u && s->mw_waiters == 0u) s->pulse_credits = 0u;
     return slot_try_complete_deferred_free_locked(s);
 }
 
@@ -637,8 +639,8 @@ int darwin_msync_pulse_event(darwin_msync_t *ctx, uint32_t slot, int32_t *out_pr
         direct = s->direct_waiters;
         has_mw = (s->mw_head != 0u);
         if (direct > 0u || has_mw) {
-            if (manual) s->pulse_gen++;
-            else        s->pulse_credits = 1u;
+            s->pulse_gen++;
+            if (!manual) s->pulse_credits = 1u;
             target_seq = atomic_fetch_add_explicit(&s->wake_seq, 1u, memory_order_release) + 1u;
         }
     }
@@ -786,7 +788,7 @@ static int slot_is_signaled_locked(const darwin_msync_slot_t *s, uint32_t caller
             if ((s->flags & 1u) != 0u) {
                 return (s->pulse_gen != start_pgen) ? 1 : 0;
             }
-            return (s->pulse_credits > 0u) ? 1 : 0;
+            return (s->pulse_gen != start_pgen && s->pulse_credits > 0u) ? 1 : 0;
         case DMSYNC_TYPE_MUTEX:
             if (s->val == 0u) return (s->flags & 1u) ? 2 : 1;
             if (s->aux == caller_tid) {
@@ -1089,6 +1091,7 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
     uint32_t start_pgen[DMSYNC_MAX_WAIT_OBJS];
     uint32_t start_gen[DMSYNC_MAX_WAIT_OBJS];
     uint32_t alert_gen = 0u;
+    uint32_t alert_pgen = 0u;
 
     for (uint32_t i = 0u; i < count; i++) {
         if (!get_slot(ctx, slots[i])) return DMSYNC_INVALID;
@@ -1128,7 +1131,8 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
             mlock_release(&as->lock);
             return DMSYNC_INVALID;
         }
-        alert_gen = as->gen;
+        alert_gen  = as->gen;
+        alert_pgen = as->pulse_gen;
         mlock_release(&as->lock);
     }
 
@@ -1145,7 +1149,7 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
                 mlock_release(&as->lock);
                 return DMSYNC_INVALID;
             }
-            int al = (as->val != 0u);
+            int al = slot_is_signaled_locked(as, caller_tid, alert_pgen);
             mlock_release(&as->lock);
             if (al) return DMSYNC_ALERTED;
         }
@@ -1232,7 +1236,8 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
             if (!skip_sleep) {
                 darwin_msync_slot_t *as = &shm->slots[alert_slot];
                 mlock_acquire(&as->lock);
-                if (as->type == DMSYNC_TYPE_NONE || as->gen != alert_gen || as->val != 0u) {
+                if (as->type == DMSYNC_TYPE_NONE || as->gen != alert_gen ||
+                    slot_is_signaled_locked(as, caller_tid, alert_pgen)) {
                     skip_sleep = 1;
                 } else {
                     attach_node_locked(shm, as, alert_slot, w, n2);
