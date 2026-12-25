@@ -60,8 +60,7 @@ static void cli_derive_tool_dir(const char *argv0, char *out_dir, size_t cap) {
     (void)bs_os_getcwd(out_dir, cap);
 }
 
-static int cli_resolve_app_root(const char *tool_dir, char *build_out, size_t bcap,
-                                char *drv_out, size_t dcap) {
+static int cli_resolve_app_root(const char *tool_dir, char *build_out, size_t bcap) {
     if (!tool_dir || !tool_dir[0]) return 0;
     char ar_file[560];
     size_t tlen = strlen(tool_dir);
@@ -83,11 +82,6 @@ static int cli_resolve_app_root(const char *tool_dir, char *build_out, size_t bc
         if (bl < bcap) {
             (void)bs_mem_copy(NULL, build_out, bcap, buf, len);
             (void)bs_mem_copy(NULL, build_out + len, bcap - len, "/bin", 5u);
-        }
-        size_t dl = len + 9u;
-        if (dl < dcap) {
-            (void)bs_mem_copy(NULL, drv_out, dcap, buf, len);
-            (void)bs_mem_copy(NULL, drv_out + len, dcap - len, "/bin/drv", 9u);
         }
     }
     bs_mem_host_free(NULL, buf);
@@ -149,18 +143,16 @@ int main(int argc, char **argv) {
     }
     idx++;
 
-    char def_tool[512], ar_build[512], ar_drv[512];
+    char def_tool[512], ar_build[512];
     ar_build[0] = '\0';
-    ar_drv[0]   = '\0';
     if (!req.tool_dir || !req.tool_dir[0]) {
         cli_derive_tool_dir((argc > 0) ? argv[0] : "", def_tool, sizeof(def_tool));
         req.tool_dir = def_tool;
     }
     if (!req.build_dir || !req.build_dir[0]) {
-        if (cli_resolve_app_root(req.tool_dir, ar_build, sizeof(ar_build), ar_drv, sizeof(ar_drv))) {
+        if (cli_resolve_app_root(req.tool_dir, ar_build, sizeof(ar_build))) {
             req.strict_app_root = 1;
             if (ar_build[0]) req.build_dir = ar_build;
-            if ((!req.drv_dir || !req.drv_dir[0]) && ar_drv[0]) req.drv_dir = ar_drv;
         }
     }
 

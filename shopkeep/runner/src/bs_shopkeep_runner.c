@@ -108,6 +108,24 @@ static void pick_first_dir(char *out, size_t cap, const char *const *cands, uint
     }
 }
 
+static int drv_dir_has_blacksmith(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    char s1[512], s2[512], s3[512];
+    return (bs_runner_join(s1, sizeof(s1), dir, "aarch64-unix/wineblacksmith.so") == 0 &&
+            bs_runner_join(s2, sizeof(s2), dir, "aarch64-windows/wineblacksmith.drv") == 0 &&
+            bs_runner_join(s3, sizeof(s3), dir, "i386-windows/wineblacksmith.drv") == 0 &&
+            bs_os_path_exists(s1) && bs_os_path_exists(s2) && bs_os_path_exists(s3)) ? 1 : 0;
+}
+
+static void pick_first_drv_dir(char *out, size_t cap, const char *const *cands, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) {
+        if (drv_dir_has_blacksmith(cands[i])) {
+            bs_runner_str_copy(out, cap, cands[i]);
+            return;
+        }
+    }
+}
+
 static int runner_has_patron_cb(const bs_patron_manifest_t *m, const char *ep, void *ctx) {
     (void)m;
     (void)ep;
@@ -288,22 +306,22 @@ static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t 
     }
     bs_runner_canonicalize(p->build_dir, sizeof(p->build_dir));
 
-    if (req->drv_dir && req->drv_dir[0]) bs_runner_str_copy(p->drv_dir, sizeof(p->drv_dir), req->drv_dir);
-    else {
-        const char *env_drv = bs_os_getenv("BLACKSMITH_DRV_DIR");
-        const char *wine_dir = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_WINE);
-        char d1[512] = "", d2[512] = "", d3[512] = "", d4[512] = "";
-        if (wine_dir && wine_dir[0]) {
-            (void)bs_runner_join(d1, sizeof(d1), wine_dir, "drv");
-            (void)bs_runner_join(d2, sizeof(d2), wine_dir,
-                                 "BlacksmithWINE.app/Contents/SharedSupport/CrossOver/lib/wine");
-        }
-        if (p->build_dir[0]) {
-            (void)bs_runner_join(d3, sizeof(d3), p->build_dir, "drv");
-            (void)bs_runner_join(d4, sizeof(d4), p->build_dir, "../../vineyard/drv");
-        }
-        const char *dc[5] = { env_drv, d1, d2, d3, d4 };
-        pick_first_dir(p->drv_dir, sizeof(p->drv_dir), dc, 5u);
+    const char *env_drv = bs_os_getenv("BLACKSMITH_DRV_DIR");
+    const char *wine_dir = bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_WINE);
+    char d1[512] = "", d2[512] = "", d3[512] = "", d4[512] = "";
+    if (wine_dir && wine_dir[0]) {
+        (void)bs_runner_join(d1, sizeof(d1), wine_dir, "drv");
+        (void)bs_runner_join(d2, sizeof(d2), wine_dir,
+                             "BlacksmithWINE.app/Contents/SharedSupport/CrossOver/lib/wine");
+    }
+    if (p->build_dir[0]) {
+        (void)bs_runner_join(d3, sizeof(d3), p->build_dir, "drv");
+        (void)bs_runner_join(d4, sizeof(d4), p->build_dir, "../../vineyard/drv");
+    }
+    const char *dc[6] = { req->drv_dir, env_drv, d1, d2, d3, d4 };
+    pick_first_drv_dir(p->drv_dir, sizeof(p->drv_dir), dc, 6u);
+    if (!p->drv_dir[0] && req->drv_dir && req->drv_dir[0]) {
+        bs_runner_str_copy(p->drv_dir, sizeof(p->drv_dir), req->drv_dir);
     }
     bs_runner_canonicalize(p->drv_dir, sizeof(p->drv_dir));
 
@@ -357,12 +375,15 @@ static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t 
 
 static void detect_gfx_driver(bs_runner_paths_t *p) {
     bs_runner_str_copy(p->gfx_drv, sizeof(p->gfx_drv), "null");
-    if (!p->drv_dir[0]) return;
-    char s1[512], s2[512], s3[512];
-    if (bs_runner_join(s1, sizeof(s1), p->drv_dir, "aarch64-unix/wineblacksmith.so") == 0 &&
-        bs_runner_join(s2, sizeof(s2), p->drv_dir, "aarch64-windows/wineblacksmith.drv") == 0 &&
-        bs_runner_join(s3, sizeof(s3), p->drv_dir, "i386-windows/wineblacksmith.drv") == 0 &&
-        bs_os_path_exists(s1) && bs_os_path_exists(s2) && bs_os_path_exists(s3)) {
+    if (!drv_dir_has_blacksmith(p->drv_dir) && p->runner_root[0]) {
+        char rdrv[512];
+        if (bs_runner_join(rdrv, sizeof(rdrv), p->runner_root, "lib/wine") == 0 &&
+            drv_dir_has_blacksmith(rdrv)) {
+            bs_runner_str_copy(p->drv_dir, sizeof(p->drv_dir), rdrv);
+            bs_runner_canonicalize(p->drv_dir, sizeof(p->drv_dir));
+        }
+    }
+    if (drv_dir_has_blacksmith(p->drv_dir)) {
         bs_runner_str_copy(p->gfx_drv, sizeof(p->gfx_drv), "blacksmith");
     }
 }
@@ -491,7 +512,7 @@ static void prepare_run_log(const bs_runner_req_t *req, bs_runner_paths_t *p,
     char hdr[4096];
     int n = snprintf(hdr, sizeof(hdr),
                      "=== Blacksmith Shopkeep Runner ===\n"
-                     "verb=%s app_id=%s arch=%s shim=%d\n"
+                     "verb=%s app_id=%s arch=%s gfx=%s shim=%d\n"
                      "target=%s\n"
                      "loader=%s\n"
                      "dllpath_root=%s\n"
@@ -503,7 +524,7 @@ static void prepare_run_log(const bs_runner_req_t *req, bs_runner_paths_t *p,
                      "BLACKSMITH_TEMPER=%s\n"
                      "---\n",
                      vname, p->app_id, bs_shopkeep_pe_arch_str(pe ? pe->arch : BS_PE_ARCH_UNKNOWN),
-                     use_shim, tgt, p->exec_loader, p->dllpath_root,
+                     p->gfx_drv, use_shim, tgt, p->exec_loader, p->dllpath_root,
                      env_list_find(el, "WINEDLLPATH"),
                      env_list_find(el, "WINEDLLOVERRIDES"),
                      env_list_find(el, "BS_UNIXLIB_PATH"),
@@ -801,7 +822,6 @@ int bs_shopkeep_runner_exec(const bs_runner_req_t *req, bs_runner_result_t *out,
         return prc;
     }
 
-    detect_gfx_driver(paths);
     bs_pe_probe_info_t pe;
     (void)bs_mem_zero(NULL, &pe, sizeof(pe));
     bs_shelf_plan_t *plan = (bs_shelf_plan_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*plan));
@@ -825,6 +845,7 @@ int bs_shopkeep_runner_exec(const bs_runner_req_t *req, bs_runner_result_t *out,
     int rc = plan_launch_state(req, paths, &pe, pol, plan, out, err_buf, err_cap);
     if (rc == BS_RUNNER_OK) rc = resolve_runner_binaries(paths, plan, err_buf, err_cap);
     if (rc == BS_RUNNER_OK) {
+        detect_gfx_driver(paths);
         out->probed_arch  = pe.arch;
         out->dlss_active  = plan->dlss_active;
         out->dxvk_active  = plan->dxvk_active;
