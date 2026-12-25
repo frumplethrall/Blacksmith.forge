@@ -34,11 +34,11 @@ typedef struct vk_pipe_layout_obj {
     uint32_t app_destroyed;
 } vk_pipe_layout_obj_t;
 
-static void vk_send_rp_ctrl(VkDevice dev, uint32_t op, uint32_t id0,
-                            uint32_t aux0, uint32_t aux1, uint32_t aux2, uint32_t aux3,
-                            uint32_t total_bytes, const bs_vk_bulk_ref_t *ref) {
+static int vk_send_rp_ctrl(VkDevice dev, uint32_t op, uint32_t id0,
+                           uint32_t aux0, uint32_t aux1, uint32_t aux2, uint32_t aux3,
+                           uint32_t total_bytes, const bs_vk_bulk_ref_t *ref) {
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(dev);
-    if (!cli) return;
+    if (!cli) return BS_VK_CLI_ERR_INVALID;
     vk_rp_ctrl_pkt_t pkt;
     bs_mem_zero(NULL, &pkt, sizeof(pkt));
     pkt.op          = op;
@@ -49,7 +49,7 @@ static void vk_send_rp_ctrl(VkDevice dev, uint32_t op, uint32_t id0,
     pkt.aux3        = aux3;
     pkt.total_bytes = total_bytes;
     if (ref) pkt.data_ref = *ref;
-    (void)bs_vk_client_send_pkt(cli, VK_KIND_RP_CTRL, &pkt, (uint32_t)sizeof(pkt));
+    return bs_vk_client_send_pkt(cli, VK_KIND_RP_CTRL, &pkt, (uint32_t)sizeof(pkt));
 }
 
 static void vk_send_ds_ctrl(VkDevice dev, uint32_t op, uint32_t id0, uint32_t id1,
@@ -170,37 +170,41 @@ static void vk_rp_pack_sub_v2(vk_wire_rp_sub_t *sub, const VkSubpassDescription2
     }
 }
 
-void bs_vk_fe_rp_send_create(VkDevice dev, uint32_t rp_id, const bs_vk_fe_rp_desc_t *desc) {
-    if (!bs_vk_fe_dev_cli(dev) || rp_id == 0u || !desc) return;
-    uint32_t att_bytes = desc->att_cnt * (uint32_t)sizeof(vk_wire_rp_att_t);
-    uint32_t sub_bytes = desc->sub_cnt * (uint32_t)sizeof(vk_wire_rp_sub_t);
-    uint32_t dep_bytes = desc->dep_cnt * (uint32_t)sizeof(vk_wire_rp_dep_t);
-    uint32_t tot_bytes = (att_bytes + sub_bytes + dep_bytes + 15u) & ~15u;
+VkResult bs_vk_fe_rp_send_create(VkDevice dev, uint32_t rp_id, const bs_vk_fe_rp_desc_t *desc) {
+    if (!bs_vk_fe_dev_cli(dev) || rp_id == 0u || !desc) return VK_ERROR_INITIALIZATION_FAILED;
+    uint64_t att_b = (uint64_t)desc->att_cnt * sizeof(vk_wire_rp_att_t);
+    uint64_t sub_b = (uint64_t)desc->sub_cnt * sizeof(vk_wire_rp_sub_t);
+    uint64_t dep_b = (uint64_t)desc->dep_cnt * sizeof(vk_wire_rp_dep_t);
+    if (att_b > 0x7FFFFFFFull || sub_b > 0x7FFFFFFFull || dep_b > 0x7FFFFFFFull ||
+        att_b + sub_b + dep_b > 0xFFFFFFE0ull) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    uint32_t att_bytes = (uint32_t)att_b, sub_bytes = (uint32_t)sub_b, dep_bytes = (uint32_t)dep_b;
+    uint32_t tot_bytes = (uint32_t)((att_b + sub_b + dep_b + 15ull) & ~15ull);
     bs_vk_bulk_ref_t ref;
     bs_mem_zero(NULL, &ref, sizeof(ref));
     if (tot_bytes > 0u) {
         uint8_t *dst = (uint8_t *)bs_vk_fe_staging_alloc(dev, tot_bytes, 16u, 1ull, 4u, &ref);
-        if (dst) {
-            if (att_bytes > 0u && desc->atts) bs_mem_copy(NULL, dst, att_bytes, desc->atts, att_bytes);
-            if (sub_bytes > 0u && desc->subs) bs_mem_copy(NULL, dst + att_bytes, sub_bytes, desc->subs, sub_bytes);
-            if (dep_bytes > 0u && desc->deps) bs_mem_copy(NULL, dst + att_bytes + sub_bytes, dep_bytes, desc->deps, dep_bytes);
-        } else {
-            tot_bytes = 0u;
-        }
+        if (!dst) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (att_bytes > 0u && desc->atts) bs_mem_copy(NULL, dst, att_bytes, desc->atts, att_bytes);
+        if (sub_bytes > 0u && desc->subs) bs_mem_copy(NULL, dst + att_bytes, sub_bytes, desc->subs, sub_bytes);
+        if (dep_bytes > 0u && desc->deps) bs_mem_copy(NULL, dst + att_bytes + sub_bytes, dep_bytes, desc->deps, dep_bytes);
     }
-    vk_send_rp_ctrl(dev, VK_RP_CTRL_CREATE_RP, rp_id,
-                    desc->att_cnt, desc->sub_cnt, desc->dep_cnt, 0u, tot_bytes, &ref);
+    return (vk_send_rp_ctrl(dev, VK_RP_CTRL_CREATE_RP, rp_id,
+                            desc->att_cnt, desc->sub_cnt, desc->dep_cnt, 0u, tot_bytes, &ref) == BS_VK_CLI_OK)
+               ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci,
                                                   const VkAllocationCallbacks *a, VkRenderPass *rp) {
     (void)a;
-    if (!bs_vk_fe_dev_cli(d) || !rp) return VK_ERROR_INITIALIZATION_FAILED;
+    if (rp) *rp = VK_NULL_HANDLE;
+    if (!bs_vk_fe_dev_cli(d) || !ci || !rp) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t rp_id = bs_vk_fe_alloc_id(d, VK_ALLOC_ID_RP);
     if (rp_id == 0u) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    uint32_t att_cnt = (ci && ci->pAttachments) ? ci->attachmentCount : 0u;
-    uint32_t sub_cnt = (ci && ci->pSubpasses)   ? ci->subpassCount    : 0u;
-    uint32_t dep_cnt = (ci && ci->pDependencies) ? ci->dependencyCount : 0u;
+    uint32_t att_cnt = ci->pAttachments  ? ci->attachmentCount : 0u;
+    uint32_t sub_cnt = ci->pSubpasses    ? ci->subpassCount    : 0u;
+    uint32_t dep_cnt = ci->pDependencies ? ci->dependencyCount : 0u;
     vk_wire_rp_att_t atts_stack[16];
     vk_wire_rp_sub_t subs_stack[8];
     vk_wire_rp_dep_t deps_stack[16];
@@ -245,11 +249,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(VkDevice d, const VkRenderPass
             deps[di].view_offset     = (mv && mv->pViewOffsets && di < mv->dependencyCount) ? mv->pViewOffsets[di] : 0;
         }
         bs_vk_fe_rp_desc_t rpd = { atts, att_cnt, subs, sub_cnt, deps, dep_cnt };
-        bs_vk_fe_rp_send_create(d, rp_id, &rpd);
+        VkResult sr = bs_vk_fe_rp_send_create(d, rp_id, &rpd);
+        if (atts != atts_stack) bs_mem_host_free(NULL, atts);
+        if (subs != subs_stack) bs_mem_host_free(NULL, subs);
+        if (deps != deps_stack) bs_mem_host_free(NULL, deps);
+        if (sr != VK_SUCCESS) {
+            (void)vk_send_rp_ctrl(d, VK_RP_CTRL_DESTROY_RP, rp_id, 0u, 0u, 0u, 0u, 0u, NULL);
+            return sr;
+        }
     }
-    if (atts != atts_stack) bs_mem_host_free(NULL, atts);
-    if (subs != subs_stack) bs_mem_host_free(NULL, subs);
-    if (deps != deps_stack) bs_mem_host_free(NULL, deps);
     *rp = (VkRenderPass)(uintptr_t)rp_id;
     VK_TRACE("vkCreateRenderPass rp_id=%u atts=%u subs=%u deps=%u", rp_id, att_cnt, sub_cnt, dep_cnt);
     return VK_SUCCESS;
@@ -299,10 +307,15 @@ VkResult bs_vk_fe_rp_create_v2(VkDevice device, const VkRenderPassCreateInfo2 *c
         deps[di].view_offset     = ci->pDependencies[di].viewOffset;
     }
     bs_vk_fe_rp_desc_t rpd = { atts, att_cnt, subs, sub_cnt, deps, dep_cnt };
-    bs_vk_fe_rp_send_create(device, rp_id, &rpd);
+    VkResult sr = bs_vk_fe_rp_send_create(device, rp_id, &rpd);
     if (atts != atts_stack) bs_mem_host_free(NULL, atts);
     if (subs != subs_stack) bs_mem_host_free(NULL, subs);
     if (deps != deps_stack) bs_mem_host_free(NULL, deps);
+    if (sr != VK_SUCCESS) {
+        (void)vk_send_rp_ctrl(device, VK_RP_CTRL_DESTROY_RP, rp_id, 0u, 0u, 0u, 0u, 0u, NULL);
+        *out_rp = VK_NULL_HANDLE;
+        return sr;
+    }
     *out_rp = (VkRenderPass)(uintptr_t)rp_id;
     return VK_SUCCESS;
 }

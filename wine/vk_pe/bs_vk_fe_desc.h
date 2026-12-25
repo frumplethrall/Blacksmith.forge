@@ -25,7 +25,7 @@ typedef struct bs_vk_fe_rp_desc {
 uint32_t bs_vk_fe_pipe_layout_id(VkPipelineLayout layout);
 uint32_t bs_vk_fe_pipe_layout_retain(VkPipelineLayout layout);
 void     bs_vk_fe_pipe_layout_release(VkDevice d, VkPipelineLayout layout);
-void     bs_vk_fe_rp_send_create(VkDevice dev, uint32_t rp_id, const bs_vk_fe_rp_desc_t *desc);
+VkResult bs_vk_fe_rp_send_create(VkDevice dev, uint32_t rp_id, const bs_vk_fe_rp_desc_t *desc);
 VkResult bs_vk_fe_rp_create_v2(VkDevice dev, const VkRenderPassCreateInfo2 *ci, VkRenderPass *out_rp);
 void     bs_vk_fe_fb_fill_wire_att(vk_wire_fb_att_t *out, VkImageView view);
 int      bs_vk_fe_dsl_stage_blob(VkDevice dev, const VkDescriptorSetLayoutCreateInfo *ci,
