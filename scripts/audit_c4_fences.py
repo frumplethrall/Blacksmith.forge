@@ -113,7 +113,6 @@ INC_FENCE_TABLE = (
     ("INC_FORGE_GDI_HOST",   {"abi", "bellows/contract", "nibbler/contract", "core/contract", "core/include", "forge/contract", "forge/include", "window/include", "shopkeep/ingress/include"}),
     ("INC_FORGE_INGRESS",    {"abi", "bellows/contract", "nibbler/contract", "core/contract", "core/include", "forge/contract", "forge/include", "window/include", "anvil/contract", "smelter/contract", "shopkeep/host/include", "shopkeep/ingress/include"}),
     ("INC_WINE_UNIXLIB",     {"abi", "bellows/contract", "shopkeep/ingress/include", "wine/include"}),
-    ("INC_WINEDRV",          {"abi", "bellows/contract"}),
     ("INC_PE_VK",            {"abi", "bellows/contract", "shopkeep/ingress/include", "wine/include", "wine/vk_pe"}),
     ("INC_VK_ICD",           {"abi", "bellows/contract", "shopkeep/ingress/include", "wine/vk_pe"}),
 )
@@ -1048,6 +1047,34 @@ def verify_zero_sdk_in_tree(repo_paths: list[str], makefile_text: str) -> list[s
     return errs
 
 
+ZERO_VINEYARD_PATH_BAN_RE = re.compile(
+    r"^(?:wine/drv(?:/|$)|wine/msync(?:/|$)|scripts/build_lsteamclient\.sh$|"
+    r"shopkeep/runner/shelves/shelf_wine1123(?:/|$)|build/runtime/bin/drv(?:/|$)|"
+    r"build/libbs_darwin_msync\.a$|build/obj/(?:bs_drv_|wineblacksmith_|darwin_msync))"
+)
+ZERO_VINEYARD_MK_VAR_BAN_RE = re.compile(
+    r"^(INC_WINEDRV|WINE_DRV_SO|WINE_DRV_OBJS|CFLAGS_WINEDRV|LIB_MSYNC)[ \t]*:?=", re.M
+)
+
+
+def verify_zero_vineyard_in_tree(repo_paths: list[str], makefile_text: str) -> list[str]:
+    """[F-ZERO-VINEYARD-IN-TREE] Hard-fail if LGPL Wine Vineyard sources/artifacts re-enter Blacksmith.forge."""
+    errs: list[str] = []
+    for p in sorted(set(repo_paths)):
+        norm = p.replace("\\", "/").lstrip("./")
+        if ZERO_VINEYARD_PATH_BAN_RE.search(norm):
+            errs.append(
+                f"  [F-ZERO-VINEYARD-IN-TREE] forbidden in-tree Vineyard LGPL artifact `{norm}` "
+                f"(Wine driver, msync, lsteamclient, and shelf_wine1123 live in frumplethrall/Blacksmith.vineyard)"
+            )
+    for m in ZERO_VINEYARD_MK_VAR_BAN_RE.finditer(makefile_text):
+        errs.append(
+            f"  [F-ZERO-VINEYARD-IN-TREE] forbidden Vineyard Makefile variable `{m.group(1)}` "
+            f"(Blacksmith.forge stays pure PolyForm-Strict-1.0.0; Vineyard builds Wine driver/msync out-of-tree)"
+        )
+    return errs
+
+
 def verify_scope_only_source(box: str, rel: str, text: str) -> list[str]:
     """[F-SCOPE-ONLY] Ban guest binding slots, guest util names, guest BDA layouts, and retired slot-broker refs below Patrons."""
     is_abi_checked = (box == "abi" and os.path.basename(rel) != "bs_abi_vk_wire.h")
@@ -1237,14 +1264,14 @@ def audit_live_tree() -> tuple[list[str], dict[str, int]]:
                 raw = open(rel, encoding="utf-8", errors="replace").read()
                 errs.extend(verify_wine_inbound_includes(rel, raw))
                 errs.extend(verify_sole_logger("wine", rel, raw))
-    if len(wine_files) < 40:
-        errs.append(f"  [F-WINE-IN] vacuous wine/ source scan (expected >=40 files, found {len(wine_files)})")
+    if len(wine_files) < 35:
+        errs.append(f"  [F-WINE-IN] vacuous wine/ source scan (expected >=35 files, found {len(wine_files)})")
     wine_macho_objs = [
         o for o in all_objs
-        if os.path.basename(o).startswith(("bs_wine_", "bs_drv_", "wineblacksmith_", "icd_", "darwin_msync"))
+        if os.path.basename(o).startswith(("bs_wine_", "icd_"))
     ]
-    if len(wine_macho_objs) < 20:
-        errs.append(f"  [F-WINE-IN] vacuous Wine Mach-O scan (expected >=20 objs, found {len(wine_macho_objs)})")
+    if len(wine_macho_objs) < 18:
+        errs.append(f"  [F-WINE-IN] vacuous Wine Mach-O scan (expected >=18 objs, found {len(wine_macho_objs)})")
     wine_obj_checked = 0
     for o in wine_macho_objs:
         nm_u = subprocess.check_output(["nm", "-u", o], text=True)
@@ -1360,6 +1387,18 @@ def audit_live_tree() -> tuple[list[str], dict[str, int]]:
         if os.path.exists(fixed_s):
             sdk_probe_paths.append(fixed_s)
     errs.extend(verify_zero_sdk_in_tree(sdk_probe_paths, mk_text))
+
+    vineyard_probe_paths: list[str] = []
+    for fixed_v in (
+        "wine/drv", "wine/msync", "scripts/build_lsteamclient.sh",
+        "shopkeep/runner/shelves/shelf_wine1123", "build/runtime/bin/drv",
+        "build/libbs_darwin_msync.a",
+    ):
+        if os.path.exists(fixed_v):
+            vineyard_probe_paths.append(fixed_v)
+    for pat in ("build/obj/bs_drv_*.o", "build/obj/wineblacksmith_*.o", "build/obj/darwin_msync.o"):
+        vineyard_probe_paths.extend(glob.glob(pat))
+    errs.extend(verify_zero_vineyard_in_tree(vineyard_probe_paths, mk_text))
 
     # (f) Framework Ownership (`F-FW`) across archives, Core lanes, and zero-framework dylibs
     for lib_path, allowed_fws in ARCHIVE_FW_FENCES:
@@ -1742,6 +1781,16 @@ def run_self_test() -> int:
     expect(any("[F-ZERO-SDK-IN-TREE]" in e for e in verify_zero_sdk_in_tree([], "SDK_DIR := build/sdk\nSDK_PREFIX ?= $(HOME)/Library/Application Support/Blacksmith/SDK\n")),
            "8l4: Makefile SDK variable re-entry missed")
 
+    # 8m. [F-ZERO-VINEYARD-IN-TREE] Zero in-tree Blacksmith.vineyard LGPL lock
+    expect(verify_zero_vineyard_in_tree(["wine/src/bs_wine_unixlib.c", "build/runtime/bin/bs_forge_ingress.so"], "VINEYARD_DRV_DIR ?= ../vineyard/drv\n") == [],
+           "8m1: clean Forge Wine paths/Makefile falsely rejected by F-ZERO-VINEYARD-IN-TREE")
+    expect(any("[F-ZERO-VINEYARD-IN-TREE]" in e for e in verify_zero_vineyard_in_tree(["wine/drv", "wine/msync"], "")),
+           "8m2: wine/drv or wine/msync re-entry missed")
+    expect(any("[F-ZERO-VINEYARD-IN-TREE]" in e for e in verify_zero_vineyard_in_tree(["scripts/build_lsteamclient.sh", "shopkeep/runner/shelves/shelf_wine1123", "build/runtime/bin/drv"], "")),
+           "8m3: lsteamclient/shelf_wine1123/runtime drv re-entry missed")
+    expect(any("[F-ZERO-VINEYARD-IN-TREE]" in e for e in verify_zero_vineyard_in_tree([], "INC_WINEDRV := $(INC_BELLOWS)\nWINE_DRV_SO := wine/drv/aarch64-unix/wineblacksmith.so\n")),
+           "8m4: Makefile Vineyard variable re-entry missed")
+
     if failures:
         sys.stderr.write("[FAIL] Gate A27 self-test failed:\n  - " + "\n  - ".join(failures) + "\n")
         return 1
@@ -1749,7 +1798,7 @@ def run_self_test() -> int:
     print(
         "[PASS] Gate A27 self-test verified (12-box filename law, -I expansion, #include closure, "
         "F-OS, Core A3 DAG, F-FW, F-SWIFT/C++ policy, live Clang RetainCount, "
-        "and Constitutional DRY locks F-LOG/F-WINE-OUT/F-WINE-IN/F-CTOR/F-NO-RUNTIME-MSL/F-SCOPE-ONLY/F-SHOPKEEP-PATRON/F-ZERO-PATRONS-IN-TREE/F-ZERO-APP-IN-TREE)"
+        "and Constitutional DRY locks F-LOG/F-WINE-OUT/F-WINE-IN/F-CTOR/F-NO-RUNTIME-MSL/F-SCOPE-ONLY/F-SHOPKEEP-PATRON/F-ZERO-PATRONS-IN-TREE/F-ZERO-APP-IN-TREE/F-ZERO-SDK-IN-TREE/F-ZERO-VINEYARD-IN-TREE)"
     )
     return 0
 
@@ -1773,7 +1822,7 @@ def main() -> int:
         f"({stats['prod_files']}/{stats['prod_files']} 12-box filenames, "
         f"{stats['inc_fences']} -I fences + {stats['mm_tus']} TUs clang -MM transitive closure clean, "
         f"{stats['fos_objs']} non-Bellows C4 objs strict F-OS allowlist clean, "
-        f"{stats['core_objs']} Core objs A3 DAG clean, F-FW + F-ZERO-PATRONS-IN-TREE + F-ZERO-APP-IN-TREE + F-ZERO-SDK-IN-TREE + F-SHOPKEEP-PATRON + "
+        f"{stats['core_objs']} Core objs A3 DAG clean, F-FW + F-ZERO-PATRONS-IN-TREE + F-ZERO-APP-IN-TREE + F-ZERO-SDK-IN-TREE + F-ZERO-VINEYARD-IN-TREE + F-SHOPKEEP-PATRON + "
         f"F-SWIFT ({stats['swift_files']} files) + F-LOG/F-WINE-OUT/F-WINE-IN "
         f"({stats['wine_in_files']} files, {stats['wine_in_objs']} objs)/F-CTOR/F-NO-RUNTIME-MSL/F-SCOPE-ONLY clean, "
         f"0 Clang RetainCount findings across {stats['core_m_files']} core/src/bs_core*.m)"
