@@ -570,7 +570,7 @@ $(LIB_HOST_DYLIB): $(LIB_HOST) $(LIB_FORGE) $(LIB_SMELTER) $(LIB_TONGS) $(LIB_AN
 	@codesign --force --sign - $@ >/dev/null 2>&1
 
 sdk-payload: $(LIB_HOST_DYLIB) $(LIB_BELLOWS) $(VK_KHRONOS_DYLIB) $(SDK_PUB_HDRS) $(SDK_CPP_HDRS) \
-             shopkeep/runner/patrons.conf scripts/audit_masterlist.py abi/bs_abi_version.h | $(BUILD)
+             shopkeep/runner/patrons.conf scripts/audit_masterlist.py abi/bs_abi_version.h LICENSE NOTICE | $(BUILD)
 	@rm -rf "$(SDK_PAYLOAD_DIR)"
 	@mkdir -p "$(SDK_PAYLOAD_DIR)/include" "$(SDK_PAYLOAD_DIR)/lib" "$(SDK_PAYLOAD_DIR)/share" "$(SDK_PAYLOAD_DIR)/bin"
 	@cp $(SDK_PUB_HDRS) $(SDK_CPP_HDRS) "$(SDK_PAYLOAD_DIR)/include/"
@@ -579,6 +579,8 @@ sdk-payload: $(LIB_HOST_DYLIB) $(LIB_BELLOWS) $(VK_KHRONOS_DYLIB) $(SDK_PUB_HDRS
 	@cp shopkeep/runner/patrons.conf "$(SDK_PAYLOAD_DIR)/share/patrons.conf"
 	@cp scripts/audit_masterlist.py "$(SDK_PAYLOAD_DIR)/bin/bs-source-audit"
 	@chmod +x "$(SDK_PAYLOAD_DIR)/bin/bs-source-audit"
+	@cp LICENSE "$(SDK_PAYLOAD_DIR)/LICENSE"
+	@cp NOTICE "$(SDK_PAYLOAD_DIR)/NOTICE"
 	@printf '%s\n' "$(BS_VER_STRING)" > "$(SDK_PAYLOAD_DIR)/VERSION"
 	@echo "[OK] Packaged Forge SDK payload -> $(SDK_PAYLOAD_DIR)/"
 
@@ -586,7 +588,7 @@ runtime: $(CAST_DYLIBS) $(RUNNER_CLI) $(LIB_HOST_DYLIB) \
          $(WINE_SO) $(WINE_DRV_SO) $(DISP_SEED) $(VK_ICD_DYLIB) $(VK_ICD_JSON) $(VK_KHRONOS_DYLIB) \
          $(WINE_EC_DLL) $(WINE_EC_VK_DLL) \
          $(WINE_I386_DLL) $(WINE_I386_VK_DLL) \
-         shopkeep/runner/patrons.conf steam-tool/run steam-tool/toolmanifest.vdf shopkeep/runner/shelves/shelf_wine1123/shelf.conf | $(BUILD)
+         shopkeep/runner/patrons.conf steam-tool/run steam-tool/toolmanifest.vdf shopkeep/runner/shelves/shelf_wine1123/shelf.conf LICENSE NOTICE | $(BUILD)
 	@rm -rf "$(RUNTIME_DIR)"
 	@mkdir -p "$(RUNTIME_DIR)/Casts" \
 	          "$(RUNTIME_DIR)/bin/arm64ec" \
@@ -616,6 +618,8 @@ runtime: $(CAST_DYLIBS) $(RUNNER_CLI) $(LIB_HOST_DYLIB) \
 	@cp -R wine/drv/. "$(RUNTIME_DIR)/bin/drv/"
 	@cp -R shopkeep/runner/shelves/. "$(RUNTIME_DIR)/Shelves/"
 	@find "$(RUNTIME_DIR)" -name '.DS_Store' -delete
+	@cp LICENSE "$(RUNTIME_DIR)/LICENSE"
+	@cp NOTICE "$(RUNTIME_DIR)/NOTICE"
 	@printf '%s\n' "$(BS_VER_STRING)" > "$(RUNTIME_DIR)/VERSION"
 	@cp steam-tool/run "$(RUNTIME_DIR)/steam-tool/run"
 	@cp steam-tool/toolmanifest.vdf "$(RUNTIME_DIR)/steam-tool/toolmanifest.vdf"
@@ -633,20 +637,20 @@ runtime: $(CAST_DYLIBS) $(RUNNER_CLI) $(LIB_HOST_DYLIB) \
 
 install-runtime: runtime
 	@mkdir -p "$(DESTDIR)$(RUNTIME_PREFIX)"
-	@rm -rf "$(DESTDIR)$(RUNTIME_PREFIX)/Casts" "$(DESTDIR)$(RUNTIME_PREFIX)/bin" "$(DESTDIR)$(RUNTIME_PREFIX)/Shelves" "$(DESTDIR)$(RUNTIME_PREFIX)/steam-tool" "$(DESTDIR)$(RUNTIME_PREFIX)/patrons.conf" "$(DESTDIR)$(RUNTIME_PREFIX)/VERSION"
+	@rm -rf "$(DESTDIR)$(RUNTIME_PREFIX)/Casts" "$(DESTDIR)$(RUNTIME_PREFIX)/bin" "$(DESTDIR)$(RUNTIME_PREFIX)/Shelves" "$(DESTDIR)$(RUNTIME_PREFIX)/steam-tool" "$(DESTDIR)$(RUNTIME_PREFIX)/patrons.conf" "$(DESTDIR)$(RUNTIME_PREFIX)/LICENSE" "$(DESTDIR)$(RUNTIME_PREFIX)/NOTICE" "$(DESTDIR)$(RUNTIME_PREFIX)/VERSION"
 	@cp -R "$(RUNTIME_DIR)/." "$(DESTDIR)$(RUNTIME_PREFIX)/"
 	@chmod +x "$(DESTDIR)$(RUNTIME_PREFIX)/bin/bs_shopkeep_runner" "$(DESTDIR)$(RUNTIME_PREFIX)/bin/bs_display_seed" "$(DESTDIR)$(RUNTIME_PREFIX)/steam-tool/run"
 	@echo "[OK] Installed pre-compiled Blacksmith runtime -> $(DESTDIR)$(RUNTIME_PREFIX)/"
 
 release: audit
 	@mkdir -p "$(RELEASE_DIR)/Runtime" "$(RELEASE_DIR)/Forge" "$(BUILD)/release"
-	@rm -rf "$(RELEASE_DIR)/Runtime/Casts" "$(RELEASE_DIR)/Runtime/bin" "$(RELEASE_DIR)/Runtime/Shelves" "$(RELEASE_DIR)/Runtime/steam-tool" "$(RELEASE_DIR)/Runtime/patrons.conf" "$(RELEASE_DIR)/Runtime/VERSION"
+	@rm -rf "$(RELEASE_DIR)/Runtime/Casts" "$(RELEASE_DIR)/Runtime/bin" "$(RELEASE_DIR)/Runtime/Shelves" "$(RELEASE_DIR)/Runtime/steam-tool" "$(RELEASE_DIR)/Runtime/patrons.conf" "$(RELEASE_DIR)/Runtime/LICENSE" "$(RELEASE_DIR)/Runtime/NOTICE" "$(RELEASE_DIR)/Runtime/VERSION"
 	@cp -R "$(RUNTIME_DIR)/." "$(RELEASE_DIR)/Runtime/"
 	@chmod +x "$(RELEASE_DIR)/Runtime/bin/bs_shopkeep_runner" "$(RELEASE_DIR)/Runtime/bin/bs_display_seed" "$(RELEASE_DIR)/Runtime/steam-tool/run"
 	@rm -f "$(BUILD)/release/Blacksmith-Runtime-$(BS_VER_STRING).zip" "$(BUILD)/release/Blacksmith-Forge-SDK-Payload-$(BS_VER_STRING).tar.gz" "$(BUILD)/release/vol.bsmith" "$(BUILD)/release/blacksmith-source.json"
 	@rm -f "$(RELEASE_DIR)/Forge/Blacksmith-Runtime-$(BS_VER_STRING).zip" "$(RELEASE_DIR)/Forge/Blacksmith-Forge-SDK-Payload-$(BS_VER_STRING).tar.gz" "$(RELEASE_DIR)/Forge/vol.bsmith" "$(RELEASE_DIR)/Forge/blacksmith-source.json"
-	@(cd "$(RUNTIME_DIR)" && /usr/bin/zip -q -r -y "$(CURDIR)/$(BUILD)/release/Blacksmith-Runtime-$(BS_VER_STRING).zip" Casts bin Shelves steam-tool patrons.conf VERSION -x '*.DS_Store')
-	@COPYFILE_DISABLE=1 tar -czf "$(BUILD)/release/Blacksmith-Forge-SDK-Payload-$(BS_VER_STRING).tar.gz" -C "$(SDK_PAYLOAD_DIR)" include lib share bin VERSION
+	@(cd "$(RUNTIME_DIR)" && /usr/bin/zip -q -r -y "$(CURDIR)/$(BUILD)/release/Blacksmith-Runtime-$(BS_VER_STRING).zip" Casts bin Shelves steam-tool patrons.conf LICENSE NOTICE VERSION -x '*.DS_Store')
+	@COPYFILE_DISABLE=1 tar -czf "$(BUILD)/release/Blacksmith-Forge-SDK-Payload-$(BS_VER_STRING).tar.gz" -C "$(SDK_PAYLOAD_DIR)" include lib share bin LICENSE NOTICE VERSION
 	@cp -f "$(RUNTIME_DIR)/Casts/vol.bsmith" "$(BUILD)/release/vol.bsmith"
 	@python3 scripts/audit_masterlist.py --stamp-release \
 		--source blacksmith-source.json \
