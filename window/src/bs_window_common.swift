@@ -140,6 +140,78 @@ public func bs_win_post_app_stop() {
     }
 }
 
+private func loadBestAppIconImage(atPath path: String) -> NSImage? {
+    guard let src = NSImage(contentsOfFile: path) else { return nil }
+    var bestRep: NSBitmapImageRep?
+    var bestArea = 0
+    var bestBpp = 0
+    for rep in src.representations {
+        guard let bmp = rep as? NSBitmapImageRep else { continue }
+        let area = bmp.pixelsWide * bmp.pixelsHigh
+        if area > bestArea || (area == bestArea && bmp.bitsPerPixel > bestBpp) {
+            bestArea = area
+            bestBpp = bmp.bitsPerPixel
+            bestRep = bmp
+        }
+    }
+    if let bestRep, bestRep.pixelsWide > 0, bestRep.pixelsHigh > 0 {
+        let img = NSImage(size: NSSize(width: CGFloat(bestRep.pixelsWide),
+                                       height: CGFloat(bestRep.pixelsHigh)))
+        img.addRepresentation(bestRep)
+        return img
+    }
+    return src.representations.isEmpty ? nil : src
+}
+
+private func resolveDefaultGameIconPath() -> String? {
+    if let env = bs_os_getenv("BLACKSMITH_GAME_ICON_PATH"), env[0] != 0 {
+        return String(cString: env)
+    }
+    if let bid = Bundle.main.bundleIdentifier, bid.hasPrefix("com.blacksmith.game.") {
+        if let icns = Bundle.main.path(forResource: "AppIcon", ofType: "icns") { return icns }
+        if let ico = Bundle.main.path(forResource: "AppIcon", ofType: "ico") { return ico }
+    }
+    return nil
+}
+
+private func applyAppIconOnMain(_ path: String, force: Bool) -> Bool {
+    let app = NSApplication.shared
+    let assocKey = UnsafeRawPointer(bitPattern: 0x4253_4943)!
+    if !force && objc_getAssociatedObject(app, assocKey) != nil {
+        return true
+    }
+    guard let img = loadBestAppIconImage(atPath: path) else { return false }
+    app.applicationIconImage = img
+    app.dockTile.display()
+    objc_setAssociatedObject(app, assocKey, path as NSString, .OBJC_ASSOCIATION_COPY_NONATOMIC)
+    return true
+}
+
+@_cdecl("bs_win_activate_regular_app")
+public func bs_win_activate_regular_app() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    if let path = resolveDefaultGameIconPath() {
+        _ = applyAppIconOnMain(path, force: false)
+    }
+}
+
+@_cdecl("bs_window_set_app_icon_path")
+public func bs_window_set_app_icon_path(_ iconPath: UnsafePointer<CChar>?) -> Int32 {
+    guard let iconPath, iconPath[0] != 0 else { return -1 }
+    if bs_os_path_exists(iconPath) == 0 { return -1 }
+    let path = String(cString: iconPath)
+    if bs_os_is_main_thread() != 0 {
+        var ok = false
+        autoreleasepool { ok = applyAppIconOnMain(path, force: true) }
+        return ok ? 0 : -1
+    }
+    bs_win_run_main_async {
+        _ = applyAppIconOnMain(path, force: true)
+    }
+    return 0
+}
+
 private func clampNonNegInt32(_ v: CGFloat) -> Int32 {
     guard v.isFinite && v > 0.0 else { return 0 }
     return v >= CGFloat(Int32.max) ? Int32.max : Int32(v)
