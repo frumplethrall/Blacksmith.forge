@@ -948,13 +948,6 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements(VkDevice d, VkImag
     if (n) *n = 0u;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue q, uint32_t c, const VkBindSparseInfo *b, VkFence f) {
-    (void)b; (void)f;
-    bs_vk_fe_nibbler_emit_dev(bs_vk_fe_queue_dev(q), VK_FE_NIB_STUB_CALLED,
-                              VK_FE_OP_QUEUE_BIND_SPARSE, c, 0u, c);
-    return VK_SUCCESS;
-}
-
 VkResult bs_vk_fe_bind_img_plane(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o,
                                  uint32_t plane_aspect) {
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(d);

@@ -834,6 +834,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t submitCount
     return VK_SUCCESS;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue q, uint32_t c, const VkBindSparseInfo *b, VkFence f) {
+    (void)b; (void)f;
+    bs_vk_fe_nibbler_emit_dev(bs_vk_fe_queue_dev(q), VK_FE_NIB_STUB_CALLED,
+                              VK_FE_OP_QUEUE_BIND_SPARSE, c, 0u, c);
+    return VK_SUCCESS;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
     VkDevice dev = bs_vk_fe_queue_dev(queue);
     if (dev) {
