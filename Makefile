@@ -1066,7 +1066,7 @@ test-tongs-run: $(LIB_FORGE) $(LIB_TONGS) $(LIB_ANVIL) $(LIB_SMELTER) $(LIB_CORE
 test-anvil: audit test-anvil-run
 
 test-anvil-run: $(LIB_FORGE) $(LIB_ANVIL) $(LIB_TONGS) $(LIB_SMELTER) $(LIB_CORE) $(LIB_NIBBLER) $(LIB_BELLOWS) $(TBIN)/test_bs_anvil_tile_invert_air.o | $(TBIN)
-	$(CC) $(CFLAGS_STRICT) $(INC_ANVIL_PUB) anvil/tests/test_bs_anvil_gpu.c $(TBIN)/test_bs_anvil_tile_invert_air.o $(LIB_FORGE) $(LIB_ANVIL) $(LIB_TONGS) $(LIB_SMELTER) $(LIB_CORE) $(LIB_NIBBLER) $(LIB_BELLOWS) $(FW_CORE) -lc++ -o $(TBIN)/test_bs_anvil_gpu
+	$(CC) $(CFLAGS_STRICT) $(INC_ANVIL_PUB) -Ismelter/contract anvil/tests/test_bs_anvil_gpu.c anvil/tests/test_bs_anvil_hardening.c $(TBIN)/test_bs_anvil_tile_invert_air.o $(LIB_FORGE) $(LIB_ANVIL) $(LIB_TONGS) $(LIB_SMELTER) $(LIB_CORE) $(LIB_NIBBLER) $(LIB_BELLOWS) $(FW_CORE) -lc++ -o $(TBIN)/test_bs_anvil_gpu
 	MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_anvil_gpu
 
 test-casts: audit test-casts-run
