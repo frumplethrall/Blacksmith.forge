@@ -51,7 +51,8 @@ typedef enum bs_shelf_abi_bits {
     BS_SHELF_ABI_X64          = 1u << 1,
     BS_SHELF_ABI_GUEST_WINDOW = 1u << 2,
     BS_SHELF_ABI_ARM64_X18    = 1u << 3,
-    BS_SHELF_ABI_ARM64EC_X18  = 1u << 4
+    BS_SHELF_ABI_ARM64EC_X18  = 1u << 4,
+    BS_SHELF_ABI_DARWIN_ARM64 = 1u << 5
 } bs_shelf_abi_bits_t;
 
 typedef struct bs_shelf_summary {

@@ -33,12 +33,13 @@ typedef struct shelf_key_entry {
     shelf_key_fn_t fn;
 } shelf_key_entry_t;
 
-static const shelf_abi_tag_t kShelfAbiTags[5] = {
+static const shelf_abi_tag_t kShelfAbiTags[6] = {
     { "x86",          BS_SHELF_ABI_X86          },
     { "x64",          BS_SHELF_ABI_X64          },
     { "guest_window", BS_SHELF_ABI_GUEST_WINDOW },
     { "arm64_x18",    BS_SHELF_ABI_ARM64_X18    },
     { "arm64ec_x18",  BS_SHELF_ABI_ARM64EC_X18  },
+    { "darwin_arm64", BS_SHELF_ABI_DARWIN_ARM64 },
 };
 
 static const shelf_kind_tag_t kShelfKindTags[4] = {
@@ -108,7 +109,7 @@ static uint32_t shelf_parse_abi_mask(const char *val) {
     uint32_t n = shelf_parse_csv(val, &toks[0][0], 32u, 8u);
     uint32_t mask = 0u;
     for (uint32_t i = 0u; i < n; i++) {
-        for (size_t k = 0u; k < 5u; k++) {
+        for (size_t k = 0u; k < sizeof(kShelfAbiTags) / sizeof(kShelfAbiTags[0]); k++) {
             if (strcasecmp(toks[i], kShelfAbiTags[k].name) == 0) {
                 mask |= kShelfAbiTags[k].bit;
                 break;
