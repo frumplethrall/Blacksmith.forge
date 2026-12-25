@@ -39,17 +39,40 @@ static void disp_wait_drawable_timed(bs_core_display_t *d, id<CAMetalDrawable> d
 
 static id<MTLTexture> NS_RETURNS_RETAINED disp_copy_acquire_tex_cb(void *ctx) {
     bs_core_display_t *d = (bs_core_display_t *)ctx;
-    if (!d || !d->metal_layer) return nil;
-    if (!d->cur_drawable) {
-        id<CAMetalDrawable> dr = core_disp_next_drawable(d, d->metal_layer, __func__);
-        d->cur_drawable = dr ? [dr retain] : nil;
+    if (!d || !d->cb_gate) return nil;
+    id<MTLTexture> tex = nil;
+    bs_lock_lock(&d->drawable_lock);
+    if (d->cur_drawable) tex = [d->cur_drawable.texture retain];
+    bs_lock_unlock(&d->drawable_lock);
+    if (tex) return tex;
+
+    CAMetalLayer *mlayer = nil;
+    bs_lock_lock(&d->cb_gate->lock);
+    if (!d->cb_gate->stopped && d->metal_layer) mlayer = [d->metal_layer retain];
+    bs_lock_unlock(&d->cb_gate->lock);
+    if (!mlayer) return nil;
+
+    id<CAMetalDrawable> dr = core_disp_next_drawable(d, mlayer, __func__);
+    id<CAMetalDrawable> owned = dr ? [dr retain] : nil;
+    [mlayer release];
+    bs_lock_lock(&d->drawable_lock);
+    if (!d->cur_drawable && owned) {
+        d->cur_drawable = owned;
+        owned = nil;
     }
-    return d->cur_drawable ? [d->cur_drawable.texture retain] : nil;
+    if (d->cur_drawable) tex = [d->cur_drawable.texture retain];
+    bs_lock_unlock(&d->drawable_lock);
+    [owned release];
+    return tex;
 }
 
 static id<MTLTexture> NS_RETURNS_RETAINED disp_copy_cur_tex_cb(void *ctx) {
     bs_core_display_t *d = (bs_core_display_t *)ctx;
-    return (d && d->cur_drawable) ? [d->cur_drawable.texture retain] : nil;
+    if (!d) return nil;
+    bs_lock_lock(&d->drawable_lock);
+    id<MTLTexture> tex = d->cur_drawable ? [d->cur_drawable.texture retain] : nil;
+    bs_lock_unlock(&d->drawable_lock);
+    return tex;
 }
 
 static id<MTLTexture> NS_RETURNS_RETAINED disp_copy_last_presented_tex_cb(void *ctx) {
@@ -63,8 +86,13 @@ static id<MTLTexture> NS_RETURNS_RETAINED disp_copy_last_presented_tex_cb(void *
 
 static void disp_wait_drawable_cb(void *ctx) {
     bs_core_display_t *d = (bs_core_display_t *)ctx;
-    if (d && d->cur_drawable && d->queue) {
-        [d->queue waitForDrawable:d->cur_drawable];
+    if (!d || !d->queue) return;
+    bs_lock_lock(&d->drawable_lock);
+    id<CAMetalDrawable> dr = d->cur_drawable ? [d->cur_drawable retain] : nil;
+    bs_lock_unlock(&d->drawable_lock);
+    if (dr) {
+        [d->queue waitForDrawable:dr];
+        [dr release];
     }
 }
 
@@ -236,9 +264,10 @@ static void disp_signal_frame_locked(bs_core_display_t *d, uint64_t frame_n,
         frame_n > last_sub && svt->done_serial(d->sync) >= last_sub) {
         core_sync_note_graphics_submitted(d->sync, frame_n);
         if (sev && frame_n > sev.signaledValue) sev.signaledValue = frame_n;
-        core_sync_mark_done(d->sync, frame_n);
-        if (out_fast_cb)  *out_fast_cb  = d->cfg.done_cb;
-        if (out_fast_ctx) *out_fast_ctx = d->cfg.done_ctx;
+        if (core_sync_mark_done(d->sync, frame_n)) {
+            if (out_fast_cb)  *out_fast_cb  = d->cfg.done_cb;
+            if (out_fast_ctx) *out_fast_ctx = d->cfg.done_ctx;
+        }
         return;
     }
     if (frame_n <= last_sub) {
@@ -248,6 +277,7 @@ static void disp_signal_frame_locked(bs_core_display_t *d, uint64_t frame_n,
         return;
     }
     core_sync_note_graphics_submitted(d->sync, frame_n);
+    uint32_t mag_gen = __atomic_load_n(&d->flip_mag_gen, __ATOMIC_ACQUIRE);
     int has_chamber = (fidx >= 0 && fidx < (int32_t)CORE_DISP_FLIP_MAG_SLOTS &&
                        d->flip_mag[fidx] && d->present_dispatch_q && sev && listener &&
                        (d->cfg.present_surface_cb != NULL ||
@@ -259,10 +289,6 @@ static void disp_signal_frame_locked(bs_core_display_t *d, uint64_t frame_n,
     }
 
     int need_listener = (d->cfg.done_cb != NULL || has_chamber);
-    if (!need_listener) {
-        if (@available(macOS 15.0, *)) need_listener = 0;
-        else                           need_listener = 1;
-    }
     if (need_listener && sev && listener && d->cb_gate) {
         core_disp_cb_gate_t *gate = d->cb_gate;
         core_disp_cb_gate_retain(gate);
@@ -277,10 +303,11 @@ static void disp_signal_frame_locked(bs_core_display_t *d, uint64_t frame_n,
                 bs_lock_lock(&gate->lock);
                 bs_core_display_t *gd = (!gate->stopped) ? gate->disp : NULL;
                 if (gd) {
-                    if (gd->sync) core_sync_mark_done(gd->sync, val);
-                    cb     = gd->cfg.done_cb;
-                    cb_ctx = gd->cfg.done_ctx;
-                    if (has_chamber) {
+                    if (gd->sync && core_sync_mark_done(gd->sync, val)) {
+                        cb     = gd->cfg.done_cb;
+                        cb_ctx = gd->cfg.done_ctx;
+                    }
+                    if (has_chamber && __atomic_load_n(&gd->flip_mag_gen, __ATOMIC_ACQUIRE) == mag_gen) {
                         if (core_disp_inspect_is_stopped(gd)) {
                             __atomic_store_n(&gd->flip_busy[fidx], 0u, __ATOMIC_RELEASE);
                             core_disp_inflight_dec(gd);
@@ -349,6 +376,56 @@ static uint32_t disp_collect_ready_cbs(bs_core_cmd_enc_t *const *encoders, uint3
     return cb_count;
 }
 
+static int disp_validate_stitch_batch(bs_core_display_t *d,
+                                      bs_core_cmd_enc_t *const *encs,
+                                      uint32_t cb_count, uint64_t frame_n) {
+    int open_chain = 0;
+    int bad = 0;
+    uint64_t prev_hash = 0ull;
+    for (uint32_t i = 0u; i < cb_count; i++) {
+        core_cmd_stitch_state_t st;
+        core_cmd_enc_get_stitch_state(encs[i], &st);
+        if (st.has_violation) bad = 1;
+        if (open_chain) {
+            if (!st.starts_resuming) {
+                core_cmd_diag_report(d->nibbler, NULL, BS_CORE_CONTRACT_MALFORMED_STATE,
+                                     i, (uint32_t)frame_n,
+                                     BS_CORE_MALF_DETAIL(BS_CORE_MALF_SUSPEND_RESUME, 6u),
+                                     __func__);
+                open_chain = 0;
+                bad = 1;
+            } else if (prev_hash != 0ull && st.first_resuming_hash != prev_hash) {
+                core_cmd_diag_report(d->nibbler, NULL, BS_CORE_CONTRACT_MALFORMED_STATE,
+                                     i, (uint32_t)frame_n,
+                                     BS_CORE_MALF_DETAIL(BS_CORE_MALF_SUSPEND_RESUME, 9u),
+                                     __func__);
+                bad = 1;
+            }
+        } else if (st.starts_resuming) {
+            core_cmd_diag_report(d->nibbler, NULL, BS_CORE_CONTRACT_MALFORMED_STATE,
+                                 i, (uint32_t)frame_n,
+                                 BS_CORE_MALF_DETAIL(BS_CORE_MALF_SUSPEND_RESUME, 7u),
+                                 __func__);
+            bad = 1;
+        }
+        if (st.ends_suspending) {
+            open_chain = 1;
+            prev_hash  = st.last_suspending_hash;
+        } else if (st.starts_resuming) {
+            open_chain = 0;
+            prev_hash  = 0ull;
+        }
+    }
+    if (open_chain) {
+        core_cmd_diag_report(d->nibbler, NULL, BS_CORE_CONTRACT_MALFORMED_STATE,
+                             cb_count, (uint32_t)frame_n,
+                             BS_CORE_MALF_DETAIL(BS_CORE_MALF_SUSPEND_RESUME, 8u),
+                             __func__);
+        bad = 1;
+    }
+    return bad;
+}
+
 static void disp_finish_commit_snapshot(bs_core_display_t *d, id<MTLTexture> snap,
                                         const char *snap_path, uint64_t frame_n) {
     if (!snap) return;
@@ -359,6 +436,37 @@ static void disp_finish_commit_snapshot(bs_core_display_t *d, id<MTLTexture> sna
                          BS_NIB_FMT_I32, "rc", (uint32_t)snap_rc);
     }
     [snap release];
+}
+
+static void disp_commit_oom_cleanup(bs_core_display_t *d, uint32_t encoder_count, uint64_t frame_n) {
+    bs_nibbler_fault(d->nibbler, "core.display", BS_NIB_LEVEL_ERROR,
+                     "commit_scratch_oom", __func__, encoder_count, (uint32_t)frame_n,
+                     BS_NIB_FMT_U32, "enc_cnt", encoder_count);
+    bs_core_sync_done_cb_t fast_cb = NULL;
+    void *fast_ctx = NULL;
+    id<CAMetalDrawable> drop_dr = nil;
+    bs_lock_t *qlk = disp_qlock(d);
+    bs_lock_lock(qlk);
+    bs_lock_lock(&d->drawable_lock);
+    drop_dr         = d->cur_drawable;
+    d->cur_drawable = nil;
+    bs_lock_unlock(&d->drawable_lock);
+    int32_t fidx = disp_take_pending_flip_locked(d, frame_n);
+    if (fidx >= 0 && fidx < (int32_t)CORE_DISP_FLIP_MAG_SLOTS) {
+        __atomic_store_n(&d->flip_busy[fidx], 0u, __ATOMIC_RELEASE);
+    }
+    disp_signal_frame_locked(d, frame_n, 0, 0, 0, -1, &fast_cb, &fast_ctx);
+    bs_lock_unlock(qlk);
+    [drop_dr release];
+    if (fast_cb) fast_cb(fast_ctx, frame_n);
+}
+
+static id<CAMetalDrawable> NS_RETURNS_RETAINED disp_take_cur_drawable(bs_core_display_t *d) {
+    bs_lock_lock(&d->drawable_lock);
+    id<CAMetalDrawable> dr = d->cur_drawable;
+    d->cur_drawable = nil;
+    bs_lock_unlock(&d->drawable_lock);
+    return dr;
 }
 
 void core_disp_vt_commit_encoders(bs_core_display_t *d, bs_core_cmd_enc_t *const *encoders,
@@ -377,6 +485,7 @@ void core_disp_vt_commit_encoders(bs_core_display_t *d, bs_core_cmd_enc_t *const
             if (!cbs_ptr || !encs_ptr) {
                 bs_mem_host_free(NULL, cbs_ptr);
                 bs_mem_host_free(NULL, encs_ptr);
+                disp_commit_oom_cleanup(d, encoder_count, frame_n);
                 return;
             }
         }
@@ -393,7 +502,8 @@ void core_disp_vt_commit_encoders(bs_core_display_t *d, bs_core_cmd_enc_t *const
         void *fast_ctx = NULL;
         bs_lock_t *qlk = disp_qlock(d);
         bs_lock_lock(qlk);
-        int had_drawable = (d->cur_drawable != nil);
+        present_dr = disp_take_cur_drawable(d);
+        int had_drawable = (present_dr != nil);
         bs_core_cmd_enc_t *prim = core_cmd_primary_enc(d->cmd);
         int rb_pending = prim ? core_cmd_enc_rb_pending(prim) : 0;
         if (__builtin_expect(core_disp_inspect_capture_on(d) && encoder_count > 0u &&
@@ -402,22 +512,30 @@ void core_disp_vt_commit_encoders(bs_core_display_t *d, bs_core_cmd_enc_t *const
                                  encoder_count, (uint32_t)frame_n, cb_count, __func__);
         }
 
-        if (had_cmdbuf) {
-            if (d->cur_drawable) disp_wait_drawable_timed(d, d->cur_drawable);
-            if (co) [d->queue commit:cbs_ptr count:(NSUInteger)cb_count options:co];
-            else    [d->queue commit:cbs_ptr count:(NSUInteger)cb_count];
-            for (uint32_t i = 0u; i < cb_count; i++) {
-                core_cmd_enc_mark_slot_committed(encs_ptr[i], frame_n);
-            }
-        }
-        if (d->cur_drawable) {
-            [d->queue signalDrawable:d->cur_drawable];
-            present_dr      = d->cur_drawable; /* transfers +1 */
-            d->cur_drawable = nil;
+        uint64_t last_sub = d->sync ? bs_core_sync_get_contract_v1()->submitted_serial(d->sync) : 0ull;
+        uint64_t eff_n    = (had_cmdbuf && frame_n <= last_sub) ? (last_sub + 1ull) : frame_n;
+        if (eff_n != frame_n) {
+            bs_nibbler_fault(d->nibbler, "core.display", BS_NIB_LEVEL_WARN,
+                             "commit_nonmonotonic_frame", __func__,
+                             (uint32_t)frame_n, (uint32_t)last_sub,
+                             BS_NIB_FMT_U32, "eff_frame", (uint32_t)eff_n);
         }
 
+        if (had_cmdbuf) {
+            int stitch_bad = disp_validate_stitch_batch(d, encs_ptr, cb_count, eff_n);
+            if (!stitch_bad) {
+                if (present_dr) disp_wait_drawable_timed(d, present_dr);
+                if (co) [d->queue commit:cbs_ptr count:(NSUInteger)cb_count options:co];
+                else    [d->queue commit:cbs_ptr count:(NSUInteger)cb_count];
+            }
+            for (uint32_t i = 0u; i < cb_count; i++) {
+                core_cmd_enc_mark_slot_committed(encs_ptr[i], stitch_bad ? 0ull : eff_n);
+            }
+        }
+        if (present_dr) [d->queue signalDrawable:present_dr];
+
         int32_t fidx = disp_take_pending_flip_locked(d, frame_n);
-        disp_signal_frame_locked(d, frame_n, had_cmdbuf, had_drawable, rb_pending, fidx,
+        disp_signal_frame_locked(d, eff_n, had_cmdbuf, had_drawable, rb_pending, fidx,
                                  &fast_cb, &fast_ctx);
         if (d->cfg.stat_frames_committed) {
             __atomic_fetch_add(d->cfg.stat_frames_committed, 1ull, __ATOMIC_RELAXED);
@@ -437,21 +555,24 @@ void core_disp_vt_commit_encoders(bs_core_display_t *d, bs_core_cmd_enc_t *const
 
         if (present_dr) { [present_dr present]; [present_dr release]; }
         [co release];
-        if (fast_cb) fast_cb(fast_ctx, frame_n);
+        if (fast_cb) fast_cb(fast_ctx, eff_n);
         if (cbs_ptr != stack_cbs) {
             bs_mem_host_free(NULL, cbs_ptr);
             bs_mem_host_free(NULL, encs_ptr);
         }
         core_disp_inspect_poll_probe(d);
-        disp_maybe_sample_watchdog(d, frame_n);
+        disp_maybe_sample_watchdog(d, eff_n);
         core_disp_pump_overlay(d);
-        disp_finish_commit_snapshot(d, snap, snap_path, frame_n);
+        disp_finish_commit_snapshot(d, snap, snap_path, eff_n);
     }
 }
 
 static int disp_queue_event_op(bs_core_display_t *d, uint32_t queue_id,
                                bs_event_id event_id, uint64_t value, int is_wait) {
-    if (!d || !d->sync || !BS_EVENT_ID_IS_VALID(event_id)) return BS_CORE_ERR_INVALID;
+    if (!d || !d->sync || !BS_EVENT_ID_IS_VALID(event_id) ||
+        (queue_id != BS_CORE_QUEUE_GRAPHICS && queue_id != BS_CORE_QUEUE_COMPUTE)) {
+        return BS_CORE_ERR_INVALID;
+    }
     id<MTLEvent> ev = core_sync_copy_event(d->sync, event_id, NULL);
     if (!ev) return BS_CORE_ERR_INVALID;
     id<MTL4CommandQueue> q = nil;

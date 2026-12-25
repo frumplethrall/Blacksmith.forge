@@ -36,6 +36,10 @@ typedef enum core_disp_snap_mode : uint8_t {
     CORE_DISP_SNAP_HDR_LINEAR = 1u,
     CORE_DISP_SNAP_FAST_BGRA8 = 2u,
     CORE_DISP_SNAP_FAST_RGBA8 = 3u,
+    CORE_DISP_SNAP_UINT8      = 4u,
+    CORE_DISP_SNAP_UINT16     = 5u,
+    CORE_DISP_SNAP_UINT32     = 6u,
+    CORE_DISP_SNAP_SINT32     = 7u,
 } core_disp_snap_mode_t;
 
 typedef struct core_disp_fmt_entry {
@@ -130,6 +134,7 @@ struct bs_core_display {
     core_display_cfg_t      cfg;
     volatile int            local_stop;
     bs_lock_t          local_queue_lock;
+    bs_lock_t          drawable_lock;
     core_disp_cb_gate_t    *cb_gate;
     core_disp_inspect_t     inspect;
 
@@ -148,6 +153,7 @@ struct bs_core_display {
     uint32_t                flip_w;
     uint32_t                flip_h;
     uint32_t                flip_fmt;
+    uint32_t                flip_mag_gen;
     uint8_t                 flip_is_edr;
     uint32_t                flip_cursor;
     int32_t                 flip_pending_idx;

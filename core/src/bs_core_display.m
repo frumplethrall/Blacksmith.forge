@@ -37,6 +37,7 @@ bs_core_display_t *core_display_create(id<MTLDevice> device, id<MTL4CommandQueue
     d->cmd                 = cmd;
     d->nibbler             = nibbler;
     d->local_queue_lock    = (bs_lock_t)BS_LOCK_INIT;
+    d->drawable_lock       = (bs_lock_t)BS_LOCK_INIT;
     d->perf_lock           = (bs_lock_t)BS_LOCK_INIT;
     d->compute_queue_lock  = (bs_lock_t)BS_LOCK_INIT;
     d->inflight_ww         = (bs_waitword_t)BS_WAITWORD_INIT;
@@ -87,9 +88,12 @@ int core_display_attach_layers(bs_core_display_t *d, const core_display_attach_c
     if (!cfg->metal_layer && !cfg->present_surface_cb && !cfg->overlay_metal_layer) {
         return BS_CORE_ERR_INVALID;
     }
+    bs_lock_t *qlk = d->cfg.queue_lock ? d->cfg.queue_lock : &d->local_queue_lock;
+    bs_lock_lock(qlk);
     bs_lock_lock(&d->cb_gate->lock);
     if (d->cb_gate->stopped || d->metal_layer || d->cfg.present_surface_cb || d->overlay_metal_layer) {
         bs_lock_unlock(&d->cb_gate->lock);
+        bs_lock_unlock(qlk);
         return BS_CORE_ERR_INVALID;
     }
     d->cfg.metal_layer               = cfg->metal_layer;
@@ -107,6 +111,7 @@ int core_display_attach_layers(bs_core_display_t *d, const core_display_attach_c
         core_disp_flip_init_layers(d);
     }
     bs_lock_unlock(&d->cb_gate->lock);
+    bs_lock_unlock(qlk);
     return BS_CORE_OK;
 }
 

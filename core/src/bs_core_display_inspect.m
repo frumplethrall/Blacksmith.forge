@@ -49,7 +49,9 @@ static id<MTLTexture> NS_RETURNS_RETAINED disp_resolve_inspect_tex(
         if (d->last_presented_tex) tex = [d->last_presented_tex retain];
         bs_lock_unlock(&d->perf_lock);
         if (tex) return tex;
+        bs_lock_lock(&d->drawable_lock);
         if (d->cur_drawable) tex = [d->cur_drawable.texture retain];
+        bs_lock_unlock(&d->drawable_lock);
         return tex;
     }
     return BS_TEX_ID_IS_VALID(tex_id) ? core_resource_copy_tex(d->res, tex_id) : nil;
@@ -75,14 +77,33 @@ void core_disp_inspect_destroy(bs_core_display_t *d) {
     if (!d) return;
     core_display_drain_probe(d, 1);
     core_disp_inspect_t *ext = &d->inspect;
+    uint64_t done_sig = ext->probe_ev ? ext->probe_ev.signaledValue : UINT64_MAX;
+    uint64_t ret_ser  = d->sync ? bs_core_sync_get_contract_v1()->submitted_serial(d->sync) : 0ull;
     @autoreleasepool {
         for (uint32_t r = 0u; r < CORE_DISP_PROBE_RING_SLOTS; r++) {
+            int busy = (ext->ring[r].pending_val > done_sig) ? 1 : 0;
             disp_probe_clear_ring(&ext->ring[r]);
             if (ext->ring[r].buf) {
-                core_resource_mem_free_mtl_buf(d->res, ext->ring[r].buf, 1);
+                if (busy && d->res) {
+                    core_resource_mem_free_mtl_buf(d->res, ext->ring[r].buf, 0);
+                    core_resource_retire_obj(d->res, ext->ring[r].buf, BS_CORE_SLOT_BUFFER,
+                                             0u, 0u, ret_ser);
+                } else {
+                    core_resource_mem_free_mtl_buf(d->res, ext->ring[r].buf, 1);
+                }
                 [ext->ring[r].buf release];
                 ext->ring[r].buf     = nil;
                 ext->ring[r].buf_cap = 0ull;
+            }
+            if (busy && d->res) {
+                if (ext->ring[r].cb) {
+                    core_resource_retire_obj(d->res, ext->ring[r].cb, BS_CORE_SLOT_BUFFER,
+                                             0u, 0u, ret_ser);
+                }
+                if (ext->ring[r].alloc) {
+                    core_resource_retire_obj(d->res, ext->ring[r].alloc, BS_CORE_SLOT_BUFFER,
+                                             0u, 0u, ret_ser);
+                }
             }
             [ext->ring[r].cb release];
             [ext->ring[r].alloc release];
@@ -126,6 +147,9 @@ int core_disp_vt_capture_begin(bs_core_display_t *d, const char *gputrace_path) 
         [desc release];
         if (!started) {
             __atomic_store_n(&d->inspect.capture_active, 0u, __ATOMIC_RELEASE);
+            bs_nibbler_fault(d->nibbler, "core.display", BS_NIB_LEVEL_ERROR,
+                             "capture_begin_fail", __func__, 0u, 0u,
+                             BS_NIB_FMT_I32, "err_code", err ? (uint32_t)err.code : 0u);
             return BS_CORE_ERR_DEVICE;
         }
         return BS_CORE_OK;
@@ -179,7 +203,12 @@ int core_disp_vt_inspect_texture(bs_core_display_t *d, bs_tex_id tex_id, uint8_t
     core_disp_region_plan_t plan = { 0 };
     core_disp_plan_region(mw, mh, fe, CORE_DISP_INSPECT_GRID, &plan);
     uint32_t cells = plan.nx * plan.ny;
-    uint8_t *cpu = (uint8_t *)bs_mem_host_alloc(NULL, (uint64_t)plan.bytes * cells, 16u);
+    uint64_t alloc_bytes = (uint64_t)plan.bytes * (uint64_t)cells;
+    if (plan.bytes == 0u || alloc_bytes == 0ull || alloc_bytes > (uint64_t)UINT32_MAX) {
+        [tex release];
+        return BS_CORE_ERR_INVALID;
+    }
+    uint8_t *cpu = (uint8_t *)bs_mem_host_alloc(NULL, alloc_bytes, 16u);
     if (!cpu) {
         [tex release];
         return BS_CORE_ERR_DEVICE;
@@ -208,6 +237,8 @@ int core_disp_vt_inspect_texture(bs_core_display_t *d, bs_tex_id tex_id, uint8_t
         out_stats->regions_sampled = cells;
         if (fe->dec) core_disp_accumulate_tex_stats(cpu, plan.rw, plan.rh * cells, plan.bpr, fe, out_stats);
         else         core_disp_accumulate_bc_stats(cpu, plan.ux, plan.uy * cells, plan.bpr, fe->unit_bytes, out_stats);
+    } else {
+        out_stats->regions_nonzero = 0u;
     }
     bs_mem_host_free(NULL, cpu);
     [tex release];
@@ -291,8 +322,10 @@ static void disp_probe_consume_ready_locked(bs_core_display_t *d) {
 static int disp_probe_plan_target(bs_core_display_t *d, bs_tex_id tex_id, uint8_t is_present,
                                   uint64_t *io_off, core_disp_probe_item_t *out) {
     id<MTLTexture> tex = disp_resolve_inspect_tex(d, tex_id, is_present);
+    id<MTLHeap> heap = tex ? tex.heap : nil;
     if (!tex || tex.storageMode == MTLStorageModeMemoryless || tex.sampleCount > 1u ||
-        tex.textureType == MTLTextureTypeTextureBuffer || tex.width == 0u || tex.height == 0u) {
+        tex.textureType == MTLTextureTypeTextureBuffer || tex.width == 0u || tex.height == 0u ||
+        (heap != nil && (heap.type == MTLHeapTypePlacement || [tex isAliasable]))) {
         [tex release];
         return 0;
     }
@@ -360,6 +393,9 @@ static void disp_probe_encode_and_commit(bs_core_display_t *d, uint32_t ridx, ui
     core_disp_inspect_t *ext   = &d->inspect;
     core_disp_probe_slot_t *rs = &ext->ring[ridx];
     if (!disp_probe_ensure_ring_slot(d, rs, total_bytes)) {
+        bs_nibbler_fault(d->nibbler, "core.display", BS_NIB_LEVEL_WARN,
+                         "probe_ring_alloc_fail", __func__, ridx, 0u,
+                         BS_NIB_FMT_U32, "bytes", (uint32_t)total_bytes);
         disp_probe_clear_ring(rs);
         return;
     }
@@ -367,6 +403,9 @@ static void disp_probe_encode_and_commit(bs_core_display_t *d, uint32_t ridx, ui
     [rs->cb beginCommandBufferWithAllocator:rs->alloc];
     id<MTL4ComputeCommandEncoder> enc = [rs->cb computeCommandEncoder];
     if (!enc) {
+        bs_nibbler_fault(d->nibbler, "core.display", BS_NIB_LEVEL_WARN,
+                         "probe_enc_open_fail", __func__, ridx, rs->item_cnt,
+                         BS_NIB_FMT_U32, "items", rs->item_cnt);
         [rs->cb endCommandBuffer];
         disp_probe_clear_ring(rs);
         return;
@@ -429,7 +468,7 @@ void core_display_drain_probe(bs_core_display_t *d, int wait_ready) {
     if (!d) return;
     core_disp_inspect_t *ext = &d->inspect;
     bs_lock_lock(&ext->probe_lock);
-    ext->draining = 1u;
+    ext->draining++;
     uint64_t max_val = 0ull;
     for (uint32_t r = 0u; r < CORE_DISP_PROBE_RING_SLOTS; r++) {
         if (ext->ring[r].pending_val > max_val) max_val = ext->ring[r].pending_val;
@@ -448,7 +487,7 @@ void core_display_drain_probe(bs_core_display_t *d, int wait_ready) {
     @autoreleasepool {
         disp_probe_consume_ready_locked(d);
     }
-    ext->draining = 0u;
+    if (ext->draining > 0u) ext->draining--;
     bs_lock_unlock(&ext->probe_lock);
 }
 
@@ -528,14 +567,16 @@ int core_disp_inspect_write_mtl_tex(bs_core_display_t *d, id<MTLTexture> tex, co
                          BS_NIB_FMT_U16_PAIR, "dims", ((w & 0xFFFFu) << 16) | (h & 0xFFFFu));
         return BS_CORE_ERR_INVALID;
     }
-    uint32_t bpr = ((w * fe->unit_bytes) + 255u) & ~255u;
-    uint64_t total_bytes = (uint64_t)bpr * (uint64_t)h;
-    if (total_bytes == 0ull || total_bytes > UINT32_MAX) {
+    uint64_t bpr64       = (((uint64_t)w * (uint64_t)fe->unit_bytes) + 255ull) & ~255ull;
+    uint64_t total_bytes = bpr64 * (uint64_t)h;
+    if (bpr64 == 0ull || bpr64 > (uint64_t)UINT32_MAX ||
+        total_bytes == 0ull || total_bytes > (uint64_t)UINT32_MAX) {
         bs_nibbler_fault(d->nibbler, "core.display", BS_NIB_LEVEL_ERROR,
                          "snap_size_overflow", __func__, w, h,
-                         BS_NIB_FMT_U32, "bpr", bpr);
+                         BS_NIB_FMT_U32, "bpr", (uint32_t)bpr64);
         return BS_CORE_ERR_INVALID;
     }
+    uint32_t bpr = (uint32_t)bpr64;
 
     if (d->sync) {
         uint64_t done_n = bs_core_sync_get_contract_v1()->wait_idle(d->sync, 5000u);

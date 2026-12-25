@@ -181,20 +181,20 @@ static void dec_rgb9e5f(const uint8_t *p, float o[4]) {
 static const core_disp_fmt_entry_t kDispFmtTable[] = {
     { 10u,  1u,  1u, 1u, dec_r8u,      CORE_DISP_SNAP_LINEAR     }, /* R8Unorm */
     { 12u,  1u,  1u, 1u, dec_r8s,      CORE_DISP_SNAP_LINEAR     }, /* R8Snorm */
-    { 13u,  1u,  1u, 1u, dec_r8ui,     CORE_DISP_SNAP_LINEAR     }, /* R8Uint */
+    { 13u,  1u,  1u, 1u, dec_r8ui,     CORE_DISP_SNAP_UINT8      }, /* R8Uint */
     { 30u,  2u,  1u, 2u, dec_rg8u,     CORE_DISP_SNAP_LINEAR     }, /* RG8Unorm */
     { 32u,  2u,  1u, 2u, dec_rg8s,     CORE_DISP_SNAP_LINEAR     }, /* RG8Snorm */
     { 20u,  2u,  1u, 1u, dec_r16u,     CORE_DISP_SNAP_LINEAR     }, /* R16Unorm */
     { 22u,  2u,  1u, 1u, dec_r16s,     CORE_DISP_SNAP_LINEAR     }, /* R16Snorm */
-    { 23u,  2u,  1u, 1u, dec_r16ui,    CORE_DISP_SNAP_LINEAR     }, /* R16Uint */
+    { 23u,  2u,  1u, 1u, dec_r16ui,    CORE_DISP_SNAP_UINT16     }, /* R16Uint */
     { 25u,  2u,  1u, 1u, dec_r16f,     CORE_DISP_SNAP_HDR_LINEAR }, /* R16Float */
     { 250u, 2u,  1u, 1u, dec_r16u,     CORE_DISP_SNAP_LINEAR     }, /* Depth16Unorm */
     { 60u,  4u,  1u, 2u, dec_rg16u,    CORE_DISP_SNAP_LINEAR     }, /* RG16Unorm */
-    { 63u,  4u,  1u, 2u, dec_rg16ui,   CORE_DISP_SNAP_LINEAR     }, /* RG16Uint */
+    { 63u,  4u,  1u, 2u, dec_rg16ui,   CORE_DISP_SNAP_UINT16     }, /* RG16Uint */
     { 70u,  4u,  1u, 4u, dec_rgba8u,   CORE_DISP_SNAP_FAST_RGBA8 }, /* RGBA8Unorm */
     { 71u,  4u,  1u, 4u, dec_rgba8u,   CORE_DISP_SNAP_FAST_RGBA8 }, /* RGBA8Unorm_sRGB */
     { 72u,  4u,  1u, 4u, dec_rgba8s,   CORE_DISP_SNAP_LINEAR     }, /* RGBA8Snorm */
-    { 73u,  4u,  1u, 4u, dec_rgba8ui,  CORE_DISP_SNAP_LINEAR     }, /* RGBA8Uint */
+    { 73u,  4u,  1u, 4u, dec_rgba8ui,  CORE_DISP_SNAP_UINT8      }, /* RGBA8Uint */
     { 80u,  4u,  1u, 4u, dec_bgra8u,   CORE_DISP_SNAP_FAST_BGRA8 }, /* BGRA8Unorm */
     { 81u,  4u,  1u, 4u, dec_bgra8u,   CORE_DISP_SNAP_FAST_BGRA8 }, /* BGRA8Unorm_sRGB */
     { 90u,  4u,  1u, 4u, dec_rgb10a2u, CORE_DISP_SNAP_LINEAR     }, /* RGB10A2Unorm */
@@ -202,15 +202,15 @@ static const core_disp_fmt_entry_t kDispFmtTable[] = {
     { 93u,  4u,  1u, 3u, dec_rgb9e5f,  CORE_DISP_SNAP_HDR_LINEAR }, /* RGB9E5Float */
     { 65u,  4u,  1u, 2u, dec_rg16f,    CORE_DISP_SNAP_HDR_LINEAR }, /* RG16Float */
     { 55u,  4u,  1u, 1u, dec_r32f,     CORE_DISP_SNAP_HDR_LINEAR }, /* R32Float */
-    { 53u,  4u,  1u, 1u, dec_r32ui,    CORE_DISP_SNAP_LINEAR     }, /* R32Uint */
+    { 53u,  4u,  1u, 1u, dec_r32ui,    CORE_DISP_SNAP_UINT32     }, /* R32Uint */
     { 252u, 4u,  1u, 1u, dec_r32f,     CORE_DISP_SNAP_LINEAR     }, /* Depth32Float */
     { 110u, 8u,  1u, 4u, dec_rgba16u,  CORE_DISP_SNAP_LINEAR     }, /* RGBA16Unorm */
     { 115u, 8u,  1u, 4u, dec_rgba16f,  CORE_DISP_SNAP_HDR_LINEAR }, /* RGBA16Float */
     { 105u, 8u,  1u, 2u, dec_rg32f,    CORE_DISP_SNAP_HDR_LINEAR }, /* RG32Float */
-    { 103u, 8u,  1u, 2u, dec_rg32ui,   CORE_DISP_SNAP_LINEAR     }, /* RG32Uint */
+    { 103u, 8u,  1u, 2u, dec_rg32ui,   CORE_DISP_SNAP_UINT32     }, /* RG32Uint */
     { 125u, 16u, 1u, 4u, dec_rgba32f,  CORE_DISP_SNAP_HDR_LINEAR }, /* RGBA32Float */
-    { 123u, 16u, 1u, 4u, dec_rgba32ui, CORE_DISP_SNAP_LINEAR     }, /* RGBA32Uint */
-    { 124u, 16u, 1u, 4u, dec_rgba32si, CORE_DISP_SNAP_LINEAR     }, /* RGBA32Sint */
+    { 123u, 16u, 1u, 4u, dec_rgba32ui, CORE_DISP_SNAP_UINT32     }, /* RGBA32Uint */
+    { 124u, 16u, 1u, 4u, dec_rgba32si, CORE_DISP_SNAP_SINT32     }, /* RGBA32Sint */
     { 130u, 8u,  4u, 0u, NULL,         CORE_DISP_SNAP_LINEAR     }, /* BC1_RGBA */
     { 131u, 8u,  4u, 0u, NULL,         CORE_DISP_SNAP_LINEAR     }, /* BC1_RGBA_sRGB */
     { 132u, 16u, 4u, 0u, NULL,         CORE_DISP_SNAP_LINEAR     }, /* BC2_RGBA */
@@ -268,12 +268,15 @@ void core_disp_plan_region(uint32_t mw, uint32_t mh, const core_disp_fmt_entry_t
     if (ay.origin + rh < mh && (rh & mask) != 0u) rh &= ~mask;
     if (rw == 0u) rw = mw;
     if (rh == 0u) rh = mh;
-    uint32_t ux  = (rw + mask) / fe->block_dim;
-    uint32_t uy  = (rh + mask) / fe->block_dim;
-    uint32_t bpr = ((ux * fe->unit_bytes) + 255u) & ~255u;
+    uint32_t ux    = (rw + mask) / fe->block_dim;
+    uint32_t uy    = (rh + mask) / fe->block_dim;
+    uint64_t bpr64 = (((uint64_t)ux * (uint64_t)fe->unit_bytes) + 255ull) & ~255ull;
+    uint64_t tot64 = bpr64 * (uint64_t)uy;
+    uint32_t bpr   = (bpr64 <= (uint64_t)UINT32_MAX) ? (uint32_t)bpr64 : 0u;
+    uint32_t bytes = (bpr != 0u && tot64 <= (uint64_t)UINT32_MAX) ? (uint32_t)tot64 : 0u;
     *out = (core_disp_region_plan_t){
         .xo = ax.origin, .yo = ay.origin, .rw = rw, .rh = rh,
-        .ux = ux, .uy = uy, .bpr = bpr, .bytes = bpr * uy,
+        .ux = ux, .uy = uy, .bpr = bpr, .bytes = bytes,
         .nx = ax.cells, .ny = ay.cells, .step_x = ax.step, .step_y = ay.step,
     };
 }
@@ -388,6 +391,17 @@ static uint8_t snap_f32_to_u8(float v, bool apply_srgb) {
     return (uint8_t)((iv < 0) ? 0 : ((iv > 255) ? 255 : iv));
 }
 
+static uint8_t snap_norm_ch(float v, core_disp_snap_mode_t mode) {
+    switch (mode) {
+        case CORE_DISP_SNAP_UINT8:      return snap_f32_to_u8(v * (1.0f / 255.0f), false);
+        case CORE_DISP_SNAP_UINT16:     return snap_f32_to_u8(v * (1.0f / 65535.0f), false);
+        case CORE_DISP_SNAP_UINT32:     return snap_f32_to_u8(v * (1.0f / 4294967295.0f), false);
+        case CORE_DISP_SNAP_SINT32:     return snap_f32_to_u8(v * (0.5f / 2147483647.0f) + 0.5f, false);
+        case CORE_DISP_SNAP_HDR_LINEAR: return snap_f32_to_u8(v, true);
+        default:                        return snap_f32_to_u8(v, false);
+    }
+}
+
 static void snap_decode_row_rgb8(const uint8_t *src, uint32_t w,
                                  const core_disp_fmt_entry_t *fe, uint8_t *dst_rgb) {
     if (fe->snap_mode == CORE_DISP_SNAP_FAST_BGRA8) {
@@ -406,13 +420,15 @@ static void snap_decode_row_rgb8(const uint8_t *src, uint32_t w,
         }
         return;
     }
-    bool srgb = (fe->snap_mode == CORE_DISP_SNAP_HDR_LINEAR);
     for (uint32_t x = 0u; x < w; x++) {
         float v[4];
         fe->dec(src + (size_t)x * (size_t)fe->unit_bytes, v);
-        dst_rgb[x * 3u + 0u] = snap_f32_to_u8(v[0], srgb);
-        dst_rgb[x * 3u + 1u] = snap_f32_to_u8((fe->chans >= 2u) ? v[1] : v[0], srgb);
-        dst_rgb[x * 3u + 2u] = snap_f32_to_u8((fe->chans >= 3u) ? v[2] : v[0], srgb);
+        float r = v[0];
+        float g = (fe->chans >= 2u) ? v[1] : v[0];
+        float b = (fe->chans >= 3u) ? v[2] : ((fe->chans == 1u) ? v[0] : 0.0f);
+        dst_rgb[x * 3u + 0u] = snap_norm_ch(r, fe->snap_mode);
+        dst_rgb[x * 3u + 1u] = snap_norm_ch(g, fe->snap_mode);
+        dst_rgb[x * 3u + 2u] = snap_norm_ch(b, fe->snap_mode);
     }
 }
 

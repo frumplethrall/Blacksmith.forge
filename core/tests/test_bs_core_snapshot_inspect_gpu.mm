@@ -9,6 +9,8 @@
  *   C6: Whole-surface grid inspection (regions_sampled/regions_nonzero) sees data a centred patch misses
  * Runs under MTL_DEBUG_LAYER=1 on Apple Silicon.
  */
+#import <Foundation/Foundation.h>
+
 #include "core_test_harness.h"
 
 extern "C" {
@@ -416,12 +418,92 @@ static int test_core_readback_buffer_and_d32s8_gpu(core_test_ctx_t *tc) {
     return 0;
 }
 
+static int test_core_display_kind3b_hardening_gpu(core_test_ctx_t *tc) {
+    /* 1. Unknown queue_id rejected cleanly by queue_{signal,wait}_event */
+    bs_event_id ev = tc->yv->create_event(tc->sync, 1u, 0ull);
+    CHECK(BS_EVENT_ID_IS_VALID(ev), "create_event failed");
+    CHECK(tc->dv->queue_signal_event(tc->disp, 99u, ev, 1ull) == BS_CORE_ERR_INVALID,
+          "invalid queue_id must fail signal");
+    CHECK(tc->dv->queue_wait_event(tc->disp, 99u, ev, 1ull) == BS_CORE_ERR_INVALID,
+          "invalid queue_id must fail wait");
+    tc->yv->destroy_event(tc->sync, ev, 0ull);
+
+    /* 2. Non-CAMetalLayer pointer rejected cleanly by pump_overlay_metal_layer */
+    NSObject *not_a_layer = [[NSObject alloc] init];
+    CHECK(tc->dv->pump_overlay_metal_layer(tc->disp, (__bridge void *)not_a_layer) == BS_CORE_ERR_INVALID,
+          "non-CAMetalLayer object must be rejected");
+
+    /* 3. RG8Unorm snapshot writes B=0 (no magenta tint) and R8Uint normalizes (not clipped to 255) */
+    bs_core_texture_desc_t rg_td;
+    (void)bs_mem_zero(NULL, &rg_td, sizeof(rg_td));
+    rg_td.width = 4u; rg_td.height = 4u; rg_td.pixel_format = 30u; /* RG8Unorm */
+    rg_td.mip_levels = 1u; rg_td.sample_count = 1u; rg_td.usage_flags = 1u | 2u;
+    bs_tex_id rg_tex = tc->mv->create_tex(tc->res, &rg_td);
+    CHECK(BS_TEX_ID_IS_VALID(rg_tex), "RG8Unorm tex create failed");
+
+    bs_core_texture_desc_t u8_td = rg_td;
+    u8_td.pixel_format = 13u; /* R8Uint */
+    bs_tex_id u8_tex = tc->mv->create_tex(tc->res, &u8_td);
+    CHECK(BS_TEX_ID_IS_VALID(u8_tex), "R8Uint tex create failed");
+
+    uint8_t rg_data[4u * 4u * 2u], u8_data[4u * 4u];
+    for (uint32_t i = 0u; i < 16u; i++) {
+        rg_data[i * 2u] = 255u; rg_data[i * 2u + 1u] = 0u;
+        u8_data[i]      = 128u;
+    }
+    bs_core_cmd_enc_t *enc = tc->cv->enc_primary(tc->cmd);
+    bs_core_upload_tex_desc_t ud_rg = { 0u, 0u, 4u, 4u, 8u, 0u };
+    bs_core_upload_tex_desc_t ud_u8 = { 0u, 0u, 4u, 4u, 4u, 0u };
+    tc->cv->enc_begin(enc);
+    CHECK(tc->cv->upload_texture(tc->cmd, enc, rg_tex, &ud_rg, rg_data, (uint32_t)sizeof(rg_data)) == BS_CORE_OK,
+          "RG8 upload failed");
+    CHECK(tc->cv->upload_texture(tc->cmd, enc, u8_tex, &ud_u8, u8_data, (uint32_t)sizeof(u8_data)) == BS_CORE_OK,
+          "R8Uint upload failed");
+    tc->cv->enc_end(enc);
+    bs_core_cmd_enc_t *encs[1] = { enc };
+    /* 4. Commit with a non-monotonic frame_n <= last_sub and verify safe GPU completion */
+    uint64_t prev_sub = tc->yv->submitted_serial(tc->sync);
+    tc->dv->commit_encoders(tc->disp, encs, 1u, prev_sub);
+    uint64_t cur_sub = tc->yv->submitted_serial(tc->sync);
+    CHECK(cur_sub > prev_sub, "non-monotonic commit with cmdbuf must advance serial");
+    CHECK(tc->yv->wait_frame(tc->sync, cur_sub, 2000u) == BS_CORE_OK, "wait_frame after non-monotonic commit failed");
+
+    const char *rg_ppm = "/tmp/bs_test_k3b_rg8.ppm";
+    const char *u8_ppm = "/tmp/bs_test_k3b_r8u.ppm";
+    CHECK(tc->dv->snapshot_texture(tc->disp, rg_tex, 0u, rg_ppm) == BS_CORE_OK, "RG8 snapshot failed");
+    CHECK(tc->dv->snapshot_texture(tc->disp, u8_tex, 0u, u8_ppm) == BS_CORE_OK, "R8Uint snapshot failed");
+
+    uint8_t rg_rgb[3] = { 1u, 1u, 1u }, u8_rgb[3] = { 0u, 0u, 0u };
+    FILE *fp = fopen(rg_ppm, "rb");
+    CHECK(fp != NULL, "open RG8 ppm failed");
+    char magic[4] = {}; int w = 0, h = 0, mv = 0;
+    CHECK(fscanf(fp, "%3s %d %d %d", magic, &w, &h, &mv) == 4 && fgetc(fp) != EOF &&
+          fread(rg_rgb, 1u, 3u, fp) == 3u, "read RG8 ppm failed");
+    fclose(fp); unlink(rg_ppm);
+    CHECK(rg_rgb[0] == 255u && rg_rgb[1] == 0u && rg_rgb[2] == 0u,
+          "RG8 snapshot expected (255,0,0), got (%u,%u,%u)", rg_rgb[0], rg_rgb[1], rg_rgb[2]);
+
+    fp = fopen(u8_ppm, "rb");
+    CHECK(fp != NULL, "open R8Uint ppm failed");
+    CHECK(fscanf(fp, "%3s %d %d %d", magic, &w, &h, &mv) == 4 && fgetc(fp) != EOF &&
+          fread(u8_rgb, 1u, 3u, fp) == 3u, "read R8Uint ppm failed");
+    fclose(fp); unlink(u8_ppm);
+    CHECK(u8_rgb[0] >= 127u && u8_rgb[0] <= 129u && u8_rgb[1] == u8_rgb[0] && u8_rgb[2] == u8_rgb[0],
+          "R8Uint snapshot expected (~128,~128,~128), got (%u,%u,%u)", u8_rgb[0], u8_rgb[1], u8_rgb[2]);
+
+    tc->mv->destroy_tex(tc->res, rg_tex, cur_sub + 1ull);
+    tc->mv->destroy_tex(tc->res, u8_tex, cur_sub + 1ull);
+    printf("  [PASS] T_CORE_DISPLAY_KIND3B_HARDENING_GPU (queue_id + CAMetalLayer class + non-mono serial + RG8/R8Uint snapshots)\n");
+    return 0;
+}
+
 int main(void) {
     core_test_ctx_t tc;
     CHECK(core_test_init(&tc, NULL), "core_test_init failed");
     int rc = test_core_inspect_ext_formats_and_log_hygiene_gpu(&tc);
     if (rc == 0) rc = test_core_inspect_whole_surface_grid_gpu(&tc);
     if (rc == 0) rc = test_core_readback_buffer_and_d32s8_gpu(&tc);
+    if (rc == 0) rc = test_core_display_kind3b_hardening_gpu(&tc);
     core_test_destroy(&tc);
     if (rc == 0) {
         printf("=== test_bs_core_snapshot_inspect_gpu: ALL TESTS PASSED ===\n");

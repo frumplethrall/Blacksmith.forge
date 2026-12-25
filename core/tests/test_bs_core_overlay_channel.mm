@@ -248,6 +248,55 @@ int main(void) {
         }
 
         core_test_destroy(&tc);
+
+        /* T5: Headless Core -> bs_core_attach_display(CAMetalLayer) + resize + RGBA8/BGRA8 mailbox + pump */
+        {
+            void *main_ml = bs_window_get_metal_layer(win);
+            bs_core_create_info_t hci;
+            bs_mem_zero(NULL, &hci, sizeof(hci));
+            core_test_ctx_t htc;
+            int ok5 = (main_ml != NULL && core_test_init(&htc, &hci));
+            if (ok5) {
+                bs_core_display_attach_t att;
+                bs_mem_zero(NULL, &att, sizeof(att));
+                att.metal_layer   = main_ml;
+                att.disable_vsync = 1u;
+                int rc_att  = bs_core_attach_display(htc.core, &att);
+                int rc_dup  = bs_core_attach_display(htc.core, &att);
+                htc.dv->resize_layer(htc.disp, 160u, 90u);
+
+                bs_core_texture_desc_t rtd;
+                bs_mem_zero(NULL, &rtd, sizeof(rtd));
+                rtd.width = 64u; rtd.height = 64u; rtd.pixel_format = BS_CORE_FMT_RGBA8_UNORM;
+                rtd.mip_levels = 1u; rtd.sample_count = 1u; rtd.usage_flags = 3u;
+                bs_tex_id rgba_tex = htc.mv->create_tex(htc.res, &rtd);
+                rtd.pixel_format = BS_CORE_FMT_BGRA8_UNORM;
+                bs_tex_id bgra_tex = htc.mv->create_tex(htc.res, &rtd);
+
+                ok5 = (rc_att == BS_CORE_OK && rc_dup == BS_CORE_ERR_INVALID &&
+                       BS_TEX_ID_IS_VALID(rgba_tex) && BS_TEX_ID_IS_VALID(bgra_tex));
+                if (ok5) {
+                    render_and_present(&htc, rgba_tex, 1ull, 0.9f);
+                    (void)htc.yv->wait_frame(htc.sync, 1ull, 2000u);
+                    render_and_present(&htc, bgra_tex, 2ull, 0.3f);
+                    (void)htc.yv->wait_frame(htc.sync, 2ull, 2000u);
+                    int rc_pump = htc.dv->pump_overlay_metal_layer(htc.disp, ovl_ml);
+                    htc.dv->drain_probe(htc.disp);
+                    htc.dv->drain_present(htc.disp);
+                    ok5 = (rc_pump == BS_CORE_OK);
+                }
+                htc.mv->destroy_tex(htc.res, rgba_tex, 3ull);
+                htc.mv->destroy_tex(htc.res, bgra_tex, 3ull);
+                core_test_destroy(&htc);
+            }
+            if (!ok5) {
+                fprintf(stderr, "[FAIL] T5_KIND3B_CAMETALLAYER_ATTACH_RESIZE_AND_PUMP\n");
+                fails++;
+            } else {
+                printf("[PASS] T5_KIND3B_CAMETALLAYER_ATTACH_RESIZE_AND_PUMP: attach + resize + RGBA8/BGRA8 mailbox + pump + drain\n");
+            }
+        }
+
         bs_window_overlay_destroy(win, ovl_id);
         bs_window_destroy(win);
     }
