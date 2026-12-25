@@ -24,10 +24,10 @@ VKAPI_ATTR VkBool32 VKAPI_CALL vkGetPhysicalDeviceWin32PresentationSupportKHR(Vk
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32SurfaceCreateInfoKHR *ci,
                                                        const VkAllocationCallbacks *al, VkSurfaceKHR *pSurf) {
     (void)al;
-    if (inst && ci && ci->hwnd) {
-        bs_vk_fe_inst_attach_native_window(inst, (void *)ci->hwnd);
-    }
-    if (pSurf) *pSurf = (VkSurfaceKHR)(uintptr_t)inst;
+    if (pSurf) *pSurf = VK_NULL_HANDLE;
+    if (!inst || !ci || !pSurf) return VK_ERROR_INITIALIZATION_FAILED;
+    if (ci->hwnd) bs_vk_fe_inst_attach_native_window(inst, (void *)ci->hwnd);
+    *pSurf = (VkSurfaceKHR)(uintptr_t)inst;
     return VK_SUCCESS;
 }
 
