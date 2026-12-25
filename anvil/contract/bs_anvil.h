@@ -37,6 +37,27 @@ extern "C" {
 #define BS_ANVIL_MAX_TILE_IB              32768u  /* Apple Silicon 32 KiB TBDR imageblock budget */
 #define BS_ANVIL_MAX_COLOR_BPP_PER_SAMPLE 128u    /* Apple Silicon max color bytes/px/sample */
 #define BS_ANVIL_TVB_SPLIT_WEIGHT_DEFAULT 262144u /* Default per-pass TVB primitive-weight fusion cap */
+#define BS_ANVIL_MEMLESS_PROMO_FRAMES     2u      /* Clean transient-only frames before auto-memoryless */
+#define BS_ANVIL_ATT_UNUSED               0xFFu   /* Unmapped logical color attachment slot */
+
+/* Pass-fusion planner flags (bs_anvil_plan_pass_fusion / bs_anvil_stream_rec_pass_begin_ex) */
+#define BS_ANVIL_FUSE_ALLOW_UNION         (1u << 0) /* Allow promoting prior pass to A U B in stream */
+#define BS_ANVIL_FUSE_LIVE_ENCODER        (1u << 1) /* Live open encoder: subset/exact only */
+
+/* Subset / superset / permutation pass fusion outcomes (bs_anvil_fusion_plan_t.kind) */
+#define BS_ANVIL_FUSE_NONE                0u
+#define BS_ANVIL_FUSE_EXACT               1u
+#define BS_ANVIL_FUSE_SUBSET              2u
+#define BS_ANVIL_FUSE_UNION               3u
+
+/* Pass fusion rejection reasons (bs_anvil_fusion_plan_t.reject) */
+#define BS_ANVIL_FUSE_REJ_NONE            0u
+#define BS_ANVIL_FUSE_REJ_SHAPE           1u
+#define BS_ANVIL_FUSE_REJ_CLEAR           2u
+#define BS_ANVIL_FUSE_REJ_TILE_SRAM       3u
+#define BS_ANVIL_FUSE_REJ_TVB             4u
+#define BS_ANVIL_FUSE_REJ_ATT_CAP         5u
+#define BS_ANVIL_FUSE_REJ_EXT             6u
 
 /* Texture flags tracked by Anvil's logical->physical P3b map */
 #define BS_ANVIL_TEX_VALID      (1u << 0)
@@ -45,6 +66,55 @@ extern "C" {
 #define BS_ANVIL_TEX_CLEARED    (1u << 3)
 #define BS_ANVIL_TEX_MEMORYLESS (1u << 4)
 #define BS_ANVIL_TEX_PINNED     (1u << 5) /* Externally pinned (e.g. bindless): no P3b swap */
+
+/* Transient placement-heap texture lifetime scopes (bs_anvil_transient_acquire_tex) */
+#define BS_ANVIL_TRANS_SCOPE_PASS  0u        /* Caller releases at end of pass/blit/resolve */
+#define BS_ANVIL_TRANS_SCOPE_FRAME (1u << 0) /* Anvil auto-releases at bs_anvil_end_frame */
+
+/* Anvil-owned low-byte Metal texture usage bits (keeps lossless compression rules centralized) */
+#define BS_ANVIL_TEX_USE_SHADER_READ   (1u << 0)
+#define BS_ANVIL_TEX_USE_RENDER_TARGET (1u << 1)
+#define BS_ANVIL_TEX_USE_SHADER_WRITE  (1u << 2) /* Disables Apple Silicon lossless compression */
+#define BS_ANVIL_TEX_USE_SHARED        (1u << 3)
+#define BS_ANVIL_TEX_USE_FORMAT_VIEW   (1u << 4) /* Disables Apple Silicon lossless compression */
+#define BS_ANVIL_TEX_USE_MEMORYLESS    (1u << 5)
+#define BS_ANVIL_TEX_USE_SWIZZLE_BGRA  (1u << 6)
+#define BS_ANVIL_TEX_USE_NO_GPU_OPT    (1u << 7) /* Disables Apple Silicon lossless compression */
+#define BS_ANVIL_TEX_USE_LOSSY         (1u << 12)/* Opt-in Apple8+ Temper-gated lossy compression */
+#define BS_ANVIL_TEX_USE_MASK          (0xFFu | BS_ANVIL_TEX_USE_LOSSY)
+#define BS_ANVIL_HOT_UPLOAD_FRAMES     3u        /* Consecutive upload frames before Private->Shared */
+#define BS_ANVIL_COLD_UPLOAD_FRAMES    4u        /* Consecutive quiet frames before Shared->Private */
+
+/* Stateless texture policy request flags (bs_anvil_tex_usage_req_t.req_flags) */
+#define BS_ANVIL_TEX_REQ_IS_RT              (1u << 0)
+#define BS_ANVIL_TEX_REQ_EXPLICIT_TRANSIENT (1u << 1) /* Guest explicit transient -> immediate memoryless */
+#define BS_ANVIL_TEX_REQ_NO_EXT_READ        (1u << 2) /* Pure attachment-only -> immediate memoryless */
+#define BS_ANVIL_TEX_REQ_MEMLESS_ELIGIBLE   (1u << 3) /* 2D single-mip/layer non-ext/swap/linear RT */
+#define BS_ANVIL_TEX_REQ_ALLOW_DEFER_WRITE  (1u << 4) /* Defer SHADER_WRITE until actually required */
+#define BS_ANVIL_TEX_REQ_ALLOW_DEFER_PFV    (1u << 5) /* Defer FORMAT_VIEW until view requires it */
+#define BS_ANVIL_TEX_REQ_ALLOW_LOSSY        (1u << 6) /* Opt-in lossy compression (when HW+Temper allow) */
+#define BS_ANVIL_TEX_REQ_DYNAMIC_UPLOAD     (1u << 7) /* Streaming texture: start Shared, track cold demote */
+#define BS_ANVIL_TEX_REQ_PIN_SHARED         (1u << 8) /* Host-mapped linear texture: never demote to Private */
+
+/* Live per-slot texture policy flags (bs_anvil_tex_usage_plan_t.policy_flags) */
+#define BS_ANVIL_TEX_POL_LOSSLESS           (1u << 0) /* Private + GPU-optimized + no write/pfv + uncompressed */
+#define BS_ANVIL_TEX_POL_MEMLESS_CAND       (1u << 1) /* Non-transient RT eligible for history promotion */
+#define BS_ANVIL_TEX_POL_PROMOTE_MEMLESS    (1u << 2) /* Clean streak reached: safe to promote on next pass */
+#define BS_ANVIL_TEX_POL_EXT_READ_SEEN      (1u << 3) /* External read/copy/bindless seen: never promote */
+#define BS_ANVIL_TEX_POL_EXPLICIT_TRANSIENT (1u << 4) /* Guest explicitly marked transient */
+#define BS_ANVIL_TEX_POL_LOSSY              (1u << 5) /* Active Apple8+ MTLTextureCompressionTypeLossy */
+#define BS_ANVIL_TEX_POL_HOT_SHARED         (1u << 6) /* Managed hot-upload Shared texture (cold-demotable) */
+#define BS_ANVIL_TEX_POL_PIN_SHARED         (1u << 7) /* Pinned Shared texture (never cold-demoted) */
+
+/* Action returned by bs_anvil_tex_require_usage / note_external_read / note_upload / check_cold */
+typedef enum bs_anvil_tex_action {
+    BS_ANVIL_TEX_ACT_NONE             = 0, /* Existing physical texture satisfies requirement */
+    BS_ANVIL_TEX_ACT_PROMOTE_COPY     = 1, /* Private texture gained usage bits: recreate & copy texels */
+    BS_ANVIL_TEX_ACT_RECREATE_INPLACE = 2, /* Memoryless texture demoted before write: recreate in place */
+    BS_ANVIL_TEX_ACT_DEMOTE_LOSS      = 3, /* Memoryless texture demoted after write: recreate & warn */
+    BS_ANVIL_TEX_ACT_MIGRATE_SHARED   = 4, /* Hot Private texture: recreate Shared for zero-staging upload */
+    BS_ANVIL_TEX_ACT_MIGRATE_PRIVATE  = 5  /* Cold Shared texture: recreate Private + copy to restore HW comp */
+} bs_anvil_tex_action_t;
 
 /* Apple Silicon TBDR Hidden Surface Removal (HSR) draw sort buckets */
 typedef enum bs_anvil_hsr_bucket {
@@ -68,7 +138,10 @@ typedef enum bs_anvil_op_kind {
     BS_ANVIL_OP_POLISH_FX         = 10u,
     BS_ANVIL_OP_POLISH_POSTFX     = 11u,
     BS_ANVIL_OP_POLISH_TAKEOVER   = 12u,
-    BS_ANVIL_OP_COUNT             = 13u
+    BS_ANVIL_OP_COLOR_MAP         = 13u,
+    BS_ANVIL_OP_GEN_MIPMAPS       = 14u,
+    BS_ANVIL_OP_UNPACK_TEX        = 15u,
+    BS_ANVIL_OP_COUNT             = 16u
 } bs_anvil_op_kind_t;
 
 /* Forward-declared Core / Nibbler contracts (zero Core contract headers leaked into SDK) */
@@ -82,6 +155,7 @@ struct bs_core_polish_contract_v1;
 struct bs_core_texture_desc;
 struct bs_core_heap_alloc;
 struct bs_core_heap_stats;
+struct bs_core_heap_interval;
 struct bs_core_pass_desc;
 struct bs_core_pass_ext;
 struct bs_core_blit_copy;
@@ -189,6 +263,79 @@ typedef struct bs_anvil_stats {
     uint64_t fusion_splits_tbdr;
 } bs_anvil_stats_t;
 
+typedef struct bs_anvil_tex_usage_req {
+    uint32_t mtl_fmt;
+    uint32_t declared_usage; /* Low-byte BS_ANVIL_TEX_USE_* bits requested by guest */
+    uint32_t req_flags;      /* BS_ANVIL_TEX_REQ_* */
+    uint32_t mips;
+    uint32_t layers;
+    uint32_t samples;
+} bs_anvil_tex_usage_req_t;
+
+typedef struct bs_anvil_tex_usage_plan {
+    uint32_t active_usage;   /* Low-byte BS_ANVIL_TEX_USE_* bits for initial Metal texture */
+    uint32_t deferred_usage; /* Low-byte BS_ANVIL_TEX_USE_* bits held back for compression */
+    uint32_t policy_flags;   /* BS_ANVIL_TEX_POL_* */
+} bs_anvil_tex_usage_plan_t;
+
+typedef struct bs_anvil_tex_policy_stats {
+    uint32_t size;
+    uint32_t lossless_live;
+    uint32_t memless_promoted;
+    uint32_t memless_demoted;
+    uint32_t usage_promotions;
+    uint32_t compression_broken;
+    uint32_t demote_losses;
+} bs_anvil_tex_policy_stats_t;
+
+/* Legacy DX7-DX9 / non-native packed texture GPU unpack formats (BS_SMELTER_UTIL_UNPACK_LEGACY). */
+typedef enum bs_anvil_unpack_fmt {
+    BS_ANVIL_UNPACK_RGB8_TO_RGBA8     = 0u,
+    BS_ANVIL_UNPACK_BGR8_TO_RGBA8     = 1u,
+    BS_ANVIL_UNPACK_P8_LUT_RGBA8      = 2u,
+    BS_ANVIL_UNPACK_L8A8_TO_RGBA8     = 3u,
+    BS_ANVIL_UNPACK_L8_TO_RGBA8       = 4u,
+    BS_ANVIL_UNPACK_X1R5G5B5_TO_RGBA8 = 5u,
+    BS_ANVIL_UNPACK_R5G6B5_TO_RGBA8   = 6u,
+    BS_ANVIL_UNPACK_A4R4G4B4_TO_RGBA8 = 7u
+} bs_anvil_unpack_fmt_t;
+
+#define BS_ANVIL_UNPACK_FLAG_ALPHA1   (1u << 0) /* Preserve 1-bit alpha for A1R5G5B5 (else force 1.0) */
+#define BS_ANVIL_UNPACK_FLAG_GEN_MIPS (1u << 1) /* Chain hardware generateMipmapsForTexture after unpack */
+
+typedef struct bs_anvil_unpack_desc {
+    uint32_t fmt_kind;      /* bs_anvil_unpack_fmt_t (0..7) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t src_row_pitch; /* Bytes per row in src_buf (0 -> tightly packed default) */
+    uint32_t src_offset;    /* Byte offset into src_buf */
+    uint32_t dst_mip;       /* Target mip level */
+    uint32_t dst_slice;     /* Target slice (0 for 2D) */
+    uint32_t flags;         /* BS_ANVIL_UNPACK_FLAG_* */
+} bs_anvil_unpack_desc_t;
+
+typedef struct bs_anvil_upload_stats {
+    uint32_t size;
+    uint32_t lossy_live;
+    uint64_t promoted_shared;
+    uint64_t demoted_private;
+    uint64_t mipmaps_generated;
+    uint64_t legacy_unpacks;
+} bs_anvil_upload_stats_t;
+
+typedef struct bs_anvil_heap_alias_stats {
+    uint32_t size;
+    uint32_t active_entries;
+    uint32_t cached_entries;
+    uint32_t standalone_fallbacks;
+    uint64_t heap_bytes;
+    uint64_t peak_logical_bytes;
+    uint64_t alias_hits;
+    uint64_t cache_hits;
+    uint64_t alias_barriers;
+    uint64_t heap_grows;
+} bs_anvil_heap_alias_stats_t;
+
 typedef struct bs_anvil_stream_stats {
     uint32_t ops_recorded;
     uint32_t ops_executed;
@@ -202,6 +349,138 @@ typedef struct bs_anvil_stream_stats {
     uint32_t fusion_splits_tile_sram;
     uint32_t peak_tvb_weight;
 } bs_anvil_stream_stats_t;
+
+typedef struct bs_anvil_pass_spec {
+    const bs_pass_sig_t            *sig;
+    const struct bs_core_pass_desc *desc;
+    const struct bs_core_pass_ext  *ext; /* Optional */
+    const bs_anvil_pass_ids_t      *ids;
+} bs_anvil_pass_spec_t;
+
+typedef struct bs_anvil_fusion_plan {
+    uint8_t       kind;              /* BS_ANVIL_FUSE_{NONE,EXACT,SUBSET,UNION} */
+    uint8_t       reject;            /* BS_ANVIL_FUSE_REJ_* */
+    uint8_t       map_count;         /* Valid logical_to_physical entries (0..8) */
+    uint8_t       needs_color_map;   /* 1 = setColorAttachmentMap + FLEX_COLOR_MAP PSO needed */
+    uint8_t       union_color_count; /* Resulting physical color count (0..8) */
+    uint8_t       add_mask;          /* Bitmask of next_pass logical slots appended in UNION */
+    uint8_t       pad_[2];
+    uint8_t       logical_to_physical[BS_ABI_MAX_COLOR_ATTS];
+    bs_pass_sig_t union_sig;         /* Resulting physical pass signature */
+} bs_anvil_fusion_plan_t;
+
+typedef struct bs_anvil_fusion_stats {
+    uint32_t size;
+    uint32_t pad_;
+    uint64_t exact_fused;
+    uint64_t subset_fused;
+    uint64_t superset_fused;
+    uint64_t color_maps_emitted;
+    uint64_t split_shape;
+    uint64_t split_clear;
+    uint64_t split_tile_sram;
+    uint64_t split_tvb;
+} bs_anvil_fusion_stats_t;
+
+/* Parallel command-buffer stitching segment flags (Metal 4 Suspending/Resuming). */
+#define BS_ANVIL_PAR_SEG_HAS_PRIOR_NON_RENDER (1u << 0) /* compute/blit/AS/ML before first pass */
+#define BS_ANVIL_PAR_SEG_HAS_TRAIL_NON_RENDER (1u << 1) /* compute/blit/AS/ML after last pass */
+#define BS_ANVIL_PAR_SEG_MULTI_PASS           (1u << 2) /* segment opens >1 render pass */
+#define BS_ANVIL_PAR_SEG_EXPLICIT_SUSPEND     (1u << 3) /* guest requested Suspending */
+#define BS_ANVIL_PAR_SEG_EXPLICIT_RESUME      (1u << 4) /* guest requested Resuming */
+
+typedef struct bs_anvil_parallel_pass_info {
+    bs_anvil_pass_spec_t first_pass;
+    bs_anvil_pass_spec_t last_pass;
+    uint32_t             seg_flags; /* BS_ANVIL_PAR_SEG_* */
+} bs_anvil_parallel_pass_info_t;
+
+typedef struct bs_anvil_stitch_stats {
+    uint32_t size;
+    uint32_t pad_;
+    uint64_t single_enc_stitched; /* cross-stream passes stitched onto 1 encoder */
+    uint64_t parallel_chains;     /* multi-CB Suspending->Resuming chains emitted */
+    uint64_t parallel_cbs;        /* total CBs stitched into parallel chains */
+    uint64_t parallel_rejected;   /* adjacent parallel pairs rejected by Metal 4 rules */
+} bs_anvil_stitch_stats_t;
+
+/* Active HSR draw-bucketing flags (Kind 5: OPAQUE hoisted before DISCARD per hazard epoch). */
+#define BS_ANVIL_HSR_DRAW_DEPTH_ORDERED  (1u << 0) /* monotonic depth test + depthWrite=1 */
+#define BS_ANVIL_HSR_DRAW_SIDE_EFFECT    (1u << 1) /* UAV / SSBO / storage-image / atomic write */
+#define BS_ANVIL_HSR_DRAW_STENCIL_WR     (1u << 2) /* modifies stencil attachment */
+#define BS_ANVIL_HSR_DRAW_QUERY_ACTIVE   (1u << 3) /* occlusion / stats query active */
+#define BS_ANVIL_HSR_DRAW_DEPTH_BIAS     (1u << 4) /* polygon offset / decal draw */
+#define BS_ANVIL_HSR_DRAW_PINNED         (1u << 5) /* barrier or explicit submission lock */
+#define BS_ANVIL_HSR_LANE_FROM_PSO       0xFFu     /* read lane from bs_pso_id[63:56] */
+
+typedef struct bs_anvil_hsr_draw {
+    bs_pso_id pso_id;
+    uint8_t   lane_override; /* BS_ANVIL_HSR_LANE_FROM_PSO or BS_PSO_TBDR_LANE_* */
+    uint8_t   pad_[3];
+    uint32_t  flags;         /* BS_ANVIL_HSR_DRAW_* */
+} bs_anvil_hsr_draw_t;
+
+typedef struct bs_anvil_hsr_plan {
+    uint32_t reordered;      /* 1 if permutation differs from identity */
+    uint32_t opaque_hoisted; /* total OPAQUE draws hoisted ahead of DISCARD */
+    uint32_t epochs;         /* number of reorderable epochs scanned */
+    uint32_t hazard_splits;  /* number of epoch boundaries forced by hazards/blending */
+} bs_anvil_hsr_plan_t;
+
+/* On-chip 1:1 deferred subpass fusion planner (Kind 5: Tile SRAM programmable blending). */
+#define BS_ANVIL_DEF_MAX_SUBPASSES       8u
+#define BS_ANVIL_DEF_SUB_MULTIVIEW       (1u << 0)
+#define BS_ANVIL_DEF_SUB_DEPTH_RO        (1u << 1)
+#define BS_ANVIL_DEF_REJ_NONE            0u
+#define BS_ANVIL_DEF_REJ_NO_INPUTS       1u
+#define BS_ANVIL_DEF_REJ_ATT_CAP         2u
+#define BS_ANVIL_DEF_REJ_TILE_SRAM       3u
+#define BS_ANVIL_DEF_REJ_NON_COLOR_IN    4u
+#define BS_ANVIL_DEF_REJ_SHAPE           5u
+
+typedef struct bs_anvil_rp_att_desc {
+    uint16_t mtl_fmt;
+    uint8_t  sample_count;
+    uint8_t  load_op;  /* BS_CORE_LOAD_* */
+    uint8_t  store_op; /* BS_CORE_STORE_* */
+    uint8_t  ext_use;  /* 1 if read/exported externally after the render pass */
+    uint16_t pad_;
+} bs_anvil_rp_att_desc_t;
+
+typedef struct bs_anvil_subpass_desc {
+    uint8_t color_count;
+    uint8_t input_count;
+    uint8_t resolve_mask; /* bit k = color_atts[k] resolves */
+    uint8_t flags;        /* BS_ANVIL_DEF_SUB_* */
+    int8_t  color_atts[BS_ABI_MAX_COLOR_ATTS];
+    int8_t  input_atts[BS_ABI_MAX_COLOR_ATTS];
+    int8_t  depth_att;
+    int8_t  pad_[3];
+} bs_anvil_subpass_desc_t;
+
+typedef struct bs_anvil_deferred_plan {
+    uint8_t  fused;
+    uint8_t  union_color_cnt;
+    uint8_t  group_end_subpass;
+    uint8_t  reject_reason; /* BS_ANVIL_DEF_REJ_* */
+    int8_t   union_atts[BS_ABI_MAX_COLOR_ATTS];
+    int8_t   out_slot[BS_ANVIL_DEF_MAX_SUBPASSES][BS_ABI_MAX_COLOR_ATTS];
+    int8_t   in_slot[BS_ANVIL_DEF_MAX_SUBPASSES][BS_ABI_MAX_COLOR_ATTS];
+    uint32_t internal_memless_mask; /* bit p = union_atts[p] strictly on-chip */
+    uint32_t tile_ib_bytes;         /* union Tile-SRAM imageblock bytes */
+} bs_anvil_deferred_plan_t;
+
+typedef struct bs_anvil_hsr_deferred_stats {
+    uint32_t size;
+    uint32_t pad_;
+    uint64_t hsr_epochs_reordered;
+    uint64_t hsr_opaque_hoisted;
+    uint64_t hsr_hazard_splits;
+    uint64_t def_passes_fused;
+    uint64_t def_subpasses_merged;
+    uint64_t def_memless_atts;
+    uint64_t def_splits_tile_sram;
+} bs_anvil_hsr_deferred_stats_t;
 
 /* Pure stateless format, pass-signature fusion [A2], imageblock & HSR helpers. */
 uint32_t bs_anvil_fmt_block_info(uint32_t mtl_fmt, uint32_t *out_bw, uint32_t *out_bh);
@@ -228,6 +507,18 @@ void        bs_anvil_get_stats(const bs_anvil_t *anvil, bs_anvil_stats_t *out_st
 void bs_anvil_register_tex(bs_anvil_t *anvil, uint32_t slot, uint32_t gen, bs_tex_id tex_id,
                            uint32_t w, uint32_t h, uint32_t mtl_fmt,
                            uint32_t mips, uint32_t samples, uint8_t flags);
+void bs_anvil_register_tex_ex(bs_anvil_t *anvil, uint32_t slot, uint32_t gen, bs_tex_id tex_id,
+                              uint32_t w, uint32_t h, uint32_t mtl_fmt,
+                              uint32_t mips, uint32_t samples, uint8_t flags,
+                              const bs_anvil_tex_usage_plan_t *plan);
+void bs_anvil_plan_tex_usage(const bs_anvil_tex_usage_req_t *req, bs_anvil_tex_usage_plan_t *out);
+int  bs_anvil_tex_require_usage(bs_anvil_t *anvil, uint32_t slot, uint32_t need_bits,
+                                uint32_t *out_new_active_usage);
+void bs_anvil_tex_note_pass_use(bs_anvil_t *anvil, uint32_t slot, int transient_only);
+int  bs_anvil_tex_note_external_read(bs_anvil_t *anvil, uint32_t slot,
+                                     uint32_t *out_new_active_usage);
+int  bs_anvil_tex_should_promote_memless(const bs_anvil_t *anvil, uint32_t slot);
+void bs_anvil_get_tex_policy_stats(const bs_anvil_t *anvil, bs_anvil_tex_policy_stats_t *out);
 void bs_anvil_register_tex_view(bs_anvil_t *anvil, uint32_t view_slot, uint32_t view_gen,
                                 bs_tex_id view_tex_id, uint32_t parent_slot,
                                 uint32_t mtl_fmt, uint32_t mips);
@@ -257,6 +548,19 @@ int  bs_anvil_heap_pool_release_buf(bs_anvil_t *anvil, bs_buf_id buf_id,
 int  bs_anvil_heap_pool_release_tex(bs_anvil_t *anvil, bs_tex_id tex_id,
                                     const struct bs_core_heap_alloc *alloc);
 int  bs_anvil_heap_pool_stats(const bs_anvil_t *anvil, struct bs_core_heap_stats *out_stats);
+
+/* Frame-graph placement MTLHeap lifetime planner & transient texture aliasing (Kind 2). */
+int  bs_anvil_heap_plan_frame(const bs_anvil_t *anvil,
+                              const struct bs_core_heap_interval *reqs, uint32_t count,
+                              uint64_t *out_offsets, uint8_t *out_aliases,
+                              uint64_t *out_total_bytes, uint32_t *out_aliased_count);
+int  bs_anvil_transient_acquire_tex(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc,
+                                    const struct bs_core_texture_desc *desc,
+                                    uint32_t scope_flags, uint64_t retire_serial,
+                                    bs_tex_id *out_tex, uint32_t *out_handle);
+void bs_anvil_transient_release_tex(bs_anvil_t *anvil, uint32_t handle, uint64_t retire_serial);
+void bs_anvil_transient_get_stats(const bs_anvil_t *anvil,
+                                  bs_anvil_heap_alias_stats_t *out_stats);
 
 /* Per-recording-stream handle [A4]: op-packet recording, pass fusion [A2], deferred clears & merge. */
 bs_anvil_stream_t *bs_anvil_stream_create(bs_anvil_t *anvil);
@@ -294,10 +598,24 @@ void bs_anvil_optimize_pass_ops(bs_anvil_t *anvil, struct bs_core_pass_desc *bp,
                                 int color0_dead_after_pass, uint32_t extra_dead_mask);
 
 /* Op-packet recording on bs_anvil_stream_t [A1]/[A2]/[A4] (replayed in order on execute/merge). */
+int  bs_anvil_plan_pass_fusion(const bs_anvil_t *anvil,
+                               const bs_anvil_pass_spec_t *open_pass,
+                               const bs_anvil_pass_spec_t *next_pass,
+                               uint32_t fuse_flags,
+                               bs_anvil_fusion_plan_t *out_plan);
+void bs_anvil_get_fusion_stats(const bs_anvil_t *anvil, bs_anvil_fusion_stats_t *out_stats);
 int  bs_anvil_stream_rec_pass_begin(bs_anvil_stream_t *stream, const bs_pass_sig_t *sig,
                                     const struct bs_core_pass_desc *desc,
                                     const struct bs_core_pass_ext *ext_or_null,
                                     const bs_anvil_pass_ids_t *ids);
+int  bs_anvil_stream_rec_pass_begin_ex(bs_anvil_stream_t *stream, const bs_pass_sig_t *sig,
+                                       const struct bs_core_pass_desc *desc,
+                                       const struct bs_core_pass_ext *ext_or_null,
+                                       const bs_anvil_pass_ids_t *ids,
+                                       uint32_t fuse_flags,
+                                       bs_anvil_fusion_plan_t *out_plan);
+int  bs_anvil_stream_rec_color_attachment_map(bs_anvil_stream_t *stream, uint32_t count,
+                                              const uint8_t *logical_to_physical);
 int  bs_anvil_stream_rec_pass_end(bs_anvil_stream_t *stream);
 int  bs_anvil_stream_rec_barrier(bs_anvil_stream_t *stream);
 int  bs_anvil_stream_rec_stage_barrier(bs_anvil_stream_t *stream,
@@ -336,12 +654,39 @@ void bs_anvil_stream_note_pso_draw(bs_anvil_stream_t *stream, bs_pso_id pso_id,
 int  bs_anvil_stream_execute(bs_anvil_stream_t *stream, struct bs_core_cmd_enc *enc);
 int  bs_anvil_merge_streams(bs_anvil_t *anvil, bs_anvil_stream_t *const *streams,
                             uint32_t stream_count, struct bs_core_cmd_enc *enc);
+int  bs_anvil_plan_parallel_stitch(const bs_anvil_t *anvil,
+                                   const bs_anvil_parallel_pass_info_t *segments,
+                                   uint32_t seg_count,
+                                   uint32_t *out_encoder_opts);
+int  bs_anvil_merge_streams_parallel(bs_anvil_t *anvil,
+                                     bs_anvil_stream_t *const *streams,
+                                     struct bs_core_cmd_enc *const *encs,
+                                     uint32_t count);
+void bs_anvil_get_stitch_stats(const bs_anvil_t *anvil,
+                               bs_anvil_stitch_stats_t *out_stats);
+
+/* Active HSR draw bucketing & 1:1 on-chip deferred subpass fusion planners (Kind 5). */
+int  bs_anvil_plan_hsr_order(bs_anvil_t *anvil,
+                             const bs_anvil_hsr_draw_t *draws,
+                             uint32_t count,
+                             uint32_t *out_order,
+                             bs_anvil_hsr_plan_t *out_plan);
+int  bs_anvil_plan_deferred_fusion(bs_anvil_t *anvil,
+                                   const bs_anvil_rp_att_desc_t *atts,
+                                   uint32_t att_cnt,
+                                   const bs_anvil_subpass_desc_t *subs,
+                                   uint32_t sub_cnt,
+                                   bs_anvil_deferred_plan_t *out_plan);
+void bs_anvil_get_hsr_deferred_stats(const bs_anvil_t *anvil,
+                                     bs_anvil_hsr_deferred_stats_t *out_stats);
 
 /* Direct immediate emission onto an active core_command encoder (for direct-stream callers). */
 int  bs_anvil_emit_begin_pass(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc,
                               const struct bs_core_pass_desc *desc,
                               const struct bs_core_pass_ext *ext_or_null,
                               const bs_anvil_pass_ids_t *ids);
+int  bs_anvil_emit_color_attachment_map(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc,
+                                        uint32_t count, const uint8_t *logical_to_physical);
 int  bs_anvil_emit_end_pass(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc);
 int  bs_anvil_emit_barrier(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc);
 int  bs_anvil_emit_stage_barrier(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc,
@@ -375,6 +720,19 @@ int  bs_anvil_emit_polish_takeover(bs_anvil_t *anvil, struct bs_core_cmd_enc *en
 int  bs_anvil_emit_polish_alias_selftest(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc,
                                          bs_tex_id out_a_id, bs_tex_id out_b_id,
                                          uint32_t width, uint32_t height);
+
+/* Unified hot/cold upload policy, hardware mipgen, and legacy GPU unpack (Kind 6). */
+int  bs_anvil_tex_note_upload(bs_anvil_t *anvil, uint32_t slot, uint32_t *out_new_active_usage);
+int  bs_anvil_tex_check_cold_demote(bs_anvil_t *anvil, uint32_t slot, uint32_t *out_new_active_usage);
+int  bs_anvil_emit_gen_mipmaps(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc, bs_tex_id tex_id);
+int  bs_anvil_stream_rec_gen_mipmaps(bs_anvil_stream_t *stream, bs_tex_id tex_id);
+int  bs_anvil_emit_unpack_tex(bs_anvil_t *anvil, struct bs_core_cmd_enc *enc, bs_cpso_id unpack_cpso,
+                              bs_buf_id src_buf, bs_buf_id pal_buf_or_null, bs_tex_id dst_tex,
+                              const bs_anvil_unpack_desc_t *desc);
+int  bs_anvil_stream_rec_unpack_tex(bs_anvil_stream_t *stream, bs_cpso_id unpack_cpso,
+                                    bs_buf_id src_buf, bs_buf_id pal_buf_or_null, bs_tex_id dst_tex,
+                                    const bs_anvil_unpack_desc_t *desc);
+void bs_anvil_get_upload_stats(const bs_anvil_t *anvil, bs_anvil_upload_stats_t *out_stats);
 
 #ifdef __cplusplus
 }

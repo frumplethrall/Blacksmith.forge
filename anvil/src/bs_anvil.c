@@ -59,6 +59,7 @@ static constexpr uint8_t kAnvilFmtBpp[256] = {
     [110] = 8u, [112] = 8u, [113] = 8u, [114] = 8u, [115] = 8u,
     [120] = 12u, [121] = 12u, [122] = 12u,
     [123] = 16u, [124] = 16u, [125] = 16u,
+    [253] = 1u,  [255] = 4u,
 };
 
 /* O(1) sRGB -> linear MTLPixelFormat mapping table (0 = unchanged). */
@@ -84,7 +85,10 @@ uint32_t bs_anvil_fmt_block_info(uint32_t mtl_fmt, uint32_t *out_bw, uint32_t *o
 }
 
 uint32_t bs_anvil_fmt_bpp(uint32_t mtl_fmt) {
-    return (mtl_fmt < 256u) ? (uint32_t)kAnvilFmtBpp[mtl_fmt] : 0u;
+    if (mtl_fmt < 256u) return (uint32_t)kAnvilFmtBpp[mtl_fmt];
+    if (mtl_fmt == 260u || mtl_fmt == 261u) return 8u; /* Depth32Float_Stencil8 / X32_Stencil8 */
+    if (mtl_fmt == 262u) return 4u;                    /* X24_Stencil8 */
+    return 0u;
 }
 
 uint32_t bs_anvil_fmt_strip_srgb(uint32_t mtl_fmt) {
@@ -192,13 +196,23 @@ static uint64_t anvil_map_load(const bs_anvil_t *a, uint32_t slot) {
     return __atomic_load_n(&a->slots[slot].map, __ATOMIC_ACQUIRE);
 }
 
-static void anvil_map_store(bs_anvil_t *a, uint32_t slot, uint32_t phys, uint32_t gen, bs_tex_id tid) {
+static void anvil_update_max_slot(bs_anvil_t *a, uint32_t slot) {
+    uint32_t cur = __atomic_load_n(&a->max_reg_slot, __ATOMIC_RELAXED);
+    while (slot > cur) {
+        if (__atomic_compare_exchange_n(&a->max_reg_slot, &cur, slot, 1,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+static void anvil_map_store_locked(bs_anvil_t *a, uint32_t slot, uint32_t phys, uint32_t gen, bs_tex_id tid) {
     anvil_tex_slot_t *sl = &a->slots[slot];
     uint64_t v = (phys == 0u) ? 0ull : (((uint64_t)gen << 32) | (uint64_t)phys);
     uint64_t t = (phys == 0u) ? 0ull : tid.raw;
     uint32_t s = __atomic_load_n(&sl->seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&sl->seq, s + 1u, __ATOMIC_RELEASE);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&sl->seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     __atomic_store_n(&sl->tid, t, __ATOMIC_RELAXED);
     __atomic_store_n(&sl->map, v, __ATOMIC_RELAXED);
     __atomic_store_n(&sl->seq, s + 2u, __ATOMIC_RELEASE);
@@ -224,70 +238,30 @@ static void anvil_map_read_consistent(const bs_anvil_t *a, uint32_t slot, uint64
 static uint32_t anvil_map_phys(uint64_t v) { return (uint32_t)(v & 0xFFFFFFFFull); }
 static uint32_t anvil_map_gen(uint64_t v)  { return (uint32_t)(v >> 32); }
 
-static void anvil_heap_teardown_locked(bs_anvil_t *a, uint64_t retire_serial) {
-    if (!a || !a->deps.res || !a->deps.mem_vt) return;
-    for (uint32_t i = 0u; i < a->heap_res_cnt; i++) {
-        const anvil_heap_res_t *r = &a->heap_res[i];
-        if (r->handle_raw == 0ull) continue;
-        if (r->is_tex && a->deps.mem_vt->destroy_tex) {
-            bs_tex_id tid = { r->handle_raw };
-            a->deps.mem_vt->destroy_tex(a->deps.res, tid, retire_serial);
-        } else if (!r->is_tex && a->deps.mem_vt->destroy_buf) {
-            bs_buf_id bid = { r->handle_raw };
-            a->deps.mem_vt->destroy_buf(a->deps.res, bid, retire_serial);
-        }
-    }
-    if (a->heap_ready && BS_HEAP_ID_IS_VALID(a->heap_id) && a->deps.mem_vt->destroy_heap) {
-        a->deps.mem_vt->destroy_heap(a->deps.res, a->heap_id, retire_serial);
-    }
-    a->heap_res_cnt = 0u;
-    a->heap_ready   = 0u;
-    a->heap_id.raw  = 0ull;
-}
-
-static void anvil_heap_track_locked(bs_anvil_t *a, uint8_t is_tex, uint64_t handle_raw) {
-    if (!a || handle_raw == 0ull) return;
-    for (uint32_t i = 0u; i < a->heap_res_cnt; i++) {
-        if (a->heap_res[i].handle_raw == handle_raw && a->heap_res[i].is_tex == is_tex) return;
-    }
-    if (a->heap_res_cnt >= a->heap_res_cap) {
-        uint32_t ncap = a->heap_res_cap ? (a->heap_res_cap * 2u) : 16u;
-        anvil_heap_res_t *nr = (anvil_heap_res_t *)bs_mem_host_realloc(
-            a->host_mem, a->heap_res, (uint64_t)ncap * sizeof(*nr), 16u);
-        if (!nr) return;
-        a->heap_res     = nr;
-        a->heap_res_cap = ncap;
-    }
-    a->heap_res[a->heap_res_cnt++] = (anvil_heap_res_t){ is_tex, { 0 }, handle_raw };
-}
-
-static void anvil_heap_untrack_locked(bs_anvil_t *a, uint8_t is_tex, uint64_t handle_raw) {
-    if (!a || handle_raw == 0ull) return;
-    for (uint32_t i = 0u; i < a->heap_res_cnt; i++) {
-        if (a->heap_res[i].handle_raw == handle_raw && a->heap_res[i].is_tex == is_tex) {
-            a->heap_res[i] = a->heap_res[--a->heap_res_cnt];
-            return;
-        }
-    }
-}
-
 /* ---- Lifecycle & Stats ---- */
 
 bs_anvil_t *bs_anvil_create(const bs_anvil_deps_t *deps, const bs_anvil_cfg_t *cfg) {
     if (!deps || !deps->res || !deps->mem_vt || !deps->cmd || !deps->cmd_vt) return NULL;
     if (deps->mem_vt->abi_version != BS_CORE_MEMORY_CONTRACT_ABI_V1 ||
-        deps->cmd_vt->abi_version != BS_CORE_CMD_CONTRACT_ABI_V1) {
+        deps->mem_vt->size < (uint32_t)sizeof(bs_core_memory_contract_v1_t) ||
+        deps->cmd_vt->abi_version != BS_CORE_CMD_CONTRACT_ABI_V1 ||
+        deps->cmd_vt->size < (uint32_t)sizeof(bs_core_cmd_contract_v1_t)) {
         return NULL;
     }
-    if (deps->polish_vt && deps->polish_vt->abi_version != BS_CORE_POLISH_CONTRACT_ABI_V1) {
+    if ((deps->polish != NULL) != (deps->polish_vt != NULL)) return NULL;
+    if (deps->polish_vt &&
+        (deps->polish_vt->abi_version != BS_CORE_POLISH_CONTRACT_ABI_V1 ||
+         deps->polish_vt->size < (uint32_t)sizeof(bs_core_polish_contract_v1_t))) {
         return NULL;
     }
     bs_anvil_t *a = (bs_anvil_t *)bs_mem_host_calloc(deps->host_mem, 1u, sizeof(*a));
     if (!a) return NULL;
-    a->deps         = *deps;
-    a->host_mem     = deps->host_mem;
-    a->cleared_lock = (bs_lock_t)BS_LOCK_INIT;
-    a->heap_lock    = (bs_lock_t)BS_LOCK_INIT;
+    a->deps           = *deps;
+    a->host_mem       = deps->host_mem;
+    a->slot_lock      = (bs_lock_t)BS_LOCK_INIT;
+    a->cleared_lock   = (bs_lock_t)BS_LOCK_INIT;
+    a->pol_track_lock = (bs_lock_t)BS_LOCK_INIT;
+    a->heap_lock      = (bs_lock_t)BS_LOCK_INIT;
     a->frame_seq    = 1u;
     if (cfg) a->cfg = *cfg;
     if (a->cfg.max_tile_mem_bytes == 0u)       a->cfg.max_tile_mem_bytes       = BS_ANVIL_MAX_TILE_IB;
@@ -299,6 +273,7 @@ void bs_anvil_destroy(bs_anvil_t *a, uint64_t retire_serial) {
     if (!a) return;
     bs_lock_lock(&a->heap_lock);
     anvil_heap_teardown_locked(a, retire_serial);
+    anvil_trans_teardown_locked(a, retire_serial);
     bs_lock_unlock(&a->heap_lock);
     bs_mem_t *hm = a->host_mem;
     bs_mem_host_free(hm, a->heap_res);
@@ -308,19 +283,49 @@ void bs_anvil_destroy(bs_anvil_t *a, uint64_t retire_serial) {
 
 static void anvil_flush_nibbler_counters(bs_anvil_t *a) {
     if (!a || !a->deps.nibbler || bs_nibbler_get_mode(a->deps.nibbler) != BS_NIBBLER_CAPTURE) return;
-    static const char *const kNames[6] = {
+    static const char *const kNames[26] = {
         "rg_loads_elided", "rg_stores_elided", "rg_passes_fused",
-        "rg_p3b_swaps", "rg_bounces", "rg_fusion_splits"
+        "rg_p3b_swaps", "rg_bounces", "rg_fusion_splits",
+        "rg_memless_promoted", "rg_memless_demoted",
+        "rg_usage_promotions", "rg_compression_broken",
+        "rg_heap_alias_hits", "rg_heap_alias_barriers",
+        "rg_heap_grows", "rg_heap_cache_hits",
+        "rg_fuse_exact", "rg_fuse_subset",
+        "rg_fuse_superset", "rg_color_maps",
+        "rg_hsr_epochs", "rg_hsr_hoisted",
+        "rg_def_fused", "rg_def_memless",
+        "rg_hot_shared", "rg_cold_private",
+        "rg_mipmaps_gen", "rg_legacy_unpacks"
     };
-    uint64_t cur[6] = {
+    uint64_t cur[26] = {
         __atomic_load_n(&a->tbdr_loads_elided, __ATOMIC_RELAXED),
         __atomic_load_n(&a->tbdr_stores_elided, __ATOMIC_RELAXED),
         __atomic_load_n(&a->passes_fused, __ATOMIC_RELAXED),
         __atomic_load_n(&a->p3b_swaps, __ATOMIC_RELAXED),
         __atomic_load_n(&a->cross_fmt_bounces, __ATOMIC_RELAXED),
-        __atomic_load_n(&a->fusion_splits_tbdr, __ATOMIC_RELAXED)
+        __atomic_load_n(&a->fusion_splits_tbdr, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->pol_memless_promoted, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->pol_memless_demoted, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->pol_usage_promotions, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->pol_compression_broken, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->trans_alias_hits, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->trans_alias_barriers, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->trans_heap_grows, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->trans_cache_hits, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->fuse_exact_cnt, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->fuse_subset_cnt, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->fuse_superset_cnt, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->fuse_color_maps_emitted, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->hsr_epochs_reordered, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->hsr_opaque_hoisted, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->def_passes_fused, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->def_memless_atts, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->up_promoted_shared, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->up_demoted_private, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->up_mipmaps_gen, __ATOMIC_RELAXED),
+        __atomic_load_n(&a->up_legacy_unpacks, __ATOMIC_RELAXED)
     };
-    for (uint32_t i = 0u; i < 6u; i++) {
+    for (uint32_t i = 0u; i < 26u; i++) {
         if (cur[i] > a->nib_prev[i]) {
             bs_nibbler_add_counter(a->deps.nibbler, "engine.rg", kNames[i], cur[i] - a->nib_prev[i]);
             a->nib_prev[i] = cur[i];
@@ -331,6 +336,8 @@ static void anvil_flush_nibbler_counters(bs_anvil_t *a) {
 void bs_anvil_end_frame(bs_anvil_t *a) {
     if (!a) return;
     __atomic_fetch_add(&a->frame_seq, 1u, __ATOMIC_RELAXED);
+    anvil_heap_on_end_frame(a);
+    anvil_policy_on_end_frame(a);
     anvil_flush_nibbler_counters(a);
     if (__atomic_load_n(&a->cleared_cnt, __ATOMIC_ACQUIRE) == 0u &&
         __atomic_load_n(&a->cleared_overflow, __ATOMIC_ACQUIRE) == 0u) {
@@ -338,12 +345,17 @@ void bs_anvil_end_frame(bs_anvil_t *a) {
     }
     bs_lock_lock(&a->cleared_lock);
     if (a->cleared_overflow) {
-        uint32_t lim = (a->max_reg_slot < BS_ANVIL_MAX_SLOTS) ? (a->max_reg_slot + 1u) : BS_ANVIL_MAX_SLOTS;
-        for (uint32_t ti = 1u; ti < lim; ti++) a->slots[ti].flags &= (uint8_t)~BS_ANVIL_TEX_CLEARED;
+        uint32_t max_s = __atomic_load_n(&a->max_reg_slot, __ATOMIC_ACQUIRE);
+        uint32_t lim   = (max_s < BS_ANVIL_MAX_SLOTS) ? (max_s + 1u) : BS_ANVIL_MAX_SLOTS;
+        for (uint32_t ti = 1u; ti < lim; ti++) {
+            __atomic_fetch_and(&a->slots[ti].flags, (uint8_t)~BS_ANVIL_TEX_CLEARED, __ATOMIC_RELEASE);
+        }
     } else {
         for (uint32_t i = 0u; i < a->cleared_cnt; i++) {
             uint32_t ti = a->cleared_slots[i];
-            if (ti > 0u && ti < BS_ANVIL_MAX_SLOTS) a->slots[ti].flags &= (uint8_t)~BS_ANVIL_TEX_CLEARED;
+            if (ti > 0u && ti < BS_ANVIL_MAX_SLOTS) {
+                __atomic_fetch_and(&a->slots[ti].flags, (uint8_t)~BS_ANVIL_TEX_CLEARED, __ATOMIC_RELEASE);
+            }
         }
     }
     __atomic_store_n(&a->cleared_cnt, 0u, __ATOMIC_RELEASE);
@@ -367,6 +379,47 @@ void bs_anvil_get_stats(const bs_anvil_t *a, bs_anvil_stats_t *out) {
 
 /* ---- Shared P3b Texture Registry & Copy ---- */
 
+void bs_anvil_plan_tex_usage(const bs_anvil_tex_usage_req_t *req, bs_anvil_tex_usage_plan_t *out) {
+    int is_bc = (req && bs_anvil_fmt_block_info(req->mtl_fmt, NULL, NULL) > 0u) ? 1 : 0;
+    anvil_policy_plan_with_bc(req, is_bc, out);
+}
+
+void bs_anvil_register_tex_ex(bs_anvil_t *a, uint32_t slot, uint32_t gen, bs_tex_id tex_id,
+                              uint32_t w, uint32_t h, uint32_t mtl_fmt,
+                              uint32_t mips, uint32_t samples, uint8_t flags,
+                              const bs_anvil_tex_usage_plan_t *plan) {
+    if (!a) return;
+    if (slot == 0u || slot >= BS_ANVIL_MAX_SLOTS) {
+        bs_nibbler_fault(a->deps.nibbler, "engine.rg", BS_NIB_LEVEL_WARN, "rg_invalid_slot",
+                         __func__, slot, gen, BS_NIB_FMT_U32, "slot", slot);
+        return;
+    }
+    int is_bc = (bs_anvil_fmt_block_info(mtl_fmt, NULL, NULL) > 0u) ? 1 : 0;
+    bs_lock_lock(&a->slot_lock);
+    int need_track = anvil_policy_on_register(a, slot, is_bc, flags, plan);
+    anvil_tex_slot_t *sl = &a->slots[slot];
+    uint8_t prev_f   = __atomic_load_n(&sl->flags, __ATOMIC_ACQUIRE);
+    int was_memless  = ((prev_f & (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) ==
+                        (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS));
+    int now_memless  = ((flags & BS_ANVIL_TEX_MEMORYLESS) != 0u);
+    sl->rev_slot = (uint16_t)slot;
+    sl->w        = (uint16_t)w;
+    sl->h        = (uint16_t)h;
+    sl->fmt      = (uint16_t)mtl_fmt;
+    sl->mips     = (uint8_t)(mips ? mips : 1u);
+    sl->samples  = (uint8_t)(samples ? samples : 1u);
+    anvil_map_store_locked(a, slot, slot, gen, tex_id);
+    __atomic_store_n(&sl->flags, (uint8_t)(BS_ANVIL_TEX_VALID | flags), __ATOMIC_RELEASE);
+    anvil_update_max_slot(a, slot);
+    if (now_memless && !was_memless) {
+        __atomic_fetch_add(&a->tbdr_memoryless_tex, 1u, __ATOMIC_RELAXED);
+    } else if (!now_memless && was_memless) {
+        anvil_atomic_dec_u32(&a->tbdr_memoryless_tex);
+    }
+    bs_lock_unlock(&a->slot_lock);
+    if (need_track) anvil_policy_track_cand(a, slot);
+}
+
 void bs_anvil_register_tex(bs_anvil_t *a, uint32_t slot, uint32_t gen, bs_tex_id tex_id,
                            uint32_t w, uint32_t h, uint32_t mtl_fmt,
                            uint32_t mips, uint32_t samples, uint8_t flags) {
@@ -376,36 +429,22 @@ void bs_anvil_register_tex(bs_anvil_t *a, uint32_t slot, uint32_t gen, bs_tex_id
                          __func__, slot, gen, BS_NIB_FMT_U32, "slot", slot);
         return;
     }
-    anvil_tex_slot_t *sl = &a->slots[slot];
-    int was_memless = ((sl->flags & (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) ==
-                       (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS));
-    int now_memless = ((flags & BS_ANVIL_TEX_MEMORYLESS) != 0u);
-    anvil_map_store(a, slot, slot, gen, tex_id);
-    sl->rev_slot = (uint16_t)slot;
-    sl->w        = (uint16_t)w;
-    sl->h        = (uint16_t)h;
-    sl->fmt      = (uint16_t)mtl_fmt;
-    sl->mips     = (uint8_t)(mips ? mips : 1u);
-    sl->samples  = (uint8_t)(samples ? samples : 1u);
-    sl->flags    = (uint8_t)(BS_ANVIL_TEX_VALID | flags);
-    if (slot > a->max_reg_slot) a->max_reg_slot = slot;
-    if (now_memless && !was_memless) {
-        __atomic_fetch_add(&a->tbdr_memoryless_tex, 1u, __ATOMIC_RELAXED);
-    } else if (!now_memless && was_memless && a->tbdr_memoryless_tex > 0u) {
-        __atomic_fetch_sub(&a->tbdr_memoryless_tex, 1u, __ATOMIC_RELAXED);
-    }
+    bs_anvil_register_tex_ex(a, slot, gen, tex_id, w, h, mtl_fmt, mips, samples, flags, NULL);
 }
 
 void bs_anvil_register_tex_view(bs_anvil_t *a, uint32_t view_slot, uint32_t view_gen,
                                 bs_tex_id view_tex_id, uint32_t parent_slot,
                                 uint32_t mtl_fmt, uint32_t mips) {
     if (!a) return;
+    bs_lock_lock(&a->slot_lock);
     if (parent_slot > 0u && parent_slot < BS_ANVIL_MAX_SLOTS) {
-        a->slots[parent_slot].flags |= BS_ANVIL_TEX_HAS_VIEWS;
+        __atomic_fetch_or(&a->slots[parent_slot].flags, BS_ANVIL_TEX_HAS_VIEWS, __ATOMIC_RELEASE);
     }
-    if (view_slot == 0u || view_slot >= BS_ANVIL_MAX_SLOTS) return;
+    if (view_slot == 0u || view_slot >= BS_ANVIL_MAX_SLOTS) {
+        bs_lock_unlock(&a->slot_lock);
+        return;
+    }
     anvil_tex_slot_t *vs = &a->slots[view_slot];
-    anvil_map_store(a, view_slot, view_slot, view_gen, view_tex_id);
     vs->rev_slot = (uint16_t)view_slot;
     if (parent_slot > 0u && parent_slot < BS_ANVIL_MAX_SLOTS) {
         const anvil_tex_slot_t *ps = &a->slots[parent_slot];
@@ -417,18 +456,21 @@ void bs_anvil_register_tex_view(bs_anvil_t *a, uint32_t view_slot, uint32_t view
         vs->fmt     = (uint16_t)mtl_fmt;
         vs->samples = 1u;
     }
-    vs->mips  = (uint8_t)(mips ? mips : 1u);
-    vs->flags = (uint8_t)(BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_IS_VIEW);
-    if (view_slot > a->max_reg_slot) a->max_reg_slot = view_slot;
+    vs->mips = (uint8_t)(mips ? mips : 1u);
+    anvil_map_store_locked(a, view_slot, view_slot, view_gen, view_tex_id);
+    __atomic_store_n(&vs->flags, (uint8_t)(BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_IS_VIEW), __ATOMIC_RELEASE);
+    anvil_update_max_slot(a, view_slot);
+    bs_lock_unlock(&a->slot_lock);
 }
 
-static uint32_t anvil_find_partner_slot(const bs_anvil_t *a, uint32_t slot) {
+static uint32_t anvil_find_partner_slot_locked(const bs_anvil_t *a, uint32_t slot) {
     uint32_t hint = a->slots[slot].rev_slot;
     if (hint > 0u && hint < BS_ANVIL_MAX_SLOTS && hint != slot &&
         anvil_map_phys(anvil_map_load(a, hint)) == slot) {
         return hint;
     }
-    uint32_t lim = (a->max_reg_slot < BS_ANVIL_MAX_SLOTS) ? (a->max_reg_slot + 1u) : BS_ANVIL_MAX_SLOTS;
+    uint32_t max_s = __atomic_load_n(&a->max_reg_slot, __ATOMIC_ACQUIRE);
+    uint32_t lim   = (max_s < BS_ANVIL_MAX_SLOTS) ? (max_s + 1u) : BS_ANVIL_MAX_SLOTS;
     for (uint32_t k = 1u; k < lim; k++) {
         if (k != slot && anvil_map_phys(anvil_map_load(a, k)) == slot) return k;
     }
@@ -442,48 +484,61 @@ void bs_anvil_destroy_tex(bs_anvil_t *a, struct bs_core_cmd_enc *enc_or_null, ui
                          __func__, slot, 0u, BS_NIB_FMT_U32, "slot", slot);
         return;
     }
+    int do_remap = 0;
+    uint32_t k = 0u, cur_phys = 0u, cur_pgen = 0u, pk_gen = 0u;
+    bs_tex_id cur_tid = { 0ull }, partner_tid = { 0ull };
+
+    bs_lock_lock(&a->slot_lock);
     uint64_t cur = anvil_map_load(a, slot);
-    bs_tex_id cur_tid = { __atomic_load_n(&a->slots[slot].tid, __ATOMIC_ACQUIRE) };
+    cur_tid.raw = __atomic_load_n(&a->slots[slot].tid, __ATOMIC_ACQUIRE);
     if (anvil_map_phys(cur) != 0u && anvil_map_phys(cur) != slot) {
-        uint32_t cur_phys = anvil_map_phys(cur);
-        uint32_t cur_pgen = anvil_map_gen(cur);
-        uint32_t k = anvil_find_partner_slot(a, slot);
+        cur_phys = anvil_map_phys(cur);
+        cur_pgen = anvil_map_gen(cur);
+        k = anvil_find_partner_slot_locked(a, slot);
         if (k != 0u) {
             uint64_t pk = anvil_map_load(a, k);
-            bs_tex_id partner_tid = { __atomic_load_n(&a->slots[k].tid, __ATOMIC_ACQUIRE) };
-            if (enc_or_null && a->deps.cmd_vt->enc_blit_copy) {
-                bs_core_blit_copy_t bl;
-                bs_core_cmd_blit_ids_t bids;
-                (void)bs_mem_zero(a->host_mem, &bl, sizeof(bl));
-                (void)bs_mem_zero(a->host_mem, &bids, sizeof(bids));
-                bl.copy_kind = 3u;
-                bl.src_slot  = slot;
-                bl.src_gen   = anvil_map_gen(pk);
-                bl.dst_slot  = cur_phys;
-                bl.dst_gen   = cur_pgen;
-                bids.src_tex = partner_tid;
-                bids.dst_tex = cur_tid;
-                a->deps.cmd_vt->enc_blit_copy(enc_or_null, &bids, &bl);
-            }
-            anvil_map_store(a, k, cur_phys, cur_pgen, cur_tid);
+            pk_gen          = anvil_map_gen(pk);
+            partner_tid.raw = __atomic_load_n(&a->slots[k].tid, __ATOMIC_ACQUIRE);
+            anvil_map_store_locked(a, k, cur_phys, cur_pgen, cur_tid);
             if (cur_phys < BS_ANVIL_MAX_SLOTS) a->slots[cur_phys].rev_slot = (uint16_t)k;
-            if (a->cfg.on_tex_remap) a->cfg.on_tex_remap(a->cfg.user_ctx, k, cur_phys);
+            do_remap = 1;
         }
     }
-    if ((a->slots[slot].flags & (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) ==
-            (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS) &&
-        a->tbdr_memoryless_tex > 0u) {
-        __atomic_fetch_sub(&a->tbdr_memoryless_tex, 1u, __ATOMIC_RELAXED);
+    if ((__atomic_load_n(&a->slots[slot].flags, __ATOMIC_ACQUIRE) &
+         (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) ==
+        (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) {
+        anvil_atomic_dec_u32(&a->tbdr_memoryless_tex);
     }
-    a->slots[slot].flags    = 0u;
+    anvil_policy_on_destroy(a, slot);
+    __atomic_store_n(&a->slots[slot].flags, 0u, __ATOMIC_RELEASE);
     a->slots[slot].rev_slot = 0u;
-    anvil_map_store(a, slot, 0u, 0u, (bs_tex_id){ 0ull });
+    anvil_map_store_locked(a, slot, 0u, 0u, (bs_tex_id){ 0ull });
+    bs_lock_unlock(&a->slot_lock);
+
+    if (do_remap) {
+        if (enc_or_null && a->deps.cmd_vt->enc_blit_copy) {
+            bs_core_blit_copy_t bl;
+            bs_core_cmd_blit_ids_t bids;
+            (void)bs_mem_zero(a->host_mem, &bl, sizeof(bl));
+            (void)bs_mem_zero(a->host_mem, &bids, sizeof(bids));
+            bl.copy_kind = 3u;
+            bl.src_slot  = slot;
+            bl.src_gen   = pk_gen;
+            bl.dst_slot  = cur_phys;
+            bl.dst_gen   = cur_pgen;
+            bids.src_tex = partner_tid;
+            bids.dst_tex = cur_tid;
+            a->deps.cmd_vt->enc_blit_copy(enc_or_null, &bids, &bl);
+        }
+        if (a->cfg.on_tex_remap) a->cfg.on_tex_remap(a->cfg.user_ctx, k, cur_phys);
+    }
 }
 
 void bs_anvil_mark_tex_cleared(bs_anvil_t *a, uint32_t slot) {
     if (!a || slot == 0u || slot >= BS_ANVIL_MAX_SLOTS) return;
     bs_lock_lock(&a->cleared_lock);
-    if (!(a->slots[slot].flags & BS_ANVIL_TEX_CLEARED)) {
+    uint8_t prev = __atomic_fetch_or(&a->slots[slot].flags, BS_ANVIL_TEX_CLEARED, __ATOMIC_RELEASE);
+    if (!(prev & BS_ANVIL_TEX_CLEARED)) {
         if (a->cleared_cnt < 256u) {
             uint32_t idx = a->cleared_cnt;
             a->cleared_slots[idx] = slot;
@@ -492,14 +547,13 @@ void bs_anvil_mark_tex_cleared(bs_anvil_t *a, uint32_t slot) {
             __atomic_store_n(&a->cleared_overflow, 1u, __ATOMIC_RELEASE);
         }
     }
-    a->slots[slot].flags |= BS_ANVIL_TEX_CLEARED;
     bs_lock_unlock(&a->cleared_lock);
 }
 
 void bs_anvil_set_tex_pinned(bs_anvil_t *a, uint32_t slot, int pinned) {
     if (!a || slot == 0u || slot >= BS_ANVIL_MAX_SLOTS) return;
-    if (pinned) a->slots[slot].flags |= BS_ANVIL_TEX_PINNED;
-    else        a->slots[slot].flags &= (uint8_t)~BS_ANVIL_TEX_PINNED;
+    if (pinned) __atomic_fetch_or(&a->slots[slot].flags, BS_ANVIL_TEX_PINNED, __ATOMIC_RELEASE);
+    else        __atomic_fetch_and(&a->slots[slot].flags, (uint8_t)~BS_ANVIL_TEX_PINNED, __ATOMIC_RELEASE);
 }
 
 void bs_anvil_resolve_tex(const bs_anvil_t *a, uint32_t log_slot, uint32_t log_gen,
@@ -533,7 +587,7 @@ int bs_anvil_get_tex_info(const bs_anvil_t *a, uint32_t slot, bs_anvil_tex_info_
     out->fmt       = sl->fmt;
     out->mips      = sl->mips;
     out->samples   = sl->samples;
-    out->flags     = sl->flags;
+    out->flags     = __atomic_load_n(&sl->flags, __ATOMIC_ACQUIRE);
     return (out->flags & BS_ANVIL_TEX_VALID) ? 1 : 0;
 }
 
@@ -545,7 +599,8 @@ int bs_anvil_tex_is_remapped(const bs_anvil_t *a, uint32_t slot) {
 
 int bs_anvil_tex_is_memoryless(const bs_anvil_t *a, uint32_t slot) {
     if (!a || slot == 0u || slot >= BS_ANVIL_MAX_SLOTS) return 0;
-    return ((a->slots[slot].flags & (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) ==
+    return ((__atomic_load_n(&a->slots[slot].flags, __ATOMIC_ACQUIRE) &
+             (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) ==
             (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) ? 1 : 0;
 }
 
@@ -553,32 +608,35 @@ static int anvil_try_cross_fmt_bounce(bs_anvil_t *a, struct bs_core_cmd_enc *enc
                                       uint32_t src_slot, uint32_t src_gen, uint32_t src_xy,
                                       uint32_t dst_slot, uint32_t dst_gen, uint32_t dst_xy,
                                       uint32_t width, uint32_t height, uint32_t mip_slice_pack) {
-    if (width == 0u || height == 0u || !a->deps.cmd_vt->enc_copy_tex_bounce) return 0;
+    if (width == 0u || height == 0u) return 0;
     uint32_t s_fmt = (src_slot < BS_ANVIL_MAX_SLOTS) ? a->slots[src_slot].fmt : 0u;
     uint32_t d_fmt = (dst_slot < BS_ANVIL_MAX_SLOTS) ? a->slots[dst_slot].fmt : 0u;
-    if (__builtin_expect(s_fmt == d_fmt, 1)) return 0;
+    if (__builtin_expect(s_fmt == d_fmt || s_fmt == 0u || d_fmt == 0u, 1)) return 0;
     uint32_t s_bw = 1u, s_bh = 1u, d_bw = 1u, d_bh = 1u;
     uint32_t s_bc = bs_anvil_fmt_block_info(s_fmt, &s_bw, &s_bh);
     uint32_t d_bc = bs_anvil_fmt_block_info(d_fmt, &d_bw, &d_bh);
+    if (s_bc == 0u && d_bc == 0u && bs_anvil_fmt_strip_srgb(s_fmt) == bs_anvil_fmt_strip_srgb(d_fmt)) {
+        return 0;
+    }
+    if (!a->deps.cmd_vt->enc_copy_tex_bounce) return -1;
     uint32_t src_w = width, src_h = height, dst_w = width, dst_h = height;
     uint32_t bpr = 0u, bsz = 0u;
     if (s_bc == 0u && d_bc > 0u) {
         uint32_t bpp = bs_anvil_fmt_bpp(s_fmt);
-        if (bpp != d_bc) return 0;
+        if (bpp != d_bc) return -1;
         dst_w = width * d_bw; dst_h = height * d_bh;
         bpr = ((width * bpp + 255u) & ~255u); bsz = bpr * height;
     } else if (s_bc > 0u && d_bc == 0u) {
         uint32_t bpp = bs_anvil_fmt_bpp(d_fmt);
-        if (bpp != s_bc) return 0;
+        if (bpp != s_bc) return -1;
         dst_w = (width + s_bw - 1u) / s_bw; dst_h = (height + s_bh - 1u) / s_bh;
         bpr = ((dst_w * bpp + 255u) & ~255u); bsz = bpr * dst_h;
-    } else if (s_bc == 0u && d_bc == 0u && s_fmt != 0u && d_fmt != 0u &&
-               bs_anvil_fmt_strip_srgb(s_fmt) != bs_anvil_fmt_strip_srgb(d_fmt)) {
+    } else if (s_bc == 0u && d_bc == 0u) {
         uint32_t sb = bs_anvil_fmt_bpp(s_fmt), db = bs_anvil_fmt_bpp(d_fmt);
-        if (sb == 0u || sb != db) return 0;
+        if (sb == 0u || sb != db) return -1;
         bpr = ((width * sb + 255u) & ~255u); bsz = bpr * height;
     } else {
-        return 0;
+        return -1;
     }
     bs_core_tex_bounce_t tb;
     bs_tex_id stid = { 0ull }, dtid = { 0ull };
@@ -598,7 +656,7 @@ static int anvil_try_cross_fmt_bounce(bs_anvil_t *a, struct bs_core_cmd_enc *enc
         __atomic_fetch_add(&a->cross_fmt_bounces, 1ull, __ATOMIC_RELAXED);
         return 1;
     }
-    return 0;
+    return -1;
 }
 
 static int anvil_try_p3b_swap(bs_anvil_t *a, uint32_t src_slot, uint32_t dst_slot,
@@ -610,28 +668,39 @@ static int anvil_try_p3b_swap(bs_anvil_t *a, uint32_t src_slot, uint32_t dst_slo
     if (src_slot == 0u || src_slot >= BS_ANVIL_MAX_SLOTS || dst_slot == 0u || dst_slot >= BS_ANVIL_MAX_SLOTS) {
         return 0;
     }
-    constexpr uint8_t kNoSwap = BS_ANVIL_TEX_IS_VIEW | BS_ANVIL_TEX_HAS_VIEWS | BS_ANVIL_TEX_PINNED;
-    const anvil_tex_slot_t *ss = &a->slots[src_slot];
-    const anvil_tex_slot_t *ds = &a->slots[dst_slot];
-    if (!(ss->flags & BS_ANVIL_TEX_VALID) || !(ds->flags & BS_ANVIL_TEX_VALID)) return 0;
-    if (!(ss->flags & BS_ANVIL_TEX_CLEARED)) return 0;
-    if ((ss->flags & kNoSwap) || (ds->flags & kNoSwap)) return 0;
-    if (ss->w != ds->w || ss->h != ds->h || ss->fmt != ds->fmt ||
-        ss->mips != 1u || ds->mips != 1u || ss->samples != ds->samples) {
-        return 0;
-    }
-    if ((width != 0u && width != ss->w) || (height != 0u && height != ss->h)) {
+    constexpr uint8_t kNoSwap = BS_ANVIL_TEX_IS_VIEW | BS_ANVIL_TEX_HAS_VIEWS |
+                                BS_ANVIL_TEX_PINNED | BS_ANVIL_TEX_MEMORYLESS;
+    bs_lock_lock(&a->slot_lock);
+    anvil_tex_slot_t *ss = &a->slots[src_slot];
+    anvil_tex_slot_t *ds = &a->slots[dst_slot];
+    uint8_t sf = __atomic_load_n(&ss->flags, __ATOMIC_ACQUIRE);
+    uint8_t df = __atomic_load_n(&ds->flags, __ATOMIC_ACQUIRE);
+    if (!(sf & BS_ANVIL_TEX_VALID) || !(df & BS_ANVIL_TEX_VALID) ||
+        !(sf & BS_ANVIL_TEX_CLEARED) || (sf & kNoSwap) || (df & kNoSwap) ||
+        a->policy[src_slot].active_usage != a->policy[dst_slot].active_usage ||
+        ss->w != ds->w || ss->h != ds->h || ss->fmt != ds->fmt ||
+        ss->mips != 1u || ds->mips != 1u || ss->samples != ds->samples ||
+        (width != 0u && width != ss->w) || (height != 0u && height != ss->h)) {
+        bs_lock_unlock(&a->slot_lock);
         return 0;
     }
     uint64_t vs = anvil_map_load(a, src_slot), vd = anvil_map_load(a, dst_slot);
     bs_tex_id ts = { __atomic_load_n(&ss->tid, __ATOMIC_ACQUIRE) };
     bs_tex_id td = { __atomic_load_n(&ds->tid, __ATOMIC_ACQUIRE) };
     uint32_t ps = anvil_map_phys(vs), pd = anvil_map_phys(vd);
-    if (ps == 0u || pd == 0u) return 0;
-    anvil_map_store(a, src_slot, pd, anvil_map_gen(vd), td);
-    anvil_map_store(a, dst_slot, ps, anvil_map_gen(vs), ts);
+    if (ps == 0u || pd == 0u) {
+        bs_lock_unlock(&a->slot_lock);
+        return 0;
+    }
+    anvil_map_store_locked(a, src_slot, pd, anvil_map_gen(vd), td);
+    anvil_map_store_locked(a, dst_slot, ps, anvil_map_gen(vs), ts);
     if (pd < BS_ANVIL_MAX_SLOTS) a->slots[pd].rev_slot = (uint16_t)src_slot;
     if (ps < BS_ANVIL_MAX_SLOTS) a->slots[ps].rev_slot = (uint16_t)dst_slot;
+    if ((df & BS_ANVIL_TEX_CLEARED) == 0u) {
+        __atomic_fetch_and(&ss->flags, (uint8_t)~BS_ANVIL_TEX_CLEARED, __ATOMIC_RELEASE);
+    }
+    bs_lock_unlock(&a->slot_lock);
+    bs_anvil_mark_tex_cleared(a, dst_slot);
     if (a->cfg.on_tex_remap) {
         a->cfg.on_tex_remap(a->cfg.user_ctx, src_slot, pd);
         a->cfg.on_tex_remap(a->cfg.user_ctx, dst_slot, ps);
@@ -650,8 +719,14 @@ int bs_anvil_copy_tex(bs_anvil_t *a, struct bs_core_cmd_enc *enc,
                            mip_slice_pack, src_used_later)) {
         return 1;
     }
-    if (anvil_try_cross_fmt_bounce(a, enc, src_slot, src_gen, src_xy,
-                                   dst_slot, dst_gen, dst_xy, width, height, mip_slice_pack)) {
+    int brc = anvil_try_cross_fmt_bounce(a, enc, src_slot, src_gen, src_xy,
+                                         dst_slot, dst_gen, dst_xy, width, height, mip_slice_pack);
+    if (brc != 0) {
+        if (brc < 0) {
+            bs_nibbler_fault(a->deps.nibbler, "engine.rg", BS_NIB_LEVEL_ERROR,
+                             "rg_bounce_fail", __func__, src_slot, dst_slot,
+                             BS_NIB_FMT_U32, "width", width);
+        }
         return 0;
     }
     if (!a->deps.cmd_vt->enc_blit_copy) return 0;
@@ -671,155 +746,38 @@ int bs_anvil_copy_tex(bs_anvil_t *a, struct bs_core_cmd_enc *enc,
     return 0;
 }
 
-/* ---- Option A Placement MTLHeap Pool (via core_memory_contract) ---- */
-
-int bs_anvil_heap_pool_init(bs_anvil_t *a, uint64_t byte_size, uint32_t storage_mode) {
-    if (!a || byte_size == 0ull || !a->deps.mem_vt->create_heap) {
-        bs_nibbler_fault(a ? a->deps.nibbler : NULL, "engine.rg", BS_NIB_LEVEL_ERROR,
-                         "rg_heap_fail", __func__, 0u, 0u, BS_NIB_FMT_U32, "heap_step", 1u);
-        return BS_ANVIL_ERR_INVALID;
-    }
-    bs_core_heap_desc_t hd;
-    (void)bs_mem_zero(a->host_mem, &hd, sizeof(hd));
-    hd.byte_size    = byte_size;
-    hd.storage_mode = storage_mode;
-    hd.heap_type    = BS_CORE_HEAP_TYPE_PLACEMENT;
-    bs_lock_lock(&a->heap_lock);
-    if (a->heap_ready) anvil_heap_teardown_locked(a, 0ull);
-    bs_heap_id hid = a->deps.mem_vt->create_heap(a->deps.res, &hd);
-    if (!BS_HEAP_ID_IS_VALID(hid)) {
-        bs_lock_unlock(&a->heap_lock);
-        bs_nibbler_fault(a->deps.nibbler, "engine.rg", BS_NIB_LEVEL_ERROR, "rg_heap_fail",
-                         __func__, 0u, 0u, BS_NIB_FMT_U32, "heap_step", 3u);
-        return BS_ANVIL_ERR_INVALID;
-    }
-    a->heap_id           = hid;
-    a->heap_storage_mode = storage_mode;
-    a->heap_ready        = 1u;
-    bs_lock_unlock(&a->heap_lock);
-    return BS_ANVIL_OK;
-}
-
-int bs_anvil_heap_pool_alloc_buf(bs_anvil_t *a, uint64_t byte_size,
-                                 const void *init_data, uint32_t init_len,
-                                 bs_buf_id *out_buf, struct bs_core_heap_alloc *out_alloc) {
-    if (!a || byte_size == 0ull || !out_buf || !out_alloc) return BS_ANVIL_ERR_INVALID;
-    out_buf->raw = 0ull;
-    const bs_core_memory_contract_v1_t *mv = a->deps.mem_vt;
-    if (!mv->heap_buf_size_align || !mv->heap_alloc_range || !mv->create_buf_on_heap) {
-        return BS_ANVIL_ERR_INVALID;
-    }
-    bs_lock_lock(&a->heap_lock);
-    if (!a->heap_ready || !BS_HEAP_ID_IS_VALID(a->heap_id)) {
-        bs_lock_unlock(&a->heap_lock);
-        return BS_ANVIL_ERR_INVALID;
-    }
-    bs_core_size_align_t sa;
-    bs_core_heap_alloc_t ha;
-    (void)bs_mem_zero(a->host_mem, &sa, sizeof(sa));
-    (void)bs_mem_zero(a->host_mem, &ha, sizeof(ha));
-    if (mv->heap_buf_size_align(a->deps.res, byte_size, a->heap_storage_mode, &sa) != BS_CORE_OK ||
-        mv->heap_alloc_range(a->deps.res, a->heap_id, sa.size, sa.align, &ha) != BS_CORE_OK) {
-        bs_lock_unlock(&a->heap_lock);
-        bs_nibbler_fault(a->deps.nibbler, "engine.rg", BS_NIB_LEVEL_ERROR, "rg_heap_fail",
-                         __func__, 0u, 0u, BS_NIB_FMT_U32, "heap_step", 6u);
-        return BS_ANVIL_ERR_FULL;
-    }
-    bs_buf_id bid = mv->create_buf_on_heap(a->deps.res, a->heap_id, ha.offset, byte_size,
-                                           init_data, init_len);
-    if (!BS_BUF_ID_IS_VALID(bid)) {
-        if (mv->heap_free_range) (void)mv->heap_free_range(a->deps.res, a->heap_id, &ha);
-        bs_lock_unlock(&a->heap_lock);
-        bs_nibbler_fault(a->deps.nibbler, "engine.rg", BS_NIB_LEVEL_ERROR, "rg_heap_fail",
-                         __func__, 0u, 0u, BS_NIB_FMT_U32, "heap_step", 7u);
-        return BS_ANVIL_ERR_INVALID;
-    }
-    anvil_heap_track_locked(a, 0u, bid.raw);
-    bs_lock_unlock(&a->heap_lock);
-    *out_buf   = bid;
-    *out_alloc = ha;
-    return BS_ANVIL_OK;
-}
+/* ---- Option A Placement MTLHeap Pool Wrapper (leaf in bs_anvil_heap.c) ---- */
 
 int bs_anvil_heap_pool_alloc_tex(bs_anvil_t *a, const struct bs_core_texture_desc *desc,
                                  bs_tex_id *out_tex, struct bs_core_heap_alloc *out_alloc) {
-    if (!a || !desc || !out_tex || !out_alloc) return BS_ANVIL_ERR_INVALID;
-    out_tex->raw = 0ull;
-    const bs_core_memory_contract_v1_t *mv = a->deps.mem_vt;
-    if (!mv->heap_tex_size_align || !mv->heap_alloc_range || !mv->create_tex_on_heap) {
-        return BS_ANVIL_ERR_INVALID;
-    }
-    bs_lock_lock(&a->heap_lock);
-    if (!a->heap_ready || !BS_HEAP_ID_IS_VALID(a->heap_id)) {
-        bs_lock_unlock(&a->heap_lock);
-        return BS_ANVIL_ERR_INVALID;
-    }
-    bs_core_size_align_t sa;
-    bs_core_heap_alloc_t ha;
-    (void)bs_mem_zero(a->host_mem, &sa, sizeof(sa));
-    (void)bs_mem_zero(a->host_mem, &ha, sizeof(ha));
-    if (mv->heap_tex_size_align(a->deps.res, desc, a->heap_storage_mode, &sa) != BS_CORE_OK ||
-        mv->heap_alloc_range(a->deps.res, a->heap_id, sa.size, sa.align, &ha) != BS_CORE_OK) {
-        bs_lock_unlock(&a->heap_lock);
-        bs_nibbler_fault(a->deps.nibbler, "engine.rg", BS_NIB_LEVEL_ERROR, "rg_heap_fail",
-                         __func__, desc->slot, desc->gen, BS_NIB_FMT_U32, "heap_step", 10u);
-        return BS_ANVIL_ERR_FULL;
-    }
-    bs_tex_id tid = mv->create_tex_on_heap(a->deps.res, a->heap_id, ha.offset, desc);
-    if (!BS_TEX_ID_IS_VALID(tid)) {
-        if (mv->heap_free_range) (void)mv->heap_free_range(a->deps.res, a->heap_id, &ha);
-        bs_lock_unlock(&a->heap_lock);
-        bs_nibbler_fault(a->deps.nibbler, "engine.rg", BS_NIB_LEVEL_ERROR, "rg_heap_fail",
-                         __func__, desc->slot, desc->gen, BS_NIB_FMT_U32, "heap_step", 11u);
-        return BS_ANVIL_ERR_INVALID;
-    }
-    anvil_heap_track_locked(a, 1u, tid.raw);
-    bs_lock_unlock(&a->heap_lock);
-    if (desc->slot > 0u && desc->slot < BS_ANVIL_MAX_SLOTS) {
-        bs_anvil_register_tex(a, desc->slot, desc->gen, tid, desc->width, desc->height,
+    int rc = anvil_heap_pool_alloc_tex_leaf(a, desc, out_tex, out_alloc);
+    if (rc == BS_ANVIL_OK && desc && desc->slot > 0u && desc->slot < BS_ANVIL_MAX_SLOTS) {
+        bs_anvil_register_tex(a, desc->slot, desc->gen, *out_tex, desc->width, desc->height,
                               desc->pixel_format, desc->mip_levels, desc->sample_count, 0u);
     }
-    *out_tex   = tid;
-    *out_alloc = ha;
-    return BS_ANVIL_OK;
-}
-
-int bs_anvil_heap_pool_release_buf(bs_anvil_t *a, bs_buf_id buf_id,
-                                   const struct bs_core_heap_alloc *alloc) {
-    if (!a || !BS_BUF_ID_IS_VALID(buf_id) || !alloc) return BS_ANVIL_ERR_INVALID;
-    const bs_core_memory_contract_v1_t *mv = a->deps.mem_vt;
-    if (!mv->make_buf_aliasable || !mv->heap_free_range) return BS_ANVIL_ERR_INVALID;
-    bs_lock_lock(&a->heap_lock);
-    int ok = (a->heap_ready &&
-              mv->make_buf_aliasable(a->deps.res, buf_id) == BS_CORE_OK &&
-              mv->heap_free_range(a->deps.res, a->heap_id, alloc) == BS_CORE_OK);
-    if (ok) anvil_heap_untrack_locked(a, 0u, buf_id.raw);
-    bs_lock_unlock(&a->heap_lock);
-    if (ok && mv->destroy_buf) mv->destroy_buf(a->deps.res, buf_id, 0ull);
-    return ok ? BS_ANVIL_OK : BS_ANVIL_ERR_INVALID;
+    return rc;
 }
 
 int bs_anvil_heap_pool_release_tex(bs_anvil_t *a, bs_tex_id tex_id,
                                    const struct bs_core_heap_alloc *alloc) {
-    if (!a || !BS_TEX_ID_IS_VALID(tex_id) || !alloc) return BS_ANVIL_ERR_INVALID;
-    const bs_core_memory_contract_v1_t *mv = a->deps.mem_vt;
-    if (!mv->make_tex_aliasable || !mv->heap_free_range) return BS_ANVIL_ERR_INVALID;
-    bs_lock_lock(&a->heap_lock);
-    int ok = (a->heap_ready &&
-              mv->make_tex_aliasable(a->deps.res, tex_id) == BS_CORE_OK &&
-              mv->heap_free_range(a->deps.res, a->heap_id, alloc) == BS_CORE_OK);
-    if (ok) anvil_heap_untrack_locked(a, 1u, tex_id.raw);
-    bs_lock_unlock(&a->heap_lock);
-    if (ok && mv->destroy_tex) mv->destroy_tex(a->deps.res, tex_id, 0ull);
-    return ok ? BS_ANVIL_OK : BS_ANVIL_ERR_INVALID;
-}
-
-int bs_anvil_heap_pool_stats(const bs_anvil_t *a, struct bs_core_heap_stats *out_stats) {
-    if (!a || !out_stats || !a->heap_ready || !a->deps.mem_vt->heap_stats) {
-        return BS_ANVIL_ERR_INVALID;
+    uint32_t slot = 0u;
+    int rc = anvil_heap_pool_release_tex_leaf(a, tex_id, alloc, &slot);
+    if (rc == BS_ANVIL_OK && slot > 0u && slot < BS_ANVIL_MAX_SLOTS) {
+        bs_lock_lock(&a->slot_lock);
+        if (__atomic_load_n(&a->slots[slot].tid, __ATOMIC_ACQUIRE) == tex_id.raw) {
+            if ((__atomic_load_n(&a->slots[slot].flags, __ATOMIC_ACQUIRE) &
+                 (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) ==
+                (BS_ANVIL_TEX_VALID | BS_ANVIL_TEX_MEMORYLESS)) {
+                anvil_atomic_dec_u32(&a->tbdr_memoryless_tex);
+            }
+            anvil_policy_on_destroy(a, slot);
+            __atomic_store_n(&a->slots[slot].flags, 0u, __ATOMIC_RELEASE);
+            a->slots[slot].rev_slot = 0u;
+            anvil_map_store_locked(a, slot, 0u, 0u, (bs_tex_id){ 0ull });
+        }
+        bs_lock_unlock(&a->slot_lock);
     }
-    return (a->deps.mem_vt->heap_stats(a->deps.res, a->heap_id, out_stats) == BS_CORE_OK)
-               ? BS_ANVIL_OK : BS_ANVIL_ERR_INVALID;
+    return rc;
 }
 
 /* ---- Apple Silicon TBDR Load/Store & Memoryless Optimizer ---- */
@@ -845,12 +803,19 @@ void bs_anvil_optimize_pass_ops(bs_anvil_t *a, struct bs_core_pass_desc *bp,
             bp->depth_load_action = (bp->depth_load_action & ~3u) | BS_CORE_LOAD_DONT_CARE;
             loads_elided++; depth_load_counted = 1;
         }
+        if ((bp->depth_load_action & BS_CORE_DS_LOAD_STENCIL_VALID) &&
+            ((bp->depth_load_action >> 4) & 3u) == BS_CORE_LOAD_LOAD) {
+            bp->depth_load_action = (bp->depth_load_action & ~(3u << 4)) | (BS_CORE_LOAD_DONT_CARE << 4);
+            if (!depth_load_counted) { loads_elided++; depth_load_counted = 1; }
+        }
         if ((bp->depth_store_action & 3u) == BS_CORE_STORE_STORE) {
             bp->depth_store_action = (bp->depth_store_action & ~3u) | BS_CORE_STORE_DONT_CARE;
-            if (bp->depth_store_action & 0x100u) {
-                bp->depth_store_action = (bp->depth_store_action & ~(3u << 4)) | (BS_CORE_STORE_DONT_CARE << 4);
-            }
             stores_elided++; depth_store_counted = 1;
+        }
+        if ((bp->depth_store_action & BS_CORE_DS_LOAD_STENCIL_VALID) &&
+            ((bp->depth_store_action >> 4) & 3u) == BS_CORE_STORE_STORE) {
+            bp->depth_store_action = (bp->depth_store_action & ~(3u << 4)) | (BS_CORE_STORE_DONT_CARE << 4);
+            if (!depth_store_counted) { stores_elided++; depth_store_counted = 1; }
         }
     }
     for (uint32_t ei = 0u; ei < bp->extra_color_count && ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
@@ -871,18 +836,18 @@ void bs_anvil_optimize_pass_ops(bs_anvil_t *a, struct bs_core_pass_desc *bp,
     if (bp->resolve_tex_slot != 0u && bp->store_action == BS_CORE_STORE_STORE && !color0_used_later) {
         bp->store_action = BS_CORE_STORE_DONT_CARE; stores_elided++;
     }
-    if (bp->color_tex_slot != 0xFFFFFFFFu && bp->resolve_tex_slot == 0u &&
+    if (bp->color_tex_slot != BS_CORE_NO_COLOR_SLOT && bp->resolve_tex_slot == 0u &&
         bp->store_action == BS_CORE_STORE_STORE && color0_dead_after_pass) {
         bp->store_action = BS_CORE_STORE_DONT_CARE; stores_elided++;
     }
     if (bp->depth_tex_slot != 0u && (bp->depth_store_action & 3u) == BS_CORE_STORE_STORE && depth_dead_after_pass) {
         bp->depth_store_action = (bp->depth_store_action & ~3u) | BS_CORE_STORE_DONT_CARE;
-        if (bp->depth_store_action & 0x100u) {
+        if (bp->depth_store_action & BS_CORE_DS_LOAD_STENCIL_VALID) {
             bp->depth_store_action = (bp->depth_store_action & ~(3u << 4)) | (BS_CORE_STORE_DONT_CARE << 4);
         }
         stores_elided++; depth_store_counted = 1;
     }
-    if (!color0_load_counted && (bp->load_action & 3u) == BS_CORE_LOAD_DONT_CARE && bp->color_tex_slot != 0xFFFFFFFFu) loads_elided++;
+    if (!color0_load_counted && (bp->load_action & 3u) == BS_CORE_LOAD_DONT_CARE && bp->color_tex_slot != BS_CORE_NO_COLOR_SLOT) loads_elided++;
     if (!depth_load_counted && bp->depth_tex_slot != 0u && (bp->depth_load_action & 3u) == BS_CORE_LOAD_DONT_CARE) loads_elided++;
     if (!depth_store_counted && bp->depth_tex_slot != 0u && (bp->depth_store_action & 3u) == BS_CORE_STORE_DONT_CARE) stores_elided++;
     if (loads_elided > 0u)  __atomic_fetch_add(&a->tbdr_loads_elided, loads_elided, __ATOMIC_RELAXED);
@@ -970,6 +935,17 @@ int bs_anvil_emit_begin_pass(bs_anvil_t *a, struct bs_core_cmd_enc *enc,
     return BS_ANVIL_OK;
 }
 
+int bs_anvil_emit_color_attachment_map(bs_anvil_t *a, struct bs_core_cmd_enc *enc,
+                                       uint32_t count, const uint8_t *logical_to_physical) {
+    if (!a || !enc || !a->deps.cmd_vt->enc_set_color_attachment_map) return BS_ANVIL_ERR_INVALID;
+    if (count > BS_ABI_MAX_COLOR_ATTS || (count > 0u && !logical_to_physical)) {
+        return BS_ANVIL_ERR_INVALID;
+    }
+    a->deps.cmd_vt->enc_set_color_attachment_map(enc, count, logical_to_physical);
+    __atomic_fetch_add(&a->fuse_color_maps_emitted, 1ull, __ATOMIC_RELAXED);
+    return BS_ANVIL_OK;
+}
+
 int bs_anvil_emit_end_pass(bs_anvil_t *a, struct bs_core_cmd_enc *enc) {
     if (!a || !enc || !a->deps.cmd_vt->enc_end_pass) return BS_ANVIL_ERR_INVALID;
     a->deps.cmd_vt->enc_end_pass(enc);
@@ -1037,8 +1013,11 @@ int bs_anvil_emit_tile_dispatch(bs_anvil_t *a, struct bs_core_cmd_enc *enc,
         !a->deps.cmd_vt->enc_set_tile_pso || !a->deps.cmd_vt->enc_dispatch_tile) {
         return BS_ANVIL_ERR_INVALID;
     }
+    if (tg_mem_bytes > 0u && !a->deps.cmd_vt->enc_set_tile_threadgroup_mem) {
+        return BS_ANVIL_ERR_INVALID;
+    }
     a->deps.cmd_vt->enc_set_tile_pso(enc, tile_pso);
-    if (tg_mem_bytes > 0u && a->deps.cmd_vt->enc_set_tile_threadgroup_mem) {
+    if (tg_mem_bytes > 0u) {
         a->deps.cmd_vt->enc_set_tile_threadgroup_mem(enc, tg_mem_bytes, 0u, tg_mem_index);
     }
     a->deps.cmd_vt->enc_dispatch_tile(enc, threads_w, threads_h);
@@ -1084,6 +1063,12 @@ int bs_anvil_emit_polish_postfx(bs_anvil_t *a, struct bs_core_cmd_enc *enc,
     }
     bs_polish_pfx_ids_t cids;
     anvil_to_core_polish_pfx_ids(tex_ids, &cids);
+    if (!frame->in_open_render_pass && enc) {
+        (void)bs_anvil_emit_stage_barrier(
+            a, enc,
+            BS_CORE_STAGE_FRAGMENT_BIT | BS_CORE_STAGE_DISPATCH_BIT | BS_CORE_STAGE_BLIT_BIT,
+            BS_CORE_STAGE_DISPATCH_BIT | BS_CORE_STAGE_FRAGMENT_BIT);
+    }
     int rc = a->deps.polish_vt->pfx_execute(a->deps.polish, enc, phase, &cids, frame);
     if (rc != BS_CORE_OK) return BS_ANVIL_ERR_INVALID;
     __atomic_fetch_add(&a->polish_ops_executed, 1ull, __ATOMIC_RELAXED);
@@ -1142,7 +1127,9 @@ static void anvil_cast_destroy_buf(struct bs_anvil *a, bs_buf_id buf_id, uint64_
         !a->deps.mem_vt->destroy_buf) {
         return;
     }
-    a->deps.mem_vt->destroy_buf(a->deps.res, buf_id, retire_serial);
+    uint64_t rser = retire_serial ? retire_serial
+                                  : __atomic_load_n(&a->trans_last_retire, __ATOMIC_ACQUIRE);
+    a->deps.mem_vt->destroy_buf(a->deps.res, buf_id, rser);
 }
 
 static bs_tex_id anvil_cast_alloc_tex(struct bs_anvil *a, const bs_anvil_cast_tex_desc_t *desc) {
@@ -1180,7 +1167,9 @@ static void anvil_cast_destroy_tex(struct bs_anvil *a, bs_tex_id tex_id, uint64_
         !a->deps.mem_vt->destroy_tex) {
         return;
     }
-    a->deps.mem_vt->destroy_tex(a->deps.res, tex_id, retire_serial);
+    uint64_t rser = retire_serial ? retire_serial
+                                  : __atomic_load_n(&a->trans_last_retire, __ATOMIC_ACQUIRE);
+    a->deps.mem_vt->destroy_tex(a->deps.res, tex_id, rser);
 }
 
 static int anvil_cast_emit_copy(struct bs_anvil *a, struct bs_core_cmd_enc *enc,
