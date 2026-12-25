@@ -99,6 +99,8 @@ void bs_runner_build_launch_env(const bs_runner_paths_t *p, const bs_shelf_plan_
                                 const bs_runner_stage_state_t *st, const bs_pe_probe_info_t *pe,
                                 const char *target_exe, int is_runinprefix,
                                 bs_runner_env_list_t *el);
+void bs_runner_build_native_env(const bs_runner_paths_t *p, const bs_shelf_plan_t *plan,
+                                const char *target_exe, bs_runner_env_list_t *el);
 
 /* Steam Auto-Cloud `steamuser` profile normalization & legacy migration (bs_shopkeep_runner_profile.c) */
 void bs_runner_prepare_steamuser_profile(const bs_runner_paths_t *p);

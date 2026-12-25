@@ -572,3 +572,29 @@ void bs_runner_build_launch_env(const bs_runner_paths_t *p, const bs_shelf_plan_
         }
     }
 }
+
+void bs_runner_build_native_env(const bs_runner_paths_t *p, const bs_shelf_plan_t *plan,
+                                const char *target_exe, bs_runner_env_list_t *el) {
+    if (!p || !plan || !el) return;
+    build_blacksmith_runtime_env(p, plan, NULL, target_exe, el);
+    bs_runner_env_add(el, "BS_UNIXLIB_PATH", NULL);
+    if (p->capture_dir[0]) {
+        char stats_p[560];
+        if (snprintf(stats_p, sizeof(stats_p), "%s/vk_stats.txt", p->capture_dir) < (int)sizeof(stats_p)) {
+            bs_runner_env_add(el, "MTLF_VK_STATS_PATH", stats_p);
+        }
+    }
+    char icd_json[560];
+    if (p->build_dir[0] &&
+        bs_runner_join(icd_json, sizeof(icd_json), p->build_dir, "blacksmith_icd.json") == 0 &&
+        bs_os_path_exists(icd_json)) {
+        bs_runner_env_add_default(el, "VK_DRIVER_FILES", icd_json);
+    } else if (p->tool_dir[0] &&
+               bs_runner_join(icd_json, sizeof(icd_json), p->tool_dir, "blacksmith_icd.json") == 0 &&
+               bs_os_path_exists(icd_json)) {
+        bs_runner_env_add_default(el, "VK_DRIVER_FILES", icd_json);
+    }
+    for (uint32_t i = 0u; i < plan->env_count; i++) {
+        bs_runner_env_add(el, plan->env_ops[i].key, plan->env_ops[i].value);
+    }
+}
