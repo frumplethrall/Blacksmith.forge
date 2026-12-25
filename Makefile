@@ -1152,6 +1152,8 @@ test: audit $(TBIN)/core_test_harness.o $(TEST_AIR_OBJS) | $(TBIN)
 	MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_core_multi_instance
 	$(CC) $(CFLAGS_STRICT) $(INC_CORE) -Icore/tests core/tests/test_bs_core_pso_cache_gpu.c $(TBIN)/core_test_harness.o $(TBIN)/test_core_pso_cache_air.o $(TBIN)/test_core_pso_dedup_a_air.o $(TBIN)/test_core_pso_dedup_b_air.o $(LIB_CORE) $(LIB_NIBBLER) $(LIB_BELLOWS) $(FW_CORE) -lc++ -o $(TBIN)/test_bs_core_pso_cache_gpu
 	MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_core_pso_cache_gpu
+	$(CC) $(CFLAGS_STRICT) $(INC_CORE) -Icore/tests core/tests/test_bs_core_standin_wait_gpu.c $(TBIN)/core_test_harness.o $(TBIN)/test_core_pso_cache_air.o $(LIB_CORE) $(LIB_NIBBLER) $(LIB_BELLOWS) $(FW_CORE) -lc++ -o $(TBIN)/test_bs_core_standin_wait_gpu
+	MTL_DEBUG_LAYER=1 $(TBIN)/test_bs_core_standin_wait_gpu
 
 	@echo "=== [4/32] test_bs_core_gpu_bench (pure C23, MTL_DEBUG_LAYER=1) ==="
 	$(CC) $(CFLAGS_STRICT) $(INC_CORE) -Icore/tests core/tests/test_bs_core_gpu_bench.c $(TBIN)/core_test_harness.o $(TBIN)/test_core_gpu_bench_air.o $(LIB_CORE) $(LIB_NIBBLER) $(LIB_BELLOWS) $(FW_CORE) -lc++ -o $(TBIN)/test_bs_core_gpu_bench
