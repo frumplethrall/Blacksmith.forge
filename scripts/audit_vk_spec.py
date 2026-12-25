@@ -157,6 +157,7 @@ def collect_bs_symbols(root_dir):
     proc_files = [
         os.path.join(root_dir, "wine", "vk_pe", "bs_vk_fe_procaddr.c"),
         os.path.join(root_dir, "wine", "vk_pe", "bs_vk_fe_wsi_win32.c"),
+        os.path.join(root_dir, "wine", "vk_icd", "bs_vk_fe_wsi_darwin.c"),
     ]
     bs_procs = set()
     for p in proc_files:
@@ -172,6 +173,7 @@ def collect_bs_symbols(root_dir):
     ext_files = [
         os.path.join(root_dir, "wine", "vk_pe", "bs_vulkan_pe.c"),
         os.path.join(root_dir, "wine", "vk_pe", "bs_vk_wsi_win32.c"),
+        os.path.join(root_dir, "wine", "vk_icd", "bs_vk_wsi_darwin.c"),
     ]
     adv_raw = set()
     for p in ext_files:

@@ -274,7 +274,7 @@ VK_KHRONOS_DYLIB := $(BUILD)/blacksmith_vk_khronos.bsmith
 WINE_VK_OBJS     := $(OBJ)/pe_bs_bellows_mem_host.o $(OBJ)/pe_os_win32.o $(OBJ)/pe_transport_win32.o $(OBJ)/pe_wsi_win32.o $(OBJ)/pe_ingress_client.o $(OBJ)/pe_vulkan_pnext.o $(OBJ)/pe_vulkan_fe.o $(OBJ)/pe_vulkan_resources.o $(OBJ)/pe_vulkan_desc.o $(OBJ)/pe_vulkan_pipeline.o $(OBJ)/pe_vulkan_cmdbuf.o $(OBJ)/pe_vulkan_sync.o $(OBJ)/pe_vulkan_v14.o $(OBJ)/pe_vulkan_rt_ext.o $(OBJ)/pe_vulkan_debug.o $(OBJ)/pe_vulkan_wsi_win32.o $(OBJ)/pe_vulkan_procaddr.o
 WINE_EC_VK_OBJS  := $(OBJ)/ec_bs_bellows_mem_host.o $(OBJ)/ec_os_win32.o $(OBJ)/ec_transport_win32.o $(OBJ)/ec_wsi_win32.o $(OBJ)/ec_ingress_client.o $(OBJ)/ec_vulkan_pnext.o $(OBJ)/ec_vulkan_fe.o $(OBJ)/ec_vulkan_resources.o $(OBJ)/ec_vulkan_desc.o $(OBJ)/ec_vulkan_pipeline.o $(OBJ)/ec_vulkan_cmdbuf.o $(OBJ)/ec_vulkan_sync.o $(OBJ)/ec_vulkan_v14.o $(OBJ)/ec_vulkan_rt_ext.o $(OBJ)/ec_vulkan_debug.o $(OBJ)/ec_vulkan_wsi_win32.o $(OBJ)/ec_vulkan_procaddr.o
 WINE_I386_VK_OBJS := $(OBJ)/pe32_bs_bellows_mem_host.o $(OBJ)/pe32_os_win32.o $(OBJ)/pe32_transport_win32.o $(OBJ)/pe32_wsi_win32.o $(OBJ)/pe32_ingress_client.o $(OBJ)/pe32_vulkan_pnext.o $(OBJ)/pe32_vulkan_fe.o $(OBJ)/pe32_vulkan_resources.o $(OBJ)/pe32_vulkan_desc.o $(OBJ)/pe32_vulkan_pipeline.o $(OBJ)/pe32_vulkan_cmdbuf.o $(OBJ)/pe32_vulkan_sync.o $(OBJ)/pe32_vulkan_v14.o $(OBJ)/pe32_vulkan_rt_ext.o $(OBJ)/pe32_vulkan_debug.o $(OBJ)/pe32_vulkan_wsi_win32.o $(OBJ)/pe32_vulkan_procaddr.o
-VK_FE_DARWIN_OBJS := $(OBJ)/icd_os_darwin.o $(OBJ)/icd_wsi_darwin.o $(OBJ)/icd_ingress_client.o $(OBJ)/icd_vulkan_pnext.o $(OBJ)/icd_vulkan_fe.o $(OBJ)/icd_vulkan_resources.o $(OBJ)/icd_vulkan_desc.o $(OBJ)/icd_vulkan_pipeline.o $(OBJ)/icd_vulkan_cmdbuf.o $(OBJ)/icd_vulkan_sync.o $(OBJ)/icd_vulkan_v14.o $(OBJ)/icd_vulkan_rt_ext.o $(OBJ)/icd_vulkan_debug.o $(OBJ)/icd_vulkan_procaddr.o
+VK_FE_DARWIN_OBJS := $(OBJ)/icd_os_darwin.o $(OBJ)/icd_wsi_darwin.o $(OBJ)/icd_ingress_client.o $(OBJ)/icd_vulkan_pnext.o $(OBJ)/icd_vulkan_fe.o $(OBJ)/icd_vulkan_resources.o $(OBJ)/icd_vulkan_desc.o $(OBJ)/icd_vulkan_pipeline.o $(OBJ)/icd_vulkan_cmdbuf.o $(OBJ)/icd_vulkan_sync.o $(OBJ)/icd_vulkan_v14.o $(OBJ)/icd_vulkan_rt_ext.o $(OBJ)/icd_vulkan_debug.o $(OBJ)/icd_fe_wsi_darwin.o $(OBJ)/icd_vulkan_procaddr.o
 VK_ICD_OBJS      := $(VK_FE_DARWIN_OBJS) $(OBJ)/icd_transport_darwin.o $(OBJ)/icd_entry_darwin.o
 VK_KHRONOS_OBJS  := $(VK_FE_DARWIN_OBJS) $(OBJ)/icd_khronos_darwin.o
 CFLAGS_VK_ICD    := $(CFLAGS_OBJ) -fPIC -fvisibility=hidden
@@ -851,6 +851,8 @@ $(OBJ)/icd_vulkan_v14.o: wine/vk_pe/bs_vk_fe_v14.c wine/vk_pe/bs_vk_fe_core.h wi
 $(OBJ)/icd_vulkan_rt_ext.o: wine/vk_pe/bs_vk_fe_rt_ext.c wine/vk_pe/bs_vk_fe_core.h wine/vk_pe/bs_vk_fe_cmdbuf.h wine/vk_pe/bs_vk_fe_desc.h wine/vk_pe/bs_vk_fe_pipeline.h wine/vk_pe/bs_vk_pe_interop.h abi/bs_abi_vk_wire.h | $(OBJ)
 	$(CC) $(CFLAGS_VK_ICD) $(INC_VK_ICD) -c $< -o $@
 $(OBJ)/icd_vulkan_debug.o: wine/vk_pe/bs_vk_fe_debug.c wine/vk_pe/bs_vk_fe_core.h wine/vk_pe/bs_vk_fe_cmdbuf.h wine/vk_pe/bs_vk_os.h wine/vk_pe/bs_vk_wsi.h abi/bs_abi_vk_wire.h | $(OBJ)
+	$(CC) $(CFLAGS_VK_ICD) $(INC_VK_ICD) -c $< -o $@
+$(OBJ)/icd_fe_wsi_darwin.o: wine/vk_icd/bs_vk_fe_wsi_darwin.c wine/vk_pe/bs_vk_fe_core.h wine/vk_pe/bs_vk_fe_procaddr.h | $(OBJ)
 	$(CC) $(CFLAGS_VK_ICD) $(INC_VK_ICD) -c $< -o $@
 $(OBJ)/icd_vulkan_procaddr.o: wine/vk_pe/bs_vk_fe_procaddr.c wine/vk_pe/bs_vk_wsi.h wine/vk_pe/bs_vk_fe_procaddr.h | $(OBJ)
 	$(CC) $(CFLAGS_VK_ICD) $(INC_VK_ICD) -c $< -o $@

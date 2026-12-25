@@ -176,22 +176,6 @@ int bs_vk_wsi_extmem_same_nt(uint64_t a, uint64_t b) { (void)a; (void)b; return 
 void bs_vk_wsi_extmem_close_nt(uint64_t nt_handle) { (void)nt_handle; }
 void bs_vk_wsi_extmem_free(bs_vk_wsi_extmem_t *em, uint32_t res_handle) { (void)em; (void)res_handle; }
 
-bs_vk_pfn_t bs_vk_fe_platform_lookup_inst_proc(const char *name) {
-    (void)name;
-    return NULL;
-}
-
-bs_vk_pfn_t bs_vk_fe_platform_lookup_phys_dev_proc(const char *name) {
-    (void)name;
-    return NULL;
-}
-
-bs_vk_pfn_t bs_vk_fe_platform_lookup_dev_proc(const char *name, const char **out_req_ext) {
-    (void)name;
-    if (out_req_ext) *out_req_ext = NULL;
-    return NULL;
-}
-
 void bs_vk_wsi_trace_init_once(void) {}
 
 int bs_vk_wsi_diag_enabled(void) {
