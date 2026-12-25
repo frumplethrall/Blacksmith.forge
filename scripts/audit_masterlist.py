@@ -149,6 +149,23 @@ def verify_source_dict(
             errs.append(f"{label}: version {ver!r} != BS_VER_STRING {expected_core_ver!r}")
         if expected_abi_gen is not None and data.get("abi_gen") != expected_abi_gen:
             errs.append(f"{label}: abi_gen {data.get('abi_gen')!r} != BS_ABI_GEN {expected_abi_gen!r}")
+    elif kind == "patron":
+        if expected_abi_gen is not None and data.get("abi_gen") != expected_abi_gen:
+            errs.append(f"{label}: abi_gen {data.get('abi_gen')!r} != BS_ABI_GEN {expected_abi_gen!r}")
+        if expected_core_ver:
+            min_maf = ver4_maf(data.get("min_sdk_version"))
+            sdk_maf = ver4_maf(expected_core_ver)
+            if min_maf is not None and sdk_maf is not None:
+                if (min_maf[0], min_maf[1]) != (sdk_maf[0], sdk_maf[1]):
+                    errs.append(
+                        f"{label}: min_sdk_version {data.get('min_sdk_version')!r} ABI generation "
+                        f"!= build SDK {expected_core_ver!r}"
+                    )
+                elif min_maf[2] > sdk_maf[2]:
+                    errs.append(
+                        f"{label}: min_sdk_version {data.get('min_sdk_version')!r} "
+                        f"> build SDK {expected_core_ver!r}"
+                    )
 
     if kind == "shelf_catalog":
         items = data.get("items")
@@ -269,6 +286,14 @@ def verify_masterlist_dict(
                 msdk = ent.get("min_sdk_version")
                 if not isinstance(msdk, str) or not VER4_RE.match(msdk):
                     errs.append(f"{tag}.min_sdk_version: must be M.A.F.P (got {msdk!r})")
+                elif expected_core_ver:
+                    pm_maf = ver4_maf(msdk)
+                    core_maf = ver4_maf(expected_core_ver)
+                    if pm_maf is not None and core_maf is not None:
+                        if (pm_maf[0], pm_maf[1]) != (core_maf[0], core_maf[1]):
+                            errs.append(f"{tag}.min_sdk_version {msdk!r} ABI generation != core {expected_core_ver!r}")
+                        elif pm_maf[2] > core_maf[2]:
+                            errs.append(f"{tag}.min_sdk_version {msdk!r} > core {expected_core_ver!r}")
 
     ext = data.get("external_tools", [])
     if not isinstance(ext, list):
@@ -387,6 +412,23 @@ def run_self_test() -> None:
         sys.exit("[FAIL] audit_masterlist self-test: missed manifest.conf M.A.F feature-floor drift")
     if not verify_source_dict(good_src, patron_manifest={"stem": "vk", "version": "0.2.0.0", "min_sdk_version": "0.4.0"}):
         sys.exit("[FAIL] audit_masterlist self-test: missed non-4-part manifest.conf min_sdk_version")
+    if verify_source_dict(
+        good_src,
+        expected_core_ver="0.4.4.0",
+        expected_abi_gen=4,
+        patron_manifest={"stem": "vk", "version": "0.2.0.0", "min_sdk_version": "0.4.0.0"},
+    ):
+        sys.exit("[FAIL] audit_masterlist self-test: false positive on newer additive SDK satisfying older Patron floor")
+    if not verify_source_dict(good_src, expected_core_ver="0.4.4.0", expected_abi_gen=5):
+        sys.exit("[FAIL] audit_masterlist self-test: missed Patron abi_gen mismatch")
+    future_src = json.loads(json.dumps(good_src))
+    future_src["min_sdk_version"] = "0.4.5.0"
+    if not verify_source_dict(future_src, expected_core_ver="0.4.4.0", expected_abi_gen=4):
+        sys.exit("[FAIL] audit_masterlist self-test: missed Patron min_sdk_version newer than build SDK")
+    old_abi_src = json.loads(json.dumps(good_src))
+    old_abi_src["min_sdk_version"] = "0.3.0.0"
+    if not verify_source_dict(old_abi_src, expected_core_ver="0.4.4.0", expected_abi_gen=4):
+        sys.exit("[FAIL] audit_masterlist self-test: missed Patron min_sdk_version ABI generation mismatch")
 
     good_sdk = {
         "schema": "blacksmith.source.v1",
