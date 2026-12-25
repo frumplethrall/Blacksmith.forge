@@ -319,3 +319,6 @@ EXPORTS
     vkCmdBeginQueryIndexedEXT
     vkCmdEndQueryIndexedEXT
     vkCmdDrawIndirectByteCountEXT
+    vkCmdDrawMeshTasksEXT
+    vkCmdDrawMeshTasksIndirectEXT
+    vkCmdDrawMeshTasksIndirectCountEXT
