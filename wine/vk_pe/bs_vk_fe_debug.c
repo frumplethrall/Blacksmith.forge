@@ -42,6 +42,8 @@ _Static_assert(offsetof(vk_dbg_messenger_node_t, magic) == 0u,
 
 typedef struct vk_dbg_report_node {
     uint32_t                     magic;
+    uint32_t                     in_flight;
+    uint8_t                      removing;
     VkDebugReportFlagsEXT        flags;
     PFN_vkDebugReportCallbackEXT callback;
     void                        *user_data;
@@ -474,14 +476,16 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDebugReportCallbackEXT(
     vk_dbg_report_node_t *target = (vk_dbg_report_node_t *)(uintptr_t)callback;
     vk_dbg_report_node_t *found  = NULL;
     bs_vk_mutex_lock(&st->lock);
+    vk_dbg_report_node_t *hit = NULL;
+    for (vk_dbg_report_node_t *c = st->rep_head; c; c = c->next) {
+        if (c == target) { hit = c; c->removing = 1u; break; }
+    }
+    while (hit && hit->in_flight > 0u) {
+        (void)bs_vk_cond_timedwait_ms(&st->cv, &st->lock, BS_VK_OS_WAIT_INFINITE);
+    }
     vk_dbg_report_node_t **pp = &st->rep_head;
-    while (*pp) {
-        if (*pp == target) {
-            found = *pp;
-            *pp   = found->next;
-            if (st->rep_count > 0u) st->rep_count--;
-            break;
-        }
+    while (hit && *pp) {
+        if (*pp == hit) { found = *pp; *pp = found->next; if (st->rep_count > 0u) st->rep_count--; break; }
         pp = &(*pp)->next;
     }
     bs_vk_mutex_unlock(&st->lock);
@@ -503,18 +507,19 @@ VKAPI_ATTR void VKAPI_CALL vkDebugReportMessageEXT(
     const char *pMessage) {
     if (!instance) return;
     vk_dbg_inst_state_t *st = vk_dbg_inst_state(instance);
-    struct {
-        PFN_vkDebugReportCallbackEXT cb;
-        void                        *user_data;
-    } snap[VK_DBG_MAX_SNAP];
-    uint32_t snap_n = 0u;
+    vk_dbg_report_node_t *snap_s[VK_DBG_MAX_SNAP];
+    vk_dbg_report_node_t **snap = snap_s;
+    uint32_t snap_n = 0u, snap_cap = VK_DBG_MAX_SNAP;
     if (st) {
         bs_vk_mutex_lock(&st->lock);
-        for (vk_dbg_report_node_t *cur = st->rep_head; cur && snap_n < VK_DBG_MAX_SNAP; cur = cur->next) {
-            if ((cur->flags & flags) != 0u && cur->callback) {
-                snap[snap_n].cb        = cur->callback;
-                snap[snap_n].user_data = cur->user_data;
-                snap_n++;
+        if (st->rep_count > snap_cap) {
+            vk_dbg_report_node_t **dyn = (vk_dbg_report_node_t **)bs_mem_host_alloc(NULL, (size_t)st->rep_count * sizeof(*dyn), 16u);
+            if (dyn) { snap = dyn; snap_cap = st->rep_count; }
+        }
+        for (vk_dbg_report_node_t *cur = st->rep_head; cur && snap_n < snap_cap; cur = cur->next) {
+            if (!cur->removing && (cur->flags & flags) != 0u && cur->callback) {
+                cur->in_flight++;
+                snap[snap_n++] = cur;
             }
         }
         bs_vk_mutex_unlock(&st->lock);
@@ -522,8 +527,19 @@ VKAPI_ATTR void VKAPI_CALL vkDebugReportMessageEXT(
     const char *pfx = pLayerPrefix ? pLayerPrefix : "-";
     const char *msg = pMessage ? pMessage : "";
     for (uint32_t i = 0u; i < snap_n; i++) {
-        (void)snap[i].cb(flags, objectType, object, location, messageCode, pfx, msg, snap[i].user_data);
+        (void)snap[i]->callback(flags, objectType, object, location, messageCode, pfx, msg, snap[i]->user_data);
     }
+    if (st && snap_n > 0u) {
+        bs_vk_mutex_lock(&st->lock);
+        int wake = 0;
+        for (uint32_t i = 0u; i < snap_n; i++) {
+            if (snap[i]->in_flight > 0u) snap[i]->in_flight--;
+            if (snap[i]->removing && snap[i]->in_flight == 0u) wake = 1;
+        }
+        bs_vk_mutex_unlock(&st->lock);
+        if (wake) bs_vk_cond_broadcast(&st->cv);
+    }
+    if (snap != snap_s) bs_mem_host_free(NULL, snap);
     if ((flags & VK_DEBUG_REPORT_ERROR_BIT_EXT) != 0u) {
         bs_vk_fe_nibbler_emit_inst(instance, VK_FE_NIB_DEBUG_ERR, VK_FE_OP_DEBUG_REPORT_MSG,
                                    (uint32_t)messageCode, (uint32_t)objectType, (uint32_t)flags);
