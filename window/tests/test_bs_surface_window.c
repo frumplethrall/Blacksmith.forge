@@ -34,6 +34,26 @@ static void *bg_close_thread(void *arg) {
     return NULL;
 }
 
+typedef struct bg_present_ctx {
+    bs_surface_window_t *sw;
+    int                  all_ok;
+    int                  done;
+} bg_present_ctx_t;
+
+static void *bg_present_thread(void *arg) {
+    bg_present_ctx_t *ctx = (bg_present_ctx_t *)arg;
+    uint8_t px[32u * 32u * 4u];
+    bs_mem_fill(NULL, px, 0x77u, sizeof(px));
+    int ok = 1;
+    for (int i = 0; i < 8; i++) {
+        if (bs_surface_window_present_bgra(ctx->sw, 32u, 32u, 128u, px) != BS_SURFACE_WIN_OK) ok = 0;
+    }
+    ctx->all_ok = ok;
+    __atomic_store_n(&ctx->done, 1, __ATOMIC_RELEASE);
+    CFRunLoopStop(CFRunLoopGetMain());
+    return NULL;
+}
+
 typedef struct test_cb_ctx {
     uint32_t close_count;
     uint32_t resize_count;
@@ -233,6 +253,44 @@ int main(void) {
             fails++;
         } else {
             printf("[PASS] T5_BG_SYNC_MARSHAL: background request_close marshaled cleanly\n");
+        }
+    }
+
+    /* T6 (Kind 3C): bs_surface_app_loop lifecycle + coalesced background presentBgra */
+    {
+        bs_surface_app_loop_t *lp = bs_surface_app_loop_create();
+        bs_surface_app_loop_ensure(lp);
+        bs_surface_app_loop_ensure(lp); /* deduplicated */
+        bs_surface_app_loop_cancel_pending(lp);
+        bs_surface_app_loop_destroy(lp);
+
+        bs_surface_window_create_info_t sci;
+        bs_mem_zero(NULL, &sci, sizeof(sci));
+        sci.width = 256u; sci.height = 192u; sci.title = "CoalesceSurf"; sci.visible = 0u;
+        bs_surface_window_t *sw = bs_surface_window_create(&sci);
+        bg_present_ctx_t pctx = { sw, 0, 0 };
+        pthread_t thp;
+        int ok6 = (lp != NULL && sw != NULL && pthread_create(&thp, NULL, bg_present_thread, &pctx) == 0);
+        if (ok6) {
+            for (int i = 0; i < 50 && !__atomic_load_n(&pctx.done, __ATOMIC_ACQUIRE); i++) {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+            }
+            pthread_join(thp, NULL);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+        }
+        bs_surface_window_state_t pst;
+        bs_mem_zero(NULL, &pst, sizeof(pst));
+        if (sw) {
+            bs_surface_window_get_state(sw, &pst);
+            bs_surface_window_destroy(sw);
+        }
+        if (!ok6 || !pctx.all_ok || pst.present_count < 1ull || pst.presented_width != 32u) {
+            fprintf(stderr, "[FAIL] T6_KIND3C_APPLOOP_AND_COALESCE: ok=%d all=%d cnt=%llu w=%u\n",
+                    ok6, pctx.all_ok, (unsigned long long)pst.present_count, pst.presented_width);
+            fails++;
+        } else {
+            printf("[PASS] T6_KIND3C_APPLOOP_AND_COALESCE: app_loop dedup/cancel + coalesced bg present (cnt=%llu)\n",
+                   (unsigned long long)pst.present_count);
         }
     }
 

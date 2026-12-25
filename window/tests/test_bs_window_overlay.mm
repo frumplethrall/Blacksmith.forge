@@ -996,12 +996,96 @@ static int run_overlay_16slots_rect_opacity_test(void) {
             fails++;
         }
 
+        NSWindow *nsw5 = [[NSApp windows] lastObject];
+        CALayer *root5 = nsw5 ? nsw5.contentView.layer : nil;
+        CALayer *slot0_layer = nil;
+        if (root5) {
+            for (CALayer *sub in root5.sublayers) {
+                if (fabs(sub.zPosition - 12.0) < 0.01) { slot0_layer = sub; break; }
+            }
+        }
+
         bs_window_overlay_set_custom_rect(win, ids[0], 16.0f, 24.0f, 180.0f, 96.0f);
-        bs_window_overlay_set_opacity(win, ids[0], 0.5f);
+        bs_window_overlay_set_custom_rect(win, ids[0], __builtin_nanf(""), 12.0f, 80.0f, 40.0f); /* ignored */
+        bs_window_overlay_set_opacity(win, ids[0], __builtin_nanf("")); /* clamps to 1.0 */
+        pump_main_runloop_brief();
+        float nan_op = slot0_layer ? slot0_layer.opacity : -1.0f;
         bs_window_overlay_set_opacity(win, ids[0], 2.5f);   /* clamps to 1.0 */
         bs_window_overlay_set_opacity(win, ids[0], -1.0f);  /* clamps to 0.0 */
         bs_window_overlay_set_opacity(win, ids[0], 0.85f);
+        pump_main_runloop_brief();
 
+        int name_ok = (slot0_layer != nil && slot0_layer.name != nil &&
+                       [slot0_layer.name isEqualToString:@"slot_test"]);
+        int rect_ok = (slot0_layer != nil &&
+                       fabs(slot0_layer.frame.origin.x - 16.0) < 1.5 &&
+                       fabs(slot0_layer.frame.size.width - 180.0) < 1.5 &&
+                       fabs(slot0_layer.frame.size.height - 96.0) < 1.5);
+        int op_ok   = (slot0_layer != nil && !__builtin_isnan(nan_op) && fabs(nan_op - 1.0f) < 0.01f &&
+                       fabs(slot0_layer.opacity - 0.85f) < 0.01f);
+        if (!name_ok || !rect_ok || !op_ok) {
+            fprintf(stderr, "[FAIL] T5_KIND3C_LAYER_CHECKS: name=%d rect=%d op=%d nan_op=%.2f\n",
+                    name_ok, rect_ok, op_ok, nan_op);
+            fails++;
+        }
+
+        /* Kind 3C: Verify is_edr=1 enables macOS 26+ EDR range on game IOSurface layer & resets on is_edr=0 */
+        NSDictionary *edr_props = @{
+            (NSString *)kIOSurfaceWidth:           @(64),
+            (NSString *)kIOSurfaceHeight:          @(64),
+            (NSString *)kIOSurfaceBytesPerElement: @(8),
+            (NSString *)kIOSurfacePixelFormat:     @((uint32_t)'RGhA'),
+        };
+        IOSurfaceRef edr_surf = IOSurfaceCreate((__bridge CFDictionaryRef)edr_props);
+        if (edr_surf) {
+            bs_window_present_iosurface(win, edr_surf, 64u, 64u, 1u);
+            pump_main_runloop_brief();
+            CALayer *gio = nil;
+            for (CALayer *sub in root5.sublayers) {
+                if (fabs(sub.zPosition - 1.0) < 0.01) { gio = sub; break; }
+            }
+            int edr_ok = 1;
+            if (@available(macOS 26.0, *)) {
+                edr_ok = (gio != nil && [gio.preferredDynamicRange isEqualToString:CADynamicRangeHigh] &&
+                          gio.contentsHeadroom >= 1.5);
+                bs_window_present_iosurface(win, edr_surf, 64u, 64u, 0u);
+                pump_main_runloop_brief();
+                edr_ok = edr_ok && [gio.preferredDynamicRange isEqualToString:CADynamicRangeStandard] &&
+                         gio.contentsHeadroom == 0.0;
+            }
+            if (!edr_ok) {
+                fprintf(stderr, "[FAIL] T5_KIND3C_EDR_SCANOUT: layer EDR range did not toggle\n");
+                fails++;
+            }
+            CFRelease(edr_surf);
+        }
+
+        /* Kind 3C: Huge finite float + NaN/Inf graph samples in HUD do not trap */
+        bs_window_overlay_destroy(win, ids[15]);
+        ids[15] = 0u;
+        bs_overlay_desc_t hdesc;
+        bs_mem_zero(NULL, &hdesc, sizeof(hdesc));
+        hdesc.kind = BS_OVERLAY_KIND_HUD;
+        hdesc.anchor = BS_OVERLAY_ANCHOR_TOP_LEFT;
+        ids[15] = bs_window_overlay_create(win, &hdesc);
+        bs_window_hud_snapshot_t hsnap;
+        fill_test_hud_snap(&hsnap);
+        hsnap.fps_active = 1e30f;
+        hsnap.frame_ms   = 1e30f;
+        hsnap.graph_count = 4u;
+        hsnap.graph_ms[0] = __builtin_nanf("");
+        hsnap.graph_ms[1] = 16.0f;
+        hsnap.graph_ms[2] = __builtin_inff();
+        hsnap.graph_ms[3] = 8.0f;
+        if (ids[15] == 0u || bs_window_overlay_update_hud(win, ids[15], &hsnap) != BS_WINDOW_OK) {
+            fprintf(stderr, "[FAIL] T5_KIND3C_HUD_EXTREME_FLOATS: update_hud failed\n");
+            fails++;
+        }
+        pump_main_runloop_brief();
+
+        slot0_layer = nil;
+        root5 = nil;
+        nsw5 = nil;
         for (uint32_t i = 0u; i < BS_WINDOW_MAX_OVERLAYS; i++) {
             if (ids[i] != 0u) bs_window_overlay_destroy(win, ids[i]);
         }

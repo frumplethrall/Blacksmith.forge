@@ -172,6 +172,24 @@ static void *worker_app_loop_fn(void *arg) {
     return NULL;
 }
 
+typedef struct bg_create_ctx {
+    bs_window_t *win;
+    int          done;
+} bg_create_ctx_t;
+
+static void *worker_create_win_fn(void *arg) {
+    bg_create_ctx_t *bc = (bg_create_ctx_t *)arg;
+    bs_window_create_info_t wci;
+    bs_mem_zero(NULL, &wci, sizeof(wci));
+    wci.width = 320u; wci.height = 240u;
+    wci.title = "BgThreadCreateTest";
+    wci.disable_raw_mouse = 1u;
+    bc->win = bs_window_create(&wci);
+    __atomic_store_n(&bc->done, 1, __ATOMIC_RELEASE);
+    CFRunLoopStop(CFRunLoopGetMain());
+    return NULL;
+}
+
 int main(void) {
     @autoreleasepool {
         liveness_ctx_t ctx;
@@ -652,6 +670,56 @@ int main(void) {
         } else {
             printf("[PASS] T15_WINDOWSERVER_TEARDOWN: wid=%d deallocated (weak=nil, NSApp.windows=0, WS=0)\n",
                    target_wid);
+        }
+
+        /* T16 (Kind 3C): Background-thread bs_window_create marshaling, sibling close isolation,
+         * and destroy-during-bs_window_run_loop UAF immunity. */
+        {
+            bg_create_ctx_t bc = { NULL, 0 };
+            pthread_t th_bg;
+            int bg_ok = 0;
+            if (pthread_create(&th_bg, NULL, worker_create_win_fn, &bc) == 0) {
+                uint64_t t0 = mono_ms();
+                while (!__atomic_load_n(&bc.done, __ATOMIC_ACQUIRE) && (mono_ms() - t0) < 1000ull) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+                }
+                pthread_join(th_bg, NULL);
+                bg_ok = (bc.win != NULL && bs_window_get_metal_layer(bc.win) != NULL);
+            }
+            bs_window_create_info_t s_ci;
+            bs_mem_zero(NULL, &s_ci, sizeof(s_ci));
+            s_ci.width = 320u; s_ci.height = 240u; s_ci.title = "SiblingCloseTest"; s_ci.disable_raw_mouse = 1u;
+            bs_window_t *sib = bs_window_create(&s_ci);
+            NSWindow *sib_nsw = sib ? [[NSApp windows] lastObject] : nil;
+
+            __block BOOL fallback_fired = NO;
+            __block bs_window_t *uaf_win = bc.win;
+            NSTimer *t_sib = [NSTimer timerWithTimeInterval:0.02 repeats:NO block:^(NSTimer * _Nonnull t) {
+                (void)t;
+                [sib_nsw close];
+            }];
+            NSTimer *t_des = [NSTimer timerWithTimeInterval:0.08 repeats:NO block:^(NSTimer * _Nonnull t) {
+                (void)t;
+                fallback_fired = YES;
+                if (uaf_win) { bs_window_destroy(uaf_win); uaf_win = NULL; }
+                bs_window_post_quit(NULL);
+            }];
+            [[NSRunLoop mainRunLoop] addTimer:t_sib forMode:NSRunLoopCommonModes];
+            [[NSRunLoop mainRunLoop] addTimer:t_des forMode:NSRunLoopCommonModes];
+            if (bc.win) bs_window_run_loop(bc.win);
+            [t_sib invalidate];
+            [t_des invalidate];
+            sib_nsw = nil;
+            if (uaf_win) bs_window_destroy(uaf_win);
+            if (sib) bs_window_destroy(sib);
+
+            if (!bg_ok || !fallback_fired) {
+                fprintf(stderr, "[FAIL] T16_KIND3C_THREAD0_CREATE_SIBLING_AND_UAF: bg=%d sib_isolated=%d\n",
+                        bg_ok, fallback_fired ? 1 : 0);
+                fails++;
+            } else {
+                printf("[PASS] T16_KIND3C_THREAD0_CREATE_SIBLING_AND_UAF: bg create + sibling close + destroy-in-runloop safe\n");
+            }
         }
         printf("BS_WINDOW_MAINQ_LIVENESS_SUMMARY: fails=%d\n", fails);
         return (fails == 0) ? 0 : 1;

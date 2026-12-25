@@ -73,17 +73,26 @@ static const bs_forge_services_contract_v1_t kGameAbi = {
 int main(void) {
     int fails = 0;
 
-    /* T1: Defensive bounds validation on NULL / invalid player index */
+    /* T1: Defensive bounds validation on NULL / invalid player index / NaN rumble */
     {
         bs_gamepad_state_t st;
         int r1 = bs_window_get_gamepad_state(NULL, 0u, &st);
         int r2 = bs_window_get_gamepad_state(NULL, BS_GAMEPAD_MAX_PLAYERS, &st);
         int r3 = bs_window_set_gamepad_rumble(NULL, 0u, 0.5f, 0.5f, 100u);
-        if (r1 != BS_WINDOW_ERR_INVALID || r2 != BS_WINDOW_ERR_INVALID || r3 != BS_WINDOW_ERR_INVALID) {
-            fprintf(stderr, "[FAIL] T1_GAMEPAD_BOUNDS: r=(%d,%d,%d)\n", r1, r2, r3);
+        bs_window_create_info_t wci;
+        (void)bs_mem_zero(NULL, &wci, sizeof(wci));
+        wci.width = 320u; wci.height = 240u; wci.title = "GamepadBoundsWin"; wci.disable_raw_mouse = 1u;
+        bs_window_t *gw = bs_window_create(&wci);
+        int r4 = gw ? bs_window_get_gamepad_state(gw, BS_GAMEPAD_MAX_PLAYERS, &st) : 0;
+        int r5 = gw ? bs_window_set_gamepad_rumble(gw, 0u, __builtin_nanf(""), __builtin_nanf(""), 50u) : 0;
+        int r6 = gw ? bs_window_get_gamepad_state(gw, 0u, &st) : -1;
+        if (gw) bs_window_destroy(gw);
+        if (!gw || r1 != BS_WINDOW_ERR_INVALID || r2 != BS_WINDOW_ERR_INVALID || r3 != BS_WINDOW_ERR_INVALID ||
+            r4 != BS_WINDOW_ERR_INVALID || r5 != BS_WINDOW_ERR_INVALID || r6 != BS_WINDOW_OK) {
+            fprintf(stderr, "[FAIL] T1_GAMEPAD_BOUNDS: r=(%d,%d,%d,%d,%d,%d)\n", r1, r2, r3, r4, r5, r6);
             fails++;
         } else {
-            printf("[PASS] T1_GAMEPAD_BOUNDS: NULL and OOB player indices rejected cleanly\n");
+            printf("[PASS] T1_GAMEPAD_BOUNDS: NULL, OOB, live window & NaN rumble rejected cleanly\n");
         }
     }
 
@@ -152,6 +161,12 @@ int main(void) {
             char saved_cwd[PATH_MAX] = {0};
             (void)getcwd(saved_cwd, sizeof(saved_cwd));
             (void)chdir(tmp_dir);
+            const char *prev_logs_env = getenv("BLACKSMITH_LOGS_DIR");
+            char saved_logs_env[PATH_MAX] = {0};
+            if (prev_logs_env && prev_logs_env[0]) {
+                snprintf(saved_logs_env, sizeof(saved_logs_env), "%s", prev_logs_env);
+            }
+            setenv("BLACKSMITH_LOGS_DIR", tmp_dir, 1);
             unsetenv("BS_NIBBLER_DIR");
             unsetenv("BS_CAPTURE_DIR");
             unsetenv("BLACKSMITH_HUD");
@@ -209,7 +224,7 @@ int main(void) {
             uint32_t m_h2 = ok ? bs_core_get_nibbler_mode(core) : 99u;
 
             char logs_dir[PATH_MAX];
-            snprintf(logs_dir, sizeof(logs_dir), "%s/Blacksmith/Nibbler", tmp_dir);
+            snprintf(logs_dir, sizeof(logs_dir), "%s/Nibbler", tmp_dir);
             int found_log = 0;
             DIR *dp = opendir(logs_dir);
             if (dp) {
@@ -234,10 +249,9 @@ int main(void) {
             nsw  = nil;
             if (host) bs_host_destroy(host);
             rmdir(logs_dir);
-            char bs_dir[PATH_MAX];
-            snprintf(bs_dir, sizeof(bs_dir), "%s/Blacksmith", tmp_dir);
-            rmdir(bs_dir);
             rmdir(tmp_dir);
+            if (saved_logs_env[0]) setenv("BLACKSMITH_LOGS_DIR", saved_logs_env, 1);
+            else                   unsetenv("BLACKSMITH_LOGS_DIR");
             if (saved_cwd[0]) (void)chdir(saved_cwd);
 
             uint32_t want_hk = (1u << BS_WINDOW_HOTKEY_HUD_TOGGLE) |
