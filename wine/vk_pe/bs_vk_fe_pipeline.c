@@ -265,6 +265,8 @@ static void vk_pcache_upload_initial(VkDevice d, bs_vk_client_t *cli, const void
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(VkDevice d, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *c) {
     (void)a;
+    if (!c) return VK_ERROR_INITIALIZATION_FAILED;
+    *c = VK_NULL_HANDLE;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(d);
     vk_pipe_cache_obj_t *pc = (vk_pipe_cache_obj_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*pc));
     if (!pc) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -347,13 +349,16 @@ typedef struct vk_pipe_batch_fb {
 
 static void vk_pipe_batch_fb_init(vk_pipe_batch_fb_t *b, uint32_t count) {
     if (count <= 64u) {
+        bs_mem_zero(NULL, b->qstack,   (size_t)count * sizeof(b->qstack[0]));
+        bs_mem_zero(NULL, b->fbstack,  (size_t)count * sizeof(b->fbstack[0]));
+        bs_mem_zero(NULL, b->hitstack, (size_t)count * sizeof(b->hitstack[0]));
         b->q0s  = b->qstack;
         b->fbs  = b->fbstack;
         b->hits = b->hitstack;
     } else {
-        b->q0s  = (uint64_t *)bs_mem_host_alloc(NULL, (size_t)count * sizeof(uint64_t), 16u);
-        b->fbs  = (const VkPipelineCreationFeedbackCreateInfo **)bs_mem_host_alloc(NULL, (size_t)count * sizeof(*b->fbs), 16u);
-        b->hits = (uint8_t *)bs_mem_host_alloc(NULL, (size_t)count, 16u);
+        b->q0s  = (uint64_t *)bs_mem_host_calloc(NULL, count, sizeof(uint64_t));
+        b->fbs  = (const VkPipelineCreationFeedbackCreateInfo **)bs_mem_host_calloc(NULL, count, sizeof(*b->fbs));
+        b->hits = (uint8_t *)bs_mem_host_calloc(NULL, count, 1u);
     }
 }
 
@@ -480,24 +485,24 @@ static void vk_gfx_collect_stages(VkDevice device, const VkGraphicsPipelineCreat
     const VkPipelineRobustnessCreateInfo *pipe_rob =
         (const VkPipelineRobustnessCreateInfo *)bs_vk_fe_find_pnext_const(
             ci->pNext, VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO);
+    if (!ci->pStages) return;
     for (uint32_t s = 0u; s < ci->stageCount; s++) {
+        uint32_t idx = VK_GS_COUNT;
+        for (uint32_t k = 0u; k < VK_GS_COUNT; k++) {
+            if (ci->pStages[s].stage == kGfxStageSlots[k].bit) { idx = kGfxStageSlots[k].idx; break; }
+        }
+        if (idx >= VK_GS_COUNT) continue;
         VkShaderModule tmp_sm = VK_NULL_HANDLE;
         uint32_t mid = vk_resolve_stage_shader_id(device, &ci->pStages[s], &tmp_sm);
         if (tmp_sm != VK_NULL_HANDLE) {
             if (st->inline_mod_cnt < 8u) st->inline_mods[st->inline_mod_cnt++] = tmp_sm;
-            else vkDestroyShaderModule(device, tmp_sm, NULL);
+            else { vkDestroyShaderModule(device, tmp_sm, NULL); continue; }
         }
         if (mid == 0u) continue;
-        for (uint32_t k = 0u; k < VK_GS_COUNT; k++) {
-            if (ci->pStages[s].stage == kGfxStageSlots[k].bit) {
-                uint32_t idx = kGfxStageSlots[k].idx;
-                st->id[idx]  = mid;
-                st->rob[idx] = vk_resolve_stage_robust(dev_rob, pipe_rob, ci->pStages[s].pNext);
-                extract_spec_consts(ci->pStages[s].pSpecializationInfo, st->sp[idx], &st->sc[idx]);
-                vk_copy_entry_name(st->ep[idx], ci->pStages[s].pName);
-                break;
-            }
-        }
+        st->id[idx]  = mid;
+        st->rob[idx] = vk_resolve_stage_robust(dev_rob, pipe_rob, ci->pStages[s].pNext);
+        extract_spec_consts(ci->pStages[s].pSpecializationInfo, st->sp[idx], &st->sc[idx]);
+        vk_copy_entry_name(st->ep[idx], ci->pStages[s].pName);
     }
 }
 
@@ -893,7 +898,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
                                                          const VkAllocationCallbacks *a,
                                                          VkPipeline *pPipelines) {
     (void)a;
+    if (createInfoCount == 0u) return VK_SUCCESS;
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(device);
+    if (!cli || !pCreateInfos || !pPipelines) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0u; i < createInfoCount; i++) pPipelines[i] = VK_NULL_HANDLE;
     vk_pipe_cache_obj_t *pc = vk_pipe_cache_from_handle(cache);
     vk_pipe_batch_fb_t b;
     vk_pipe_batch_fb_init(&b, createInfoCount);
@@ -933,6 +941,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
         if (r == VK_SUCCESS) {
             created_n++;
         } else {
+            if (b.fbs) b.fbs[i] = NULL;
             ret = r;
             if (r == VK_ERROR_DEVICE_LOST) break;
         }
