@@ -1089,10 +1089,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice d, VkPipelineCach
         if (bs_vk_fe_ask_query(d, VK_ASK_PIPE_CACHE_SIZE, 0u, empty_only, 0ull,
                                NULL, &ans, (uint32_t)sizeof(ans))) {
             *sz = (size_t)ans.byte_size;
-        } else {
-            *sz = 0u;
+            return VK_SUCCESS;
         }
-        return VK_SUCCESS;
+        *sz = 0u;
+        return VK_ERROR_DEVICE_LOST;
     }
 
     size_t req_cap = *sz;
@@ -1115,6 +1115,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice d, VkPipelineCach
 
     size_t   total_copied = 0u;
     uint32_t last_status  = 0u;
+    int      ask_failed   = 0;
     uint8_t *out_bytes    = (uint8_t *)data;
     while (total_copied < req_cap) {
         size_t rem = req_cap - total_copied;
@@ -1123,6 +1124,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice d, VkPipelineCach
         vk_ans_cache_pkt_t ans;
         if (!bs_vk_fe_ask_query(d, VK_ASK_PIPE_CACHE_DATA, want, empty_only,
                                 (uint64_t)total_copied, &ref, &ans, (uint32_t)sizeof(ans))) {
+            ask_failed = 1;
             break;
         }
 
@@ -1138,7 +1140,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice d, VkPipelineCach
     if (persist) {
         bs_vk_client_retire_persistent(cli, &ref, bs_vk_fe_dev_live_retire_epoch(d, 1ull));
     }
-    *sz = total_copied;
+    *sz = ask_failed ? 0u : total_copied;
+    if (ask_failed) return VK_ERROR_DEVICE_LOST;
     return (last_status == 1u) ? VK_INCOMPLETE : VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkMergePipelineCaches(VkDevice d, VkPipelineCache dst, uint32_t n, const VkPipelineCache *src) {
