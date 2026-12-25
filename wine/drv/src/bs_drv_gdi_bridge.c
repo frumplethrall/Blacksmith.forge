@@ -417,6 +417,46 @@ static const struct window_surface_funcs g_bs_surface_funcs = {
     .destroy  = bs_surface_destroy,
 };
 
+static uint32_t drv_create_ingress_surface(HWND hwnd, BOOL layered, uint32_t width, uint32_t height,
+                                           uint32_t init_w, uint32_t init_h, int32_t x, int32_t y,
+                                           uint32_t vis, const char *title, uint32_t *out_is_ovl) {
+    *out_is_ovl = 0u;
+    LONG exstyle = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
+    if (layered && (exstyle & WS_EX_TOPMOST) != 0) {
+        bs_ingress_overlay_create_t ocr;
+        (void)bs_mem_zero(NULL, &ocr, sizeof(ocr));
+        ocr.kind        = BS_INGRESS_OVERLAY_KIND_CPU_BGRA;
+        ocr.anchor      = 8u; /* BS_OVERLAY_ANCHOR_CUSTOM_RECT */
+        ocr.z_order     = 120;
+        ocr.width       = width;
+        ocr.height      = height;
+        ocr.interactive = ((exstyle & WS_EX_TRANSPARENT) == 0) ? 1u : 0u;
+        ocr.name_ptr    = (uint64_t)(uintptr_t)(title[0] ? title : "win32_layered");
+        if (ingress_call(BS_INGRESS_OP_OVERLAY_CREATE, &ocr) == BS_INGRESS_OK && ocr.out_overlay_id != 0u) {
+            *out_is_ovl = 1u;
+            bs_ingress_overlay_rect_t rr = { ocr.out_overlay_id, 0u, (float)x, (float)y, (float)width, (float)height };
+            (void)ingress_call(BS_INGRESS_OP_OVERLAY_SET_RECT, &rr);
+            drv_trace_line("OVL_CREATE id=%u hwnd=%p %ux%u", ocr.out_overlay_id, (void *)hwnd, width, height);
+            return ocr.out_overlay_id;
+        }
+    }
+    bs_ingress_gdi_create_t cr;
+    (void)bs_mem_zero(NULL, &cr, sizeof(cr));
+    cr.hwnd          = (uint32_t)(uintptr_t)hwnd;
+    cr.width         = init_w;
+    cr.height        = init_h;
+    cr.x             = x;
+    cr.y             = y;
+    cr.visible       = vis;
+    cr.native_window = (drv_default_window_mode() != BS_INGRESS_WINDOW_HEADLESS) ? 1u : 0u;
+    if (title[0]) snprintf(cr.title, sizeof(cr.title), "%s", title);
+
+    int rc = ingress_call(BS_INGRESS_OP_GDI_CREATE, &cr);
+    drv_trace_line("CREATE id=%u hwnd=%p %ux%u title='%s' rc=%d",
+                   cr.out_surface_id, (void *)hwnd, init_w, init_h, cr.title, rc);
+    return (rc == BS_INGRESS_OK) ? cr.out_surface_id : 0u;
+}
+
 BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_rect,
                                   struct window_surface **surface) {
     if (!hwnd || !surface_rect || !surface) return FALSE;
@@ -489,45 +529,11 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
             drv_trace_line("RESIZE id=%u hwnd=%p %ux%u rc=%d", sid, (void *)hwnd, init_w, init_h, rc);
         }
     } else {
-        LONG exstyle = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
-        if (layered && (exstyle & WS_EX_TOPMOST) != 0) {
-            bs_ingress_overlay_create_t ocr;
-            (void)bs_mem_zero(NULL, &ocr, sizeof(ocr));
-            ocr.kind        = BS_INGRESS_OVERLAY_KIND_CPU_BGRA;
-            ocr.anchor      = 8u; /* BS_OVERLAY_ANCHOR_CUSTOM_RECT */
-            ocr.z_order     = 120;
-            ocr.width       = width;
-            ocr.height      = height;
-            ocr.interactive = ((exstyle & WS_EX_TRANSPARENT) == 0) ? 1u : 0u;
-            ocr.name_ptr    = (uint64_t)(uintptr_t)(cached_title[0] ? cached_title : "win32_layered");
-            if (ingress_call(BS_INGRESS_OP_OVERLAY_CREATE, &ocr) == BS_INGRESS_OK && ocr.out_overlay_id != 0u) {
-                sid    = ocr.out_overlay_id;
-                is_ovl = 1u;
-                bs_ingress_overlay_rect_t rr = { sid, 0u, (float)cached_x, (float)cached_y, (float)width, (float)height };
-                (void)ingress_call(BS_INGRESS_OP_OVERLAY_SET_RECT, &rr);
-                drv_trace_line("OVL_CREATE id=%u hwnd=%p %ux%u", sid, (void *)hwnd, width, height);
-            }
-        }
+        sid = drv_create_ingress_surface(hwnd, layered, width, height, init_w, init_h,
+                                         cached_x, cached_y, cached_vis, cached_title, &is_ovl);
         if (sid == 0u) {
-            bs_ingress_gdi_create_t cr;
-            (void)bs_mem_zero(NULL, &cr, sizeof(cr));
-            cr.hwnd          = (uint32_t)(uintptr_t)hwnd;
-            cr.width         = init_w;
-            cr.height        = init_h;
-            cr.x             = cached_x;
-            cr.y             = cached_y;
-            cr.visible       = cached_vis;
-            cr.native_window = (drv_default_window_mode() != BS_INGRESS_WINDOW_HEADLESS) ? 1u : 0u;
-            if (cached_title[0]) snprintf(cr.title, sizeof(cr.title), "%s", cached_title);
-
-            int rc = ingress_call(BS_INGRESS_OP_GDI_CREATE, &cr);
-            drv_trace_line("CREATE id=%u hwnd=%p %ux%u title='%s' rc=%d",
-                           cr.out_surface_id, (void *)hwnd, init_w, init_h, cr.title, rc);
-            if (rc != BS_INGRESS_OK || cr.out_surface_id == 0u) {
-                window_surface_release(ws_base);
-                return FALSE;
-            }
-            sid = cr.out_surface_id;
+            window_surface_release(ws_base);
+            return FALSE;
         }
     }
 
