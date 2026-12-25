@@ -14,6 +14,8 @@
 #ifndef BS_SHOPKEEP_PATRON_MANIFEST_H
 #define BS_SHOPKEEP_PATRON_MANIFEST_H
 
+#include "bs_abi_window_types.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -100,6 +102,17 @@ typedef struct bs_patron_test_spec {
     char     requires[BS_PATRON_MANIFEST_MAX_CAPS][BS_PATRON_MANIFEST_CAP_MAX];
 } bs_patron_test_spec_t;
 
+typedef struct bs_patron_hotkey_decl {
+    char                    action_id[BS_PATRON_HOTKEY_ACTION_MAX]; /* lowercase [a-z0-9_] */
+    char                    label[BS_PATRON_HOTKEY_LABEL_MAX];      /* human-readable title */
+    bs_window_hotkey_bind_t default_bind;                           /* parsed default binding */
+} bs_patron_hotkey_decl_t;
+
+typedef struct bs_patron_hotkey_spec {
+    uint32_t                count; /* 0..BS_PATRON_HOTKEY_MAX_PER */
+    bs_patron_hotkey_decl_t items[BS_PATRON_HOTKEY_MAX_PER];
+} bs_patron_hotkey_spec_t;
+
 typedef int (*bs_patron_scan_cb_t)(const bs_patron_manifest_t *manifest,
                                    const char *entry_path,
                                    void *user_ctx);
@@ -120,6 +133,10 @@ int bs_shopkeep_patron_inspect_wine(const char *entry_path, bs_patron_wine_spec_
 /* Statically inspects optional `<stem>.test` (or `*.test`) self-test profile inside
  * `<bundle>/Contents/Resources/` (zero dlopen). Sets `out->has_test = 0` when none exists. */
 int bs_shopkeep_patron_inspect_test(const char *entry_path, bs_patron_test_spec_t *out);
+
+/* Statically inspects optional `hotkey = <action_id> | <Human Label> | <Default Spec>` lines
+ * inside `<bundle>/Contents/Resources/manifest.conf` (zero dlopen). Sets `out->count = 0` if none. */
+int bs_shopkeep_patron_inspect_hotkeys(const char *entry_path, bs_patron_hotkey_spec_t *out);
 
 /* Scans `dir_path` in sorted order for `.patron` bundles and `.bsmith`/`.dylib` plugins (skipping
  * dotfiles) and invokes `cb` for each valid entry. Returns count visited, or <0 on error. */
