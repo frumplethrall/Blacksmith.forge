@@ -561,6 +561,16 @@ int bs_core_attach_display(bs_core_t *c, const bs_core_display_attach_t *info) {
     return core_display_attach_layers(c->display, &acfg);
 }
 
+int bs_core_detach_display(bs_core_t *c) {
+    if (!c || !c->display) return BS_CORE_ERR_INVALID;
+    return core_display_detach_layers(c->display);
+}
+
+int bs_core_query_layer_extent(bs_core_t *c, uint32_t *out_w, uint32_t *out_h) {
+    if (!c || !c->display || !out_w || !out_h) return 0;
+    return core_display_query_layer_extent(c->display, out_w, out_h);
+}
+
 void bs_core_set_nibbler_mode(bs_core_t *c, uint32_t mode) {
     if (c && c->nibbler) bs_nibbler_set_mode(c->nibbler, mode);
 }

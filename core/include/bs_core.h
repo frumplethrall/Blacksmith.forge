@@ -75,6 +75,8 @@ typedef struct bs_core_display_attach {
 bs_core_t    *bs_core_create(const bs_core_create_info_t *info);
 void          bs_core_destroy(bs_core_t *core);
 int           bs_core_attach_display(bs_core_t *core, const bs_core_display_attach_t *info);
+int           bs_core_detach_display(bs_core_t *core);
+int           bs_core_query_layer_extent(bs_core_t *core, uint32_t *out_w, uint32_t *out_h);
 void          bs_core_get_caps(const bs_core_t *core, bs_core_caps_t *out_caps);
 int           bs_core_apply_temper_fence(bs_core_t *core, const bs_temper_profile_t *profile);
 void          bs_core_get_stats(const bs_core_t *core, bs_core_stats_t *out_stats);

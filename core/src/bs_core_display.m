@@ -91,10 +91,16 @@ int core_display_attach_layers(bs_core_display_t *d, const core_display_attach_c
     bs_lock_t *qlk = d->cfg.queue_lock ? d->cfg.queue_lock : &d->local_queue_lock;
     bs_lock_lock(qlk);
     bs_lock_lock(&d->cb_gate->lock);
-    if (d->cb_gate->stopped || d->metal_layer || d->cfg.present_surface_cb || d->overlay_metal_layer) {
+    if (d->cb_gate->stopped || d->cfg.present_surface_cb || d->overlay_metal_layer) {
         bs_lock_unlock(&d->cb_gate->lock);
         bs_lock_unlock(qlk);
         return BS_CORE_ERR_INVALID;
+    }
+    if (d->metal_layer) {
+        int same = (cfg->metal_layer && d->metal_layer == (CAMetalLayer *)cfg->metal_layer) ? 1 : 0;
+        bs_lock_unlock(&d->cb_gate->lock);
+        bs_lock_unlock(qlk);
+        return same ? BS_CORE_OK : BS_CORE_ERR_INVALID;
     }
     d->cfg.metal_layer               = cfg->metal_layer;
     d->cfg.overlay_metal_layer       = cfg->overlay_metal_layer;
@@ -113,6 +119,23 @@ int core_display_attach_layers(bs_core_display_t *d, const core_display_attach_c
     bs_lock_unlock(&d->cb_gate->lock);
     bs_lock_unlock(qlk);
     return BS_CORE_OK;
+}
+
+int core_display_detach_layers(bs_core_display_t *d) {
+    if (!d || core_disp_inspect_is_stopped(d)) return BS_CORE_ERR_INVALID;
+    @autoreleasepool {
+        core_disp_flip_detach_layer(d);
+    }
+    return BS_CORE_OK;
+}
+
+int core_display_query_layer_extent(bs_core_display_t *d, uint32_t *out_w, uint32_t *out_h) {
+    if (!d || !out_w || !out_h || core_disp_inspect_is_stopped(d)) return 0;
+    int ok = 0;
+    @autoreleasepool {
+        ok = core_disp_flip_query_layer_extent(d, out_w, out_h);
+    }
+    return ok;
 }
 
 static void core_disp_vt_drain_probe(bs_core_display_t *d) {

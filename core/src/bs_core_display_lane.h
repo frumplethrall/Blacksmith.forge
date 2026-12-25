@@ -96,6 +96,9 @@ void                     core_display_apply_temper_fence(bs_core_display_t *disp
 void                     core_display_destroy(bs_core_display_t *disp);
 int                      core_display_attach_layers(bs_core_display_t *disp,
                                                     const core_display_attach_cfg_t *cfg);
+int                      core_display_detach_layers(bs_core_display_t *disp);
+int                      core_display_query_layer_extent(bs_core_display_t *disp,
+                                                         uint32_t *out_w, uint32_t *out_h);
 core_cmd_drawable_ops_t  core_display_cmd_drawable_ops(bs_core_display_t *disp);
 void                     core_display_drain_probe(bs_core_display_t *disp, int wait_ready);
 #endif /* __OBJC__ */
