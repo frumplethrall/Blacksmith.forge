@@ -279,7 +279,10 @@ static const shelf_key_entry_t kShelfKeyTable[34] = {
 
 static void shelf_parse_line(bs_shelf_entry_t *e, const char *line, size_t len) {
     for (size_t i = 0u; i < len; i++) {
-        if (line[i] == '#') { len = i; break; }
+        if (line[i] == '#' && (i == 0u || line[i - 1u] == ' ' || line[i - 1u] == '\t')) {
+            len = i;
+            break;
+        }
     }
     char trimmed[640];
     bs_shelf_trim_slice(line, len, trimmed, sizeof(trimmed));
@@ -407,12 +410,35 @@ int bs_shopkeep_shelf_verify_sha256(const char *file_path, const char *expected_
     if (!file_path || !file_path[0] || !expected_hex || strlen(expected_hex) != 64u) {
         return BS_SHELF_ERR_INVALID;
     }
-    size_t len = 0u;
-    void *data = bs_os_read_file_alloc(NULL, file_path, BS_SHELF_HASH_MAX_BYTES, &len);
-    if (!data) return BS_SHELF_ERR_NOENT;
+    bs_os_stat_t st;
+    if (bs_os_stat(file_path, &st) != 0 || st.is_dir || st.byte_size > (uint64_t)BS_SHELF_HASH_MAX_BYTES) {
+        return BS_SHELF_ERR_NOENT;
+    }
+    bs_os_file_t *f = bs_os_file_open(file_path, BS_OS_FILE_READ);
+    if (!f) return BS_SHELF_ERR_NOENT;
+
+    uint8_t *chunk = (uint8_t *)bs_mem_host_alloc(NULL, 65536u, 16u);
+    if (!chunk) {
+        (void)bs_os_file_close(f);
+        return BS_SHELF_ERR_NOENT;
+    }
+    bs_sha256_ctx_t ctx;
+    bs_hash_sha256_init(&ctx);
+    uint64_t total = 0ull;
+    int over = 0;
+    for (;;) {
+        size_t n = bs_os_file_read(f, chunk, 65536u);
+        if (n == 0u) break;
+        total += (uint64_t)n;
+        if (total > (uint64_t)BS_SHELF_HASH_MAX_BYTES) { over = 1; break; }
+        bs_hash_sha256_update(&ctx, chunk, n);
+    }
+    bs_mem_host_free(NULL, chunk);
+    (void)bs_os_file_close(f);
+    if (over) return BS_SHELF_ERR_NOENT;
+
     uint8_t digest[BS_HASH_SHA256_LEN];
-    bs_hash_sha256(data, len, digest);
-    bs_mem_host_free(NULL, data);
+    bs_hash_sha256_final(&ctx, digest);
 
     static const char kHex[17] = "0123456789abcdef";
     char hex[65];

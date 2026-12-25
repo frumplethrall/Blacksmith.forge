@@ -84,6 +84,7 @@ typedef struct bs_patron_wine_spec {
     char                      requires_staged[BS_PATRON_WINE_NAME_MAX]; /* e.g. "vulkan-1.dll" */
     char                      cert_file[BS_PATRON_WINE_NAME_MAX];       /* e.g. "bs_ngx_root.json" */
     char                      gate[32];                                 /* optional feature gate (e.g. "dlss") */
+    uint32_t                  cap_fallback_mask;                        /* bit i: cap_dlls[i] is wine_fallback_cap_dll */
 } bs_patron_wine_spec_t;
 
 typedef struct bs_patron_test_spec {

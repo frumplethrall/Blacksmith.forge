@@ -217,6 +217,7 @@ int bs_shopkeep_hotkeys_default_save_path(const char *app_data_dir,
     out_path[0] = '\0';
     const char *env_p = bs_os_getenv("BLACKSMITH_HOTKEYS_CONF");
     if (env_p && env_p[0]) {
+        if (strlen(env_p) >= cap) return BS_HOTKEYS_ERR_INVALID;
         hk_copy_str(out_path, cap, env_p);
         return BS_HOTKEYS_OK;
     }
@@ -254,6 +255,7 @@ int bs_shopkeep_hotkeys_resolve_path(const char *app_data_dir,
     for (size_t i = 0u; i < 3u; i++) {
         bs_os_stat_t st;
         if (cands[i][0] && bs_os_stat(cands[i], &st) == 0 && !st.is_dir) {
+            if (strlen(cands[i]) >= cap) return BS_HOTKEYS_ERR_INVALID;
             hk_copy_str(out_path, cap, cands[i]);
             return BS_HOTKEYS_OK;
         }
@@ -274,6 +276,7 @@ int bs_shopkeep_hotkeys_parse_spec(const char *spec, bs_window_hotkey_bind_t *ou
         out->modifiers = BS_WINDOW_MOD_NONE;
         return BS_HOTKEYS_OK;
     }
+    if (s[len - 1u] == '+') return BS_HOTKEYS_ERR_INVALID;
 
     uint16_t mods = 0u;
     uint16_t kc   = BS_WINDOW_KEYCODE_UNBOUND;

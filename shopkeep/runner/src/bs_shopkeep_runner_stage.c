@@ -9,6 +9,7 @@
  */
 #include "bs_shopkeep_runner_internal.h"
 
+#include "bs_bellows_hash.h"
 #include "bs_bellows_mem_ops.h"
 #include "bs_bellows_os.h"
 
@@ -44,42 +45,26 @@ static const ngx_reg_entry_t kNgxRegEntries[3] = {
 static int run_helper_in_pfx(const char *pfx_dir, const char *wineserver,
                              const char *ovr_or_null, const char *const *argv,
                              uint32_t timeout_ms) {
-    static const char *const kKeys[6] = {
-        "WINEPREFIX", "WINESERVER", "WINEDLLOVERRIDES", "WINEDEBUG", "USER", "WINEUSERNAME",
-    };
-    const char *vals[6] = {
-        (pfx_dir && pfx_dir[0]) ? pfx_dir : NULL,
-        (wineserver && wineserver[0]) ? wineserver : NULL,
-        ovr_or_null,
-        "-all",
-        "steamuser",
-        "steamuser",
-    };
-    char prev[6][512];
-    int  had_prev[6];
-    (void)bs_mem_zero(NULL, had_prev, sizeof(had_prev));
+    bs_runner_env_list_t el;
+    bs_runner_env_init(&el);
+    if (pfx_dir && pfx_dir[0])       bs_runner_env_add(&el, "WINEPREFIX", pfx_dir);
+    if (wineserver && wineserver[0]) bs_runner_env_add(&el, "WINESERVER", wineserver);
+    if (ovr_or_null)                 bs_runner_env_add(&el, "WINEDLLOVERRIDES", ovr_or_null);
+    bs_runner_env_add(&el, "WINEDEBUG", "-all");
+    bs_runner_env_add(&el, "USER", "steamuser");
+    bs_runner_env_add(&el, "WINEUSERNAME", "steamuser");
 
-    for (size_t i = 0u; i < 6u; i++) {
-        if (!vals[i]) continue;
-        const char *cur = bs_os_getenv(kKeys[i]);
-        if (cur) {
-            bs_runner_str_copy(prev[i], sizeof(prev[i]), cur);
-            had_prev[i] = 1;
-        }
-        (void)bs_os_setenv(kKeys[i], vals[i], 1);
-    }
+    char **envp = bs_os_env_build_merged((const char *const *)el.items, el.count);
+    bs_runner_env_destroy(&el);
+    if (!envp) return -1;
 
     bs_os_proc_desc_t desc;
     (void)bs_mem_zero(NULL, &desc, sizeof(desc));
     desc.argv  = argv;
+    desc.envp  = (const char *const *)envp;
     desc.flags = BS_OS_PROC_QUIET | BS_OS_PROC_NEW_PGROUP;
     bs_os_proc_t *proc = bs_os_proc_spawn(&desc);
-
-    for (size_t i = 0u; i < 6u; i++) {
-        if (!vals[i]) continue;
-        if (had_prev[i]) (void)bs_os_setenv(kKeys[i], prev[i], 1);
-        else (void)bs_os_unsetenv(kKeys[i]);
-    }
+    bs_os_env_free(envp);
 
     if (!proc) return -1;
     int rc = -1;
@@ -129,22 +114,35 @@ int bs_runner_ensure_prefix_ready(const bs_runner_paths_t *p, char *err_buf, siz
         return BS_RUNNER_ERR_STAGE;
     }
     const char *boot_argv[4] = { p->loader_path, "wineboot", "-u", NULL };
-    (void)run_helper_in_pfx(p->pfx_dir, p->wineserver_path, "mscoree=d;mshtml=d", boot_argv, 30000u);
+    int boot_rc = run_helper_in_pfx(p->pfx_dir, p->wineserver_path, "mscoree=d;mshtml=d", boot_argv, 30000u);
     bs_runner_stop_wineserver_graceful(p);
+    has_sys32 = (bs_os_stat(sys32, &st32) == 0 && st32.is_dir);
+    has_reg   = (bs_os_stat(sysreg, &streg) == 0 && !streg.is_dir);
+    if (boot_rc < 0 || (!has_sys32 && !has_reg)) {
+        if (err_buf && err_cap > 0u) {
+            (void)snprintf(err_buf, err_cap, "wineboot -u failed to initialize prefix %s (rc=%d)",
+                           p->pfx_dir, boot_rc);
+        }
+        return BS_RUNNER_ERR_STAGE;
+    }
     return BS_RUNNER_OK;
 }
 
-static void stage_one_file(bs_runner_stage_state_t *st, const char *src, const char *dst, int copy_file) {
+static int stage_one_file(bs_runner_stage_state_t *st, const char *src, const char *dst, int copy_file) {
+    if (st->staged_count >= BS_RUNNER_MAX_STAGED_LINKS) return -1;
     char bak[560];
-    if (snprintf(bak, sizeof(bak), "%s.blacksmith-c2-orig", dst) >= (int)sizeof(bak)) return;
+    if (snprintf(bak, sizeof(bak), "%s.blacksmith-c2-orig", dst) >= (int)sizeof(bak)) return -1;
     bs_os_stat_t lst;
     if (bs_os_lstat(dst, &lst) == 0 && !lst.is_symlink && !bs_os_path_exists(bak)) {
-        (void)bs_os_rename(dst, bak);
+        if (bs_os_rename(dst, bak) != 0) return -1;
     }
     int ok = copy_file ? (bs_os_copy_file(src, dst) == 0) : (bs_os_symlink(src, dst, 1) == 0);
-    if (ok && st->staged_count < BS_RUNNER_MAX_STAGED_LINKS) {
-        bs_runner_str_copy(st->staged_paths[st->staged_count++], 512u, dst);
+    if (!ok) {
+        if (bs_os_path_exists(bak)) (void)bs_os_rename(bak, dst);
+        return -1;
     }
+    bs_runner_str_copy(st->staged_paths[st->staged_count++], 512u, dst);
+    return 0;
 }
 
 int bs_runner_stage_dlls_and_drv(const bs_runner_paths_t *p, const bs_shelf_plan_t *plan,
@@ -163,27 +161,47 @@ int bs_runner_stage_dlls_and_drv(const bs_runner_paths_t *p, const bs_shelf_plan
         if (!dir) continue;
         char dst[512];
         if (bs_runner_join(dst, sizeof(dst), dir, op->dll_name) == 0) {
-            stage_one_file(st, op->src_path, dst, op->copy_file);
+            if (stage_one_file(st, op->src_path, dst, op->copy_file) != 0) return BS_RUNNER_ERR_STAGE;
         }
     }
     if (strcmp(p->gfx_drv, "blacksmith") == 0 && p->drv_dir[0]) {
         char src[512], dst[512];
         if (ok32 && bs_runner_join(src, sizeof(src), p->drv_dir, "aarch64-windows/wineblacksmith.drv") == 0 &&
             bs_runner_join(dst, sizeof(dst), sys32, "wineblacksmith.drv") == 0 && bs_os_path_exists(src)) {
-            stage_one_file(st, src, dst, 0);
+            if (stage_one_file(st, src, dst, 0) != 0) return BS_RUNNER_ERR_STAGE;
         }
         if (okw && bs_runner_join(src, sizeof(src), p->drv_dir, "i386-windows/wineblacksmith.drv") == 0 &&
             bs_runner_join(dst, sizeof(dst), wow64, "wineblacksmith.drv") == 0 && bs_os_path_exists(src)) {
-            stage_one_file(st, src, dst, 0);
+            if (stage_one_file(st, src, dst, 0) != 0) return BS_RUNNER_ERR_STAGE;
         }
     }
     return BS_RUNNER_OK;
 }
 
+static int file_content_hash64(const char *path, uint64_t *out_hash) {
+    bs_os_file_t *f = bs_os_file_open(path, BS_OS_FILE_READ);
+    if (!f) return -1;
+    uint8_t chunk[16384];
+    uint64_t h = BS_HASH_FNV64_SEED;
+    for (;;) {
+        size_t n = bs_os_file_read(f, chunk, sizeof(chunk));
+        if (n == 0u) break;
+        h = bs_hash_fnv64_bytes(h, chunk, n);
+    }
+    (void)bs_os_file_close(f);
+    *out_hash = h;
+    return 0;
+}
+
 static int copy_if_size_differs(const char *src, const char *dst) {
     bs_os_stat_t ss, ds;
     if (bs_os_stat(src, &ss) != 0 || ss.is_dir) return 0;
-    if (bs_os_stat(dst, &ds) == 0 && !ds.is_dir && ds.byte_size == ss.byte_size) return 0;
+    if (bs_os_stat(dst, &ds) == 0 && !ds.is_dir && ds.byte_size == ss.byte_size) {
+        uint64_t hs = 0ull, hd = 0ull;
+        if (file_content_hash64(src, &hs) == 0 && file_content_hash64(dst, &hd) == 0 && hs == hd) {
+            return 0;
+        }
+    }
     return (bs_os_copy_file(src, dst) == 0) ? 1 : -1;
 }
 
@@ -423,9 +441,10 @@ int bs_runner_provision_runtimes(const bs_runner_paths_t *p, const bs_shelf_plan
                 return BS_RUNNER_ERR_SHA256;
             }
         }
+        int inst_rc = 0;
         if (rt->is_msi) {
             const char *argv[6] = { p->loader_path, "msiexec", "/i", rt->install_path, "/qn", NULL };
-            (void)run_helper_in_pfx(p->pfx_dir, p->wineserver_path, NULL, argv, 120000u);
+            inst_rc = run_helper_in_pfx(p->pfx_dir, p->wineserver_path, NULL, argv, 120000u);
         } else {
             char args_buf[128];
             bs_runner_str_copy(args_buf, sizeof(args_buf), rt->install_args);
@@ -442,7 +461,14 @@ int bs_runner_provision_runtimes(const bs_runner_paths_t *p, const bs_shelf_plan
                 if (*q) *q++ = '\0';
             }
             argv[ac] = NULL;
-            (void)run_helper_in_pfx(p->pfx_dir, p->wineserver_path, NULL, argv, 120000u);
+            inst_rc = run_helper_in_pfx(p->pfx_dir, p->wineserver_path, NULL, argv, 120000u);
+        }
+        if (inst_rc != 0) {
+            if (err_buf && err_cap > 0u) {
+                (void)snprintf(err_buf, err_cap, "runtime shelf '%s' installer failed (rc=%d)",
+                               rt->shelf_id, inst_rc);
+            }
+            return BS_RUNNER_ERR_STAGE;
         }
     }
     return BS_RUNNER_OK;
@@ -454,7 +480,13 @@ void bs_runner_stage_registries(const bs_runner_paths_t *p, const bs_shelf_plan_
     (void)bs_runner_join(st->user_reg, sizeof(st->user_reg), p->pfx_dir, "user.reg");
     (void)bs_runner_join(st->sys_reg, sizeof(st->sys_reg), p->pfx_dir, "system.reg");
     (void)bs_runner_join(st->gfx_prev_file, sizeof(st->gfx_prev_file), p->compat_data, ".blacksmith-c2-prev-graphics");
-    (void)bs_runner_join(st->sys_reg_bak, sizeof(st->sys_reg_bak), p->compat_data, ".blacksmith-c2-system-reg-orig");
+    for (uint32_t i = 0u; i < BS_RUNNER_NGX_REG_COUNT; i++) {
+        char rel[64];
+        (void)snprintf(rel, sizeof(rel), ".blacksmith-c2-ngx-prev-%u", i);
+        (void)bs_runner_join(st->ngx_prev_files[i], sizeof(st->ngx_prev_files[0]), p->compat_data, rel);
+    }
+    (void)bs_runner_join(st->ngx_cert_prev_file, sizeof(st->ngx_cert_prev_file),
+                         p->compat_data, ".blacksmith-c2-ngx-cert-prev");
 
     const char *allow_mac = bs_os_getenv("BLACKSMITH_ALLOW_WINEMAC");
     int want_gfx = (!is_install_verb && (!allow_mac || strcmp(allow_mac, "1") != 0) &&
@@ -474,18 +506,20 @@ void bs_runner_stage_registries(const bs_runner_paths_t *p, const bs_shelf_plan_
     }
 
     if (want_ngx) {
-        if (!bs_os_path_exists(st->sys_reg_bak)) (void)bs_os_copy_file(st->sys_reg, st->sys_reg_bak);
-        int ok = 1;
-        for (size_t i = 0u; i < 3u; i++) {
+        for (uint32_t i = 0u; i < BS_RUNNER_NGX_REG_COUNT; i++) {
             if (bs_shopkeep_reg_upsert(st->sys_reg, kNgxRegEntries[i].sec, kNgxRegEntries[i].key,
-                                       kNgxRegEntries[i].rhs, NULL) != BS_REG_OK) {
-                ok = 0;
+                                       kNgxRegEntries[i].rhs, st->ngx_prev_files[i]) == BS_REG_OK) {
+                st->ngx_staged_mask |= (1u << i);
             }
         }
         if (plan->ngx_cert_path[0] && bs_os_path_exists(plan->ngx_cert_path)) {
-            (void)bs_shopkeep_reg_seed_ngx_root_json(st->sys_reg, plan->ngx_cert_path);
+            if (bs_shopkeep_reg_seed_ngx_root_json_ex(st->sys_reg, plan->ngx_cert_path,
+                                                      st->ngx_cert_prev_file,
+                                                      st->ngx_cert_sec,
+                                                      sizeof(st->ngx_cert_sec)) == BS_REG_OK) {
+                st->ngx_cert_staged = 1;
+            }
         }
-        if (ok) st->sys_reg_staged = 1;
     }
 
     for (uint32_t i = 0u; i < plan->reg_count; i++) {
@@ -620,6 +654,9 @@ int bs_runner_prepare_gamemode_bundle(bs_runner_paths_t *p, const char *target_e
     if (bs_os_mkdir_p(macos_dir) != 0) return 0;
     if (p->runner_root[0]) symlink_runner_tree(p, wrap_root, unix_dir);
 
+    char safe_id[64];
+    bs_runner_sanitize_id(p->app_id, safe_id, sizeof(safe_id));
+
     char plist[1024];
     int pn = snprintf(plist, sizeof(plist),
                       "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -636,7 +673,7 @@ int bs_runner_prepare_gamemode_bundle(bs_runner_paths_t *p, const char *target_e
                       "  <key>LSUIElement</key><true/>\n"
                       "  <key>NSHighResolutionCapable</key><true/>\n"
                       "</dict></plist>\n",
-                      safe, p->app_id[0] ? p->app_id : "0");
+                      safe, safe_id);
     if (pn <= 0 || (size_t)pn >= sizeof(plist)) return 0;
     int plist_chg = write_if_differs(plist_path, plist, (size_t)pn);
     if (plist_chg < 0) return 0;
@@ -656,7 +693,8 @@ int bs_runner_prepare_gamemode_bundle(bs_runner_paths_t *p, const char *target_e
 }
 
 void bs_runner_unwind_staging(const bs_runner_paths_t *p, bs_runner_stage_state_t *st) {
-    if (st->staged_count > 0u || st->gfx_staged || st->sys_reg_staged || st->steam_shim_ready) {
+    if (st->staged_count > 0u || st->gfx_staged || st->ngx_staged_mask != 0u ||
+        st->ngx_cert_staged || st->steam_shim_ready) {
         bs_runner_kill_wineserver_fast(p);
     }
     for (uint32_t i = st->staged_count; i > 0u; i--) {
@@ -677,10 +715,21 @@ void bs_runner_unwind_staging(const bs_runner_paths_t *p, bs_runner_stage_state_
                                             "Graphics", st->gfx_prev_file);
         st->gfx_staged = 0;
     }
-    if (st->sys_reg_staged && st->sys_reg[0] && st->sys_reg_bak[0] &&
-        bs_os_path_exists(st->sys_reg_bak)) {
-        (void)bs_os_rename(st->sys_reg_bak, st->sys_reg);
-        st->sys_reg_staged = 0;
+    if (st->ngx_cert_staged && st->sys_reg[0] && st->ngx_cert_sec[0] && st->ngx_cert_prev_file[0]) {
+        (void)bs_shopkeep_reg_restore_value(st->sys_reg, st->ngx_cert_sec, "Blob",
+                                            st->ngx_cert_prev_file);
+        st->ngx_cert_staged = 0;
+    }
+    if (st->ngx_staged_mask != 0u && st->sys_reg[0]) {
+        for (uint32_t i = BS_RUNNER_NGX_REG_COUNT; i > 0u; i--) {
+            uint32_t idx = i - 1u;
+            if ((st->ngx_staged_mask & (1u << idx)) != 0u && st->ngx_prev_files[idx][0]) {
+                (void)bs_shopkeep_reg_restore_value(st->sys_reg, kNgxRegEntries[idx].sec,
+                                                    kNgxRegEntries[idx].key,
+                                                    st->ngx_prev_files[idx]);
+            }
+        }
+        st->ngx_staged_mask = 0u;
     }
     if (p->reg_base[0]) {
         char rf[320];

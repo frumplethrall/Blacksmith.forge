@@ -127,7 +127,12 @@ static void cfg_copy_temper_id(char *dst, size_t cap, const char *src) {
 }
 
 static void cfg_parse_line(const char *line, size_t llen, bs_config_paths_t *out, uint32_t *mask) {
-    for (size_t i = 0u; i < llen; i++) { if (line[i] == '#') { llen = i; break; } }
+    for (size_t i = 0u; i < llen; i++) {
+        if (line[i] == '#' && (i == 0u || line[i - 1u] == ' ' || line[i - 1u] == '\t')) {
+            llen = i;
+            break;
+        }
+    }
     while (llen > 0u && (line[0] == ' ' || line[0] == '\t' || line[0] == '\r')) { line++; llen--; }
     while (llen > 0u && (line[llen - 1u] == ' ' || line[llen - 1u] == '\t' || line[llen - 1u] == '\r')) llen--;
     static const char kEq = '=';

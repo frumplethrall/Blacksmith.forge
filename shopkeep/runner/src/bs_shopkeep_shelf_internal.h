@@ -87,7 +87,7 @@ void        bs_shelf_trim_slice(const char *src, size_t len, char *out, size_t c
 int         bs_shelf_join_path(char *out, size_t cap, const char *base, const char *rel);
 
 int         bs_shelf_plan_has_staged(const bs_shelf_plan_t *plan, const char *dll_name, int is_wow64);
-void        bs_shelf_plan_add_stage(bs_shelf_plan_t *plan, const char *dll_name, const char *src_path,
+int         bs_shelf_plan_add_stage(bs_shelf_plan_t *plan, const char *dll_name, const char *src_path,
                                     int is_wow64, int copy_file, const char *ov_short);
 const char *bs_shelf_override_short(const char *mode);
 int         bs_shelf_won_caps_has(const bs_shelf_won_caps_t *wc, const char *cap_name);
@@ -104,5 +104,9 @@ void                   bs_shelf_patrons_apply_pass(const bs_shelf_patron_set_t *
 void                   bs_shelf_patrons_apply_aux(const bs_shelf_patron_set_t *ps,
                                                   const bs_shelf_won_caps_t *won_caps,
                                                   bs_shelf_plan_t *plan);
+void                   bs_shelf_patrons_apply_fallback(const bs_shelf_patron_set_t *ps,
+                                                       const bs_shelf_plan_req_t *req,
+                                                       bs_shelf_plan_t *plan,
+                                                       bs_shelf_won_caps_t *won_caps);
 
 #endif /* BS_SHOPKEEP_SHELF_INTERNAL_H */

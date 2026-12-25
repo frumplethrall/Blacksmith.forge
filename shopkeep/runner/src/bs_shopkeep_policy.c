@@ -80,7 +80,7 @@ int bs_shopkeep_policy_normalize(const char *raw, char *out, size_t cap) {
     for (size_t i = 0u; i < rlen; i++) {
         if (raw[i] == '/' || raw[i] == '\\') bstart = i + 1u;
     }
-    char tmp[64];
+    char tmp[256];
     size_t n = 0u;
     for (size_t i = bstart; i < rlen && n + 1u < sizeof(tmp); i++) {
         char ch = raw[i];
@@ -372,6 +372,7 @@ int bs_shopkeep_policy_resolve_path(const char *build_dir, char *out_path, size_
     out_path[0] = '\0';
     const char *env_conf = bs_os_getenv("BLACKSMITH_PATRONS_CONF");
     if (env_conf && env_conf[0] != '\0') {
+        if (strlen(env_conf) >= cap) return BS_POLICY_ERR_INVALID;
         pol_copy_str(out_path, cap, env_conf);
         return BS_POLICY_OK;
     }

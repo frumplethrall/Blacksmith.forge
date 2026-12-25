@@ -147,8 +147,28 @@ void bs_shelf_patrons_destroy(bs_shelf_patron_set_t *ps) {
     bs_mem_host_free(NULL, ps);
 }
 
+static int item_cap_is_fallback_only(const patron_wine_item_t *it, const char *cap) {
+    if (!it->has_wine) return 0;
+    int saw_fb = 0;
+    for (uint32_t i = 0u; i < it->wine.cap_dll_count; i++) {
+        if (strcasecmp(it->wine.cap_dlls[i].cap_name, cap) != 0) continue;
+        if ((it->wine.cap_fallback_mask & (1u << i)) == 0u) return 0;
+        saw_fb = 1;
+    }
+    return saw_fb;
+}
+
+static int patron_cap_is_explicitly_pinned(const bs_shopkeep_policy_t *pol,
+                                           const char *cap_name, const char *stem) {
+    if (!pol || !cap_name || !cap_name[0] || !stem || !stem[0]) return 0;
+    char pinned[BS_POLICY_NAME_MAX];
+    return (bs_shopkeep_policy_get_pin(pol, cap_name, pinned, sizeof(pinned)) &&
+            strcmp(pinned, stem) == 0) ? 1 : 0;
+}
+
 static int patron_cap_owner_matches(const bs_shelf_patron_set_t *ps, uint32_t self_idx,
-                                    const char *cap_name, const bs_shopkeep_policy_t *pol) {
+                                    const char *cap_name, const bs_shopkeep_policy_t *pol,
+                                    int is_fallback) {
     const patron_wine_item_t *me = &ps->items[self_idx];
     if (pol) {
         char pinned[BS_POLICY_NAME_MAX];
@@ -161,6 +181,7 @@ static int patron_cap_owner_matches(const bs_shelf_patron_set_t *ps, uint32_t se
         if (j == self_idx) continue;
         const patron_wine_item_t *other = &ps->items[j];
         if (strcmp(other->stem, me->stem) == 0 || !item_claims_cap(other, cap_name)) continue;
+        if (!is_fallback && item_cap_is_fallback_only(other, cap_name)) continue;
         uint32_t o_rank = pol ? bs_shopkeep_policy_rank(pol, other->stem) : UINT32_MAX;
         if (o_rank < my_rank) return 0;
         if (o_rank == my_rank && j < self_idx) return 0;
@@ -177,14 +198,16 @@ static void patron_stage_dll_pair(const char *entry_path, const char *dst_dll, c
         int n = snprintf(cand, sizeof(cand), "%s/Contents/Resources/wine/arm64ec/%s",
                          entry_path, src_dll);
         if (n > 0 && (size_t)n < sizeof(cand) && bs_os_stat(cand, &st) == 0 && !st.is_dir) {
-            bs_shelf_plan_add_stage(plan, dst_dll, cand, 0, (int)copy_file, ov_short);
-            (*staged_cnt)++;
+            if (bs_shelf_plan_add_stage(plan, dst_dll, cand, 0, (int)copy_file, ov_short) > 0) {
+                (*staged_cnt)++;
+            }
         } else {
             n = snprintf(cand, sizeof(cand), "%s/Contents/Resources/wine/x64/%s",
                          entry_path, src_dll);
             if (n > 0 && (size_t)n < sizeof(cand) && bs_os_stat(cand, &st) == 0 && !st.is_dir) {
-                bs_shelf_plan_add_stage(plan, dst_dll, cand, 0, (int)copy_file, ov_short);
-                (*staged_cnt)++;
+                if (bs_shelf_plan_add_stage(plan, dst_dll, cand, 0, (int)copy_file, ov_short) > 0) {
+                    (*staged_cnt)++;
+                }
             }
         }
     }
@@ -192,8 +215,9 @@ static void patron_stage_dll_pair(const char *entry_path, const char *dst_dll, c
         int n = snprintf(cand, sizeof(cand), "%s/Contents/Resources/wine/i386/%s",
                          entry_path, src_dll);
         if (n > 0 && (size_t)n < sizeof(cand) && bs_os_stat(cand, &st) == 0 && !st.is_dir) {
-            bs_shelf_plan_add_stage(plan, dst_dll, cand, 1, (int)copy_file, ov_short);
-            (*staged_cnt)++;
+            if (bs_shelf_plan_add_stage(plan, dst_dll, cand, 1, (int)copy_file, ov_short) > 0) {
+                (*staged_cnt)++;
+            }
         }
     }
 }
@@ -224,7 +248,13 @@ static void apply_one_patron(const bs_shelf_patron_set_t *ps, uint32_t idx,
                               ok64, ok32, ws->copy_file, ov, plan, &staged_cnt);
     }
     for (uint32_t c = 0u; c < ws->cap_dll_count; c++) {
-        if (!patron_cap_owner_matches(ps, idx, ws->cap_dlls[c].cap_name, req->policy)) continue;
+        int is_fb = ((ws->cap_fallback_mask & (1u << c)) != 0u) ? 1 : 0;
+        if (is_fb && !patron_cap_is_explicitly_pinned(req->policy, ws->cap_dlls[c].cap_name, it->stem)) {
+            continue;
+        }
+        if (!patron_cap_owner_matches(ps, idx, ws->cap_dlls[c].cap_name, req->policy, is_fb)) {
+            continue;
+        }
         int cap_staged = 0;
         for (uint32_t d = 0u; d < ws->cap_dlls[c].dll_count; d++) {
             patron_stage_dll_pair(it->entry_path, ws->cap_dlls[c].dlls[d], ws->cap_dlls[c].dlls[d],
@@ -285,5 +315,47 @@ void bs_shelf_patrons_apply_aux(const bs_shelf_patron_set_t *ps,
             }
         }
         note_patron_active(it->stem, staged_cnt, plan);
+    }
+}
+
+static void apply_one_patron_fallback(const bs_shelf_patron_set_t *ps, uint32_t idx,
+                                      const bs_shelf_plan_req_t *req, bs_shelf_plan_t *plan,
+                                      bs_shelf_won_caps_t *won_caps) {
+    const patron_wine_item_t *it = &ps->items[idx];
+    const bs_patron_wine_spec_t *ws = &it->wine;
+    int is_dep = (ws->requires_staged[0] != '\0') ? 1 : 0;
+    int ok64   = (!is_dep || bs_shelf_plan_has_staged(plan, ws->requires_staged, 0)) ? 1 : 0;
+    int ok32   = (!is_dep || bs_shelf_plan_has_staged(plan, ws->requires_staged, 1)) ? 1 : 0;
+    const char *ov = bs_shelf_override_short(ws->override_mode);
+    int staged_cnt = 0;
+
+    for (uint32_t c = 0u; c < ws->cap_dll_count; c++) {
+        if ((ws->cap_fallback_mask & (1u << c)) == 0u) continue;
+        if (!patron_cap_owner_matches(ps, idx, ws->cap_dlls[c].cap_name, req->policy, 1)) continue;
+        int cap_staged = 0;
+        for (uint32_t d = 0u; d < ws->cap_dlls[c].dll_count; d++) {
+            const char *dll = ws->cap_dlls[c].dlls[d];
+            int need64 = (ok64 && !bs_shelf_plan_has_staged(plan, dll, 0)) ? 1 : 0;
+            int need32 = (ok32 && !bs_shelf_plan_has_staged(plan, dll, 1)) ? 1 : 0;
+            if (!need64 && !need32) continue;
+            patron_stage_dll_pair(it->entry_path, dll, dll, need64, need32,
+                                  ws->copy_file, ov, plan, &cap_staged);
+        }
+        if (cap_staged > 0) {
+            bs_shelf_won_caps_add(won_caps, ws->cap_dlls[c].cap_name);
+            staged_cnt += cap_staged;
+        }
+    }
+    note_patron_active(it->stem, staged_cnt, plan);
+}
+
+void bs_shelf_patrons_apply_fallback(const bs_shelf_patron_set_t *ps,
+                                     const bs_shelf_plan_req_t *req,
+                                     bs_shelf_plan_t *plan,
+                                     bs_shelf_won_caps_t *won_caps) {
+    if (!ps || !req || !plan || !won_caps) return;
+    for (uint32_t i = 0u; i < ps->count; i++) {
+        if (!ps->items[i].has_wine || ps->items[i].wine.cap_fallback_mask == 0u) continue;
+        apply_one_patron_fallback(ps, i, req, plan, won_caps);
     }
 }

@@ -13,8 +13,9 @@
 #include "bs_shopkeep_runner.h"
 #include "bs_shopkeep_shelf.h"
 
-#define BS_RUNNER_MAX_STAGED_LINKS 96u
+#define BS_RUNNER_MAX_STAGED_LINKS 128u
 #define BS_RUNNER_MAX_ENV_KV       96u
+#define BS_RUNNER_NGX_REG_COUNT    3u
 
 typedef struct bs_runner_dev_flags {
     uint32_t core_strict;
@@ -63,9 +64,12 @@ typedef struct bs_runner_stage_state {
     char     user_reg[512];
     char     sys_reg[512];
     char     gfx_prev_file[512];
-    char     sys_reg_bak[512];
+    char     ngx_prev_files[BS_RUNNER_NGX_REG_COUNT][512];
+    char     ngx_cert_prev_file[512];
+    char     ngx_cert_sec[256];
+    uint32_t ngx_staged_mask;
+    int      ngx_cert_staged;
     int      gfx_staged;
-    int      sys_reg_staged;
     int      steam_shim_ready;
     int      vc140_split_guarded;
 } bs_runner_stage_state_t;
@@ -77,6 +81,7 @@ typedef struct bs_runner_env_list {
 
 /* Shared string/path helpers (defined in bs_shopkeep_runner_env.c) */
 void bs_runner_str_copy(char *dst, size_t cap, const char *src);
+void bs_runner_sanitize_id(const char *src, char *dst, size_t cap);
 void bs_runner_strip_slashes(char *path);
 void bs_runner_canonicalize(char *path, size_t cap);
 int  bs_runner_join(char *out, size_t cap, const char *base, const char *rel);

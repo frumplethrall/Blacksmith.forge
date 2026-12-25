@@ -42,6 +42,10 @@ static int resolve_dev_flags_path(const char *app_data_dir, int strict_app_root,
     (void)bs_mem_zero(NULL, &ov, sizeof(ov));
     if (app_data_dir && app_data_dir[0]) {
         bs_runner_str_copy(ov.dirs[BS_CONFIG_DIR_BLACKSMITH], sizeof(ov.dirs[0]), app_data_dir);
+        if (strict_app_root) {
+            (void)bs_runner_join(ov.config_file, sizeof(ov.config_file),
+                                 app_data_dir, "Config/blacksmith.conf");
+        }
     }
     char c1[560], c2[560];
     c1[0] = '\0';
@@ -52,7 +56,6 @@ static int resolve_dev_flags_path(const char *app_data_dir, int strict_app_root,
         if (cdir[0]) (void)bs_runner_join(c1, sizeof(c1), cdir, "dev_flags.conf");
         if (bdir[0]) (void)bs_runner_join(c2, sizeof(c2), bdir, "dev_flags.conf");
     }
-    (void)strict_app_root;
     const char *cands[2] = { c1, c2 };
     for (size_t i = 0u; i < 2u; i++) {
         bs_os_stat_t st;
@@ -123,6 +126,22 @@ void bs_runner_str_copy(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
+void bs_runner_sanitize_id(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    size_t wi = 0u;
+    if (src) {
+        for (size_t i = 0u; src[i] && wi + 1u < cap; i++) {
+            char c = src[i];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                dst[wi++] = c;
+            }
+        }
+    }
+    dst[wi] = '\0';
+    if (wi == 0u) bs_runner_str_copy(dst, cap, "0");
+}
+
 void bs_runner_strip_slashes(char *path) {
     if (!path) return;
     size_t n = strlen(path);
@@ -169,17 +188,21 @@ static void runner_mkdir_parent(const char *file_path) {
 
 typedef struct legacy_pso_move_ctx {
     const char *cache_dir;
+    int         had_error;
 } legacy_pso_move_ctx_t;
 
 static int migrate_pso_shard_cb(const char *entry_name, const char *full_path, void *user_ctx) {
-    const legacy_pso_move_ctx_t *ctx = (const legacy_pso_move_ctx_t *)user_ctx;
+    legacy_pso_move_ctx_t *ctx = (legacy_pso_move_ctx_t *)user_ctx;
     if (strncmp(entry_name, "blacksmith-pso", 14u) != 0) return 0;
     bs_os_stat_t st;
     if (bs_os_stat(full_path, &st) != 0 || st.is_dir) return 0;
     char dst[512];
-    if (bs_runner_join(dst, sizeof(dst), ctx->cache_dir, entry_name) == 0 &&
-        !bs_os_path_exists(dst)) {
-        (void)bs_os_rename(full_path, dst);
+    if (bs_runner_join(dst, sizeof(dst), ctx->cache_dir, entry_name) != 0) {
+        ctx->had_error = 1;
+        return 0;
+    }
+    if (!bs_os_path_exists(dst) && bs_os_rename(full_path, dst) != 0) {
+        ctx->had_error = 1;
     }
     return 0;
 }
@@ -198,9 +221,11 @@ static void migrate_legacy_caches(const bs_runner_paths_t *p) {
             bs_runner_join(new_pso, sizeof(new_pso), cache_dir, "blacksmith-pso.metallib") == 0 &&
             bs_os_stat(old_pso_dir, &st) == 0 && st.is_dir && !bs_os_path_exists(new_pso)) {
             (void)bs_os_mkdir_p(cache_dir);
-            legacy_pso_move_ctx_t ctx = { cache_dir };
-            (void)bs_os_dir_scan(old_pso_dir, ".metallib", migrate_pso_shard_cb, &ctx);
-            (void)bs_os_remove_tree(old_pso_dir);
+            legacy_pso_move_ctx_t ctx = { cache_dir, 0 };
+            if (bs_os_dir_scan(old_pso_dir, ".metallib", migrate_pso_shard_cb, &ctx) >= 0 &&
+                !ctx.had_error) {
+                (void)bs_os_remove_tree(old_pso_dir);
+            }
         }
     }
 

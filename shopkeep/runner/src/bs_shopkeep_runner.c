@@ -242,11 +242,16 @@ static void resolve_shelves_dir(const bs_runner_req_t *req, bs_runner_paths_t *p
     bs_runner_canonicalize(p->shelves_dir, sizeof(p->shelves_dir));
 }
 
-static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t *p) {
+static void resolve_config_root(const bs_runner_req_t *req, bs_runner_paths_t *p) {
     bs_config_paths_t ov;
     (void)bs_mem_zero(NULL, &ov, sizeof(ov));
+    p->strict_app_root = req->strict_app_root ? 1 : 0;
     if (req->app_data_dir && req->app_data_dir[0]) {
         bs_runner_str_copy(ov.dirs[BS_CONFIG_DIR_BLACKSMITH], sizeof(ov.dirs[0]), req->app_data_dir);
+        if (p->strict_app_root) {
+            (void)bs_runner_join(ov.config_file, sizeof(ov.config_file),
+                                 req->app_data_dir, "Config/blacksmith.conf");
+        }
     }
     if (req->patrons_dir && req->patrons_dir[0]) {
         bs_runner_str_copy(ov.dirs[BS_CONFIG_DIR_PATRONS], sizeof(ov.dirs[0]), req->patrons_dir);
@@ -258,7 +263,10 @@ static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t 
     bs_runner_str_copy(p->app_data_dir, sizeof(p->app_data_dir),
                        bs_shopkeep_config_get_dir(&p->cfg, BS_CONFIG_DIR_BLACKSMITH));
     bs_runner_strip_slashes(p->app_data_dir);
-    p->strict_app_root = req->strict_app_root ? 1 : 0;
+}
+
+static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t *p) {
+    resolve_config_root(req, p);
 
     if (req->tool_dir && req->tool_dir[0]) {
         bs_runner_str_copy(p->tool_dir, sizeof(p->tool_dir), req->tool_dir);
@@ -334,7 +342,7 @@ static void resolve_initial_paths(const bs_runner_req_t *req, bs_runner_paths_t 
         }
     }
     const char *aid = (req->app_id && req->app_id[0]) ? req->app_id : bs_os_getenv("STEAM_COMPAT_APP_ID");
-    bs_runner_str_copy(p->app_id, sizeof(p->app_id), (aid && aid[0]) ? aid : "0");
+    bs_runner_sanitize_id(aid, p->app_id, sizeof(p->app_id));
     (void)snprintf(p->reg_base, sizeof(p->reg_base), "/tmp/blacksmith_c2_%s_%d", p->app_id, bs_os_pid());
 }
 
@@ -431,12 +439,6 @@ static int resolve_runner_binaries(bs_runner_paths_t *p, const bs_shelf_plan_t *
     return BS_RUNNER_ERR_NO_RUNNER;
 }
 
-typedef struct saved_env_slot {
-    char key[64];
-    char *old_val;
-    int  had_val;
-} saved_env_slot_t;
-
 static const char *env_list_find(const bs_runner_env_list_t *el, const char *key) {
     if (!el || !key) return "";
     size_t klen = strlen(key);
@@ -500,13 +502,19 @@ static void prepare_run_log(const bs_runner_req_t *req, bs_runner_paths_t *p,
                      env_list_find(el, "BLACKSMITH_CASTS_DIR"),
                      env_list_find(el, "BLACKSMITH_TEMPER"));
     if (n <= 0) return;
+    char redacted[4096];
+    const char *write_buf = hdr;
     size_t wlen = ((size_t)n < sizeof(hdr)) ? (size_t)n : (sizeof(hdr) - 1u);
+    if (bs_shopkeep_config_redact_text(&p->cfg, hdr, redacted, sizeof(redacted)) == BS_CONFIG_OK) {
+        write_buf = redacted;
+        wlen = strlen(redacted);
+    }
     if (req->verb == BS_RUNNER_VERB_WAITFOREXITANDRUN) {
-        (void)bs_os_write_file_atomic(p->run_log_path, hdr, wlen);
+        (void)bs_os_write_file_atomic(p->run_log_path, write_buf, wlen);
     } else {
         bs_os_file_t *f = bs_os_file_open(p->run_log_path, BS_OS_FILE_APPEND);
         if (f) {
-            (void)bs_os_file_write(f, hdr, wlen);
+            (void)bs_os_file_write(f, write_buf, wlen);
             (void)bs_os_file_close(f);
         }
     }
@@ -517,49 +525,17 @@ static void prepare_run_log(const bs_runner_req_t *req, bs_runner_paths_t *p,
 
 static int spawn_and_wait_with_env(const bs_runner_env_list_t *el, const char *const *argv,
                                    const char *log_path_or_null, int *out_exit, int *out_sig) {
-    saved_env_slot_t *saved =
-        (saved_env_slot_t *)bs_mem_host_calloc(NULL, BS_RUNNER_MAX_ENV_KV, sizeof(*saved));
-    if (!saved) return BS_RUNNER_ERR_SPAWN;
-
-    uint32_t sc = 0u;
-    for (uint32_t i = 0u; i < el->count && sc < BS_RUNNER_MAX_ENV_KV; i++) {
-        const char *it = el->items[i];
-        int is_unset = (it[0] == '!') ? 1 : 0;
-        const char *eq = is_unset ? NULL : strchr(it, '=');
-        if (!is_unset && !eq) continue;
-        size_t klen = is_unset ? strlen(it + 1) : (size_t)(eq - it);
-        if (klen == 0u || klen >= sizeof(saved[sc].key)) continue;
-        (void)bs_mem_copy(NULL, saved[sc].key, sizeof(saved[sc].key), is_unset ? (it + 1) : it, klen);
-        saved[sc].key[klen] = '\0';
-
-        const char *cur = bs_os_getenv(saved[sc].key);
-        if (cur) {
-            size_t clen = strlen(cur) + 1u;
-            saved[sc].old_val = (char *)bs_mem_host_alloc(NULL, clen, 8u);
-            if (saved[sc].old_val) (void)bs_mem_copy(NULL, saved[sc].old_val, clen, cur, clen);
-            saved[sc].had_val = 1;
-        }
-        if (is_unset) (void)bs_os_unsetenv(saved[sc].key);
-        else (void)bs_os_setenv(saved[sc].key, eq + 1, 1);
-        sc++;
-    }
+    char **envp = bs_os_env_build_merged((const char *const *)el->items, el->count);
+    if (!envp) return BS_RUNNER_ERR_SPAWN;
 
     bs_os_proc_desc_t desc;
     (void)bs_mem_zero(NULL, &desc, sizeof(desc));
     desc.argv     = argv;
+    desc.envp     = (const char *const *)envp;
     desc.log_path = (log_path_or_null && log_path_or_null[0]) ? log_path_or_null : NULL;
     desc.flags    = BS_OS_PROC_NEW_PGROUP | BS_OS_PROC_WATCH_TERMSIG;
     bs_os_proc_t *proc = bs_os_proc_spawn(&desc);
-
-    for (uint32_t i = sc; i > 0u; i--) {
-        if (saved[i - 1u].had_val && saved[i - 1u].old_val) {
-            (void)bs_os_setenv(saved[i - 1u].key, saved[i - 1u].old_val, 1);
-        } else {
-            (void)bs_os_unsetenv(saved[i - 1u].key);
-        }
-        bs_mem_host_free(NULL, saved[i - 1u].old_val);
-    }
-    bs_mem_host_free(NULL, saved);
+    bs_os_env_free(envp);
     if (!proc) return BS_RUNNER_ERR_SPAWN;
 
     int ec = 0, sig = 0;
@@ -717,7 +693,13 @@ static int exec_wine_launch(const bs_runner_req_t *req, bs_runner_paths_t *p,
     }
     bs_runner_prepare_steamuser_profile(p);
     if (!is_rip) {
-        if (!is_install) (void)bs_runner_stage_dlls_and_drv(p, plan, st);
+        if (!is_install) {
+            rc = bs_runner_stage_dlls_and_drv(p, plan, st);
+            if (rc != BS_RUNNER_OK) {
+                if (err_buf && err_cap > 0u) (void)snprintf(err_buf, err_cap, "failed to stage Wine DLLs/driver");
+                return rc;
+            }
+        }
         if (req->use_steam_shim >= 0) bs_runner_stage_steam_bridge(p, st);
         rc = bs_runner_provision_runtimes(p, plan, err_buf, err_cap);
         if (rc != BS_RUNNER_OK) return rc;
@@ -823,6 +805,12 @@ int bs_shopkeep_runner_exec(const bs_runner_req_t *req, bs_runner_result_t *out,
     }
 
     bs_shopkeep_policy_t *pol = bs_shopkeep_policy_create(NULL);
+    if (!pol) {
+        bs_mem_host_free(NULL, st);
+        bs_mem_host_free(NULL, plan);
+        bs_mem_host_free(NULL, paths);
+        return BS_RUNNER_ERR_SPAWN;
+    }
     load_launch_policy(paths, pol, paths->patrons_conf, sizeof(paths->patrons_conf));
 
     int rc = plan_launch_state(req, paths, &pe, pol, plan, out, err_buf, err_cap);

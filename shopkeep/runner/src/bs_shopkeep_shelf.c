@@ -120,6 +120,17 @@ static const bs_shelf_entry_t *select_runner_shelf(const bs_shelf_catalog_t *cat
     return fallback;
 }
 
+static int shelves_conflict_one_way(const bs_shelf_entry_t *a, const bs_shelf_entry_t *b) {
+    if (a->conflicts_family[0] && b->meta.family[0] &&
+        strcasecmp(a->conflicts_family, b->meta.family) == 0) {
+        return 1;
+    }
+    for (uint32_t k = 0u; k < a->conflict_count; k++) {
+        if (strcmp(a->conflicts[k], b->meta.id) == 0) return 1;
+    }
+    return 0;
+}
+
 static int shelf_is_displaced_by_requested(const bs_shelf_catalog_t *cat,
                                            const bs_shelf_plan_req_t *req,
                                            const bs_shelf_entry_t *cand) {
@@ -127,12 +138,8 @@ static int shelf_is_displaced_by_requested(const bs_shelf_catalog_t *cat,
         const bs_shelf_entry_t *other = &cat->entries[i];
         if (other == cand) continue;
         if (!str_list_contains(req->requested_shelves, req->requested_count, other->meta.id)) continue;
-        if (other->conflicts_family[0] && cand->meta.family[0] &&
-            strcasecmp(other->conflicts_family, cand->meta.family) == 0) {
+        if (shelves_conflict_one_way(other, cand) || shelves_conflict_one_way(cand, other)) {
             return 1;
-        }
-        for (uint32_t k = 0u; k < other->conflict_count; k++) {
-            if (strcmp(other->conflicts[k], cand->meta.id) == 0) return 1;
         }
     }
     return 0;
@@ -229,15 +236,17 @@ static void stage_shelf_dll_for_arches(const bs_shelf_entry_t *e, const char *pa
         bs_shelf_join_path(sub, sizeof(sub), payload_dir, e->sys32_dir) == 0 &&
         bs_shelf_join_path(cand, sizeof(cand), sub, dll_name) == 0 &&
         bs_os_stat(cand, &st) == 0 && !st.is_dir) {
-        bs_shelf_plan_add_stage(plan, dll_name, cand, 0, e->copy_mode, ov_short);
-        (*staged_cnt)++;
+        if (bs_shelf_plan_add_stage(plan, dll_name, cand, 0, e->copy_mode, ov_short) > 0) {
+            (*staged_cnt)++;
+        }
     }
     if (ok32 && e->syswow64_dir[0] &&
         bs_shelf_join_path(sub, sizeof(sub), payload_dir, e->syswow64_dir) == 0 &&
         bs_shelf_join_path(cand, sizeof(cand), sub, dll_name) == 0 &&
         bs_os_stat(cand, &st) == 0 && !st.is_dir) {
-        bs_shelf_plan_add_stage(plan, dll_name, cand, 1, e->copy_mode, ov_short);
-        (*staged_cnt)++;
+        if (bs_shelf_plan_add_stage(plan, dll_name, cand, 1, e->copy_mode, ov_short) > 0) {
+            (*staged_cnt)++;
+        }
     }
 }
 
@@ -275,8 +284,9 @@ static void apply_shelf_guest_caps(const bs_shelf_entry_t *e, const bs_shelf_pla
         if (ok64 && bs_shelf_join_path(cand, sizeof(cand), payload_dir, e->sys32_dlls[i]) == 0 &&
             bs_os_stat(cand, &st) == 0 && !st.is_dir) {
             const char *bn = strrchr(e->sys32_dlls[i], '/');
-            bs_shelf_plan_add_stage(plan, bn ? (bn + 1) : e->sys32_dlls[i], cand, 0, e->copy_mode, ov);
-            staged_cnt++;
+            if (bs_shelf_plan_add_stage(plan, bn ? (bn + 1) : e->sys32_dlls[i], cand, 0, e->copy_mode, ov) > 0) {
+                staged_cnt++;
+            }
         }
     }
     for (uint32_t i = 0u; i < e->syswow64_dll_count; i++) {
@@ -285,8 +295,9 @@ static void apply_shelf_guest_caps(const bs_shelf_entry_t *e, const bs_shelf_pla
         if (ok32 && bs_shelf_join_path(cand, sizeof(cand), payload_dir, e->syswow64_dlls[i]) == 0 &&
             bs_os_stat(cand, &st) == 0 && !st.is_dir) {
             const char *bn = strrchr(e->syswow64_dlls[i], '/');
-            bs_shelf_plan_add_stage(plan, bn ? (bn + 1) : e->syswow64_dlls[i], cand, 1, e->copy_mode, ov);
-            staged_cnt++;
+            if (bs_shelf_plan_add_stage(plan, bn ? (bn + 1) : e->syswow64_dlls[i], cand, 1, e->copy_mode, ov) > 0) {
+                staged_cnt++;
+            }
         }
     }
     note_patron_shelf_active(e, staged_cnt, plan);
@@ -395,6 +406,7 @@ static int apply_selected_shelves(const bs_shelf_catalog_t *cat, const bs_shelf_
         }
         bs_mem_host_free(NULL, active);
     }
+    if (patrons) bs_shelf_patrons_apply_fallback(patrons, req, out_plan, won_caps);
     return BS_SHELF_OK;
 }
 
@@ -434,6 +446,8 @@ int bs_shopkeep_shelf_plan_launch(const bs_shelf_catalog_t *cat,
             (void)snprintf(err_buf, err_cap, "requested runner shelf '%s' not found", req->runner_id);
         }
         return BS_SHELF_ERR_NOENT;
+    } else {
+        out_plan->runner_forbids_abi = BS_SHELF_ABI_ARM64_X18 | BS_SHELF_ABI_ARM64EC_X18;
     }
 
     out_plan->dlss_active = resolve_dlss_enabled(req);

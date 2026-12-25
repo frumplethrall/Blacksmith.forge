@@ -19,6 +19,10 @@
 
 #define PM_CONF_MAX_BYTES    32768u
 #define PM_MACHO_MAGIC_64    0xFEEDFACFu
+#define PM_MACHO_FAT_CIGAM   0xBEBAFECAu
+#define PM_MACHO_FAT_CIGAM64 0xBFBAFECAu
+#define PM_MACHO_CPU_ARM64   0x0100000Cu
+#define PM_MACHO_CPU_ABI64   0x01000000u
 #define PM_MACHO_LC_SEG64    0x19u
 #define PM_MACHO_HDR64_SZ    32u
 #define PM_MACHO_SEG64_SZ    72u
@@ -33,6 +37,7 @@ typedef struct pm_macho_meta_v1 {
 } pm_macho_meta_v1_t;
 
 _Static_assert(sizeof(pm_macho_meta_v1_t) == 144u, "pm_macho_meta_v1 size mismatch");
+_Static_assert(BS_PATRON_WINE_MAX_CAP_RULES <= 32u, "cap_fallback_mask width");
 
 static int pm_is_space(char ch) {
     return (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') ? 1 : 0;
@@ -114,6 +119,26 @@ static uint64_t pm_rd_u64(const uint8_t *p) {
     return (uint64_t)pm_rd_u32(p) | ((uint64_t)pm_rd_u32(p + 4) << 32);
 }
 
+static uint32_t pm_rd_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t pm_rd_be64(const uint8_t *p) {
+    return ((uint64_t)pm_rd_be32(p) << 32) | (uint64_t)pm_rd_be32(p + 4);
+}
+
+static size_t pm_strip_comment_len(const char *line, size_t len) {
+    for (size_t i = 0u; i < len; i++) {
+        int at_bound = (i == 0u || line[i - 1u] == ' ' || line[i - 1u] == '\t') ? 1 : 0;
+        if (!at_bound) continue;
+        if (line[i] == '#' || (line[i] == '/' && i + 1u < len && line[i + 1u] == '/')) {
+            return i;
+        }
+    }
+    return len;
+}
+
 static void pm_add_cap(char arr[][BS_PATRON_MANIFEST_CAP_MAX], uint32_t *cnt, const char *raw) {
     if (!raw || !raw[0] || *cnt >= BS_PATRON_MANIFEST_MAX_CAPS) return;
     char low[BS_PATRON_MANIFEST_CAP_MAX];
@@ -183,18 +208,13 @@ static const pm_key_spec_t kManifestKeys[] = {
 };
 
 static void pm_parse_conf_line(bs_patron_manifest_t *out, const char *line, size_t len) {
-    for (size_t i = 0u; i < len; i++) {
-        if (line[i] == '#' || (line[i] == '/' && i + 1u < len && line[i + 1u] == '/')) {
-            len = i;
-            break;
-        }
-    }
-    char trimmed[256];
+    len = pm_strip_comment_len(line, len);
+    char trimmed[512];
     pm_trim_slice(line, len, trimmed, sizeof(trimmed));
     char *eq = strchr(trimmed, '=');
     if (!eq) return;
 
-    char key[32], val[192], lkey[32];
+    char key[32], val[448], lkey[32];
     pm_trim_slice(trimmed, (size_t)(eq - trimmed), key, sizeof(key));
     pm_trim_slice(eq + 1, strlen(eq + 1), val, sizeof(val));
     if (!key[0] || !val[0]) return;
@@ -228,7 +248,7 @@ static int pm_load_manifest_conf(const char *bundle_dir, bs_patron_manifest_t *o
     return 1;
 }
 
-static int pm_scan_macho_seg64(bs_os_file_t *f, const uint8_t *seg, uint32_t csz,
+static int pm_scan_macho_seg64(bs_os_file_t *f, uint64_t slice_off, const uint8_t *seg, uint32_t csz,
                                char *out_stem, size_t stem_cap,
                                char *out_title, size_t title_cap) {
     if (csz < PM_MACHO_SEG64_SZ) return 0;
@@ -239,7 +259,7 @@ static int pm_scan_macho_seg64(bs_os_file_t *f, const uint8_t *seg, uint32_t csz
         const uint8_t *sc = seg + soff;
         if (strncmp((const char *)sc, "__bs_patron", 11u) == 0 && sc[11] == '\0' &&
             pm_rd_u64(sc + 40) >= (uint64_t)sizeof(pm_macho_meta_v1_t)) {
-            uint32_t file_off = pm_rd_u32(sc + 48);
+            uint64_t file_off = slice_off + (uint64_t)pm_rd_u32(sc + 48);
             pm_macho_meta_v1_t meta;
             (void)bs_mem_zero(NULL, &meta, sizeof(meta));
             if (bs_os_file_seek(f, (int64_t)file_off, BS_OS_SEEK_SET) == 0 &&
@@ -261,13 +281,46 @@ static int pm_scan_macho_seg64(bs_os_file_t *f, const uint8_t *seg, uint32_t csz
     return 0;
 }
 
+static int pm_resolve_macho_slice(bs_os_file_t *f, uint64_t *out_off) {
+    uint8_t fat[8];
+    if (bs_os_file_read(f, fat, sizeof(fat)) != sizeof(fat)) return 0;
+    uint32_t magic = pm_rd_u32(fat);
+    if (magic == PM_MACHO_MAGIC_64) {
+        *out_off = 0ull;
+        return 1;
+    }
+    if (magic != PM_MACHO_FAT_CIGAM && magic != PM_MACHO_FAT_CIGAM64) return 0;
+    uint32_t narch = pm_rd_be32(fat + 4);
+    if (narch == 0u || narch > 16u) return 0;
+    size_t ent_sz = (magic == PM_MACHO_FAT_CIGAM64) ? 32u : 20u;
+    uint64_t fallback_off = 0ull;
+    int has_fallback = 0;
+    for (uint32_t i = 0u; i < narch; i++) {
+        uint8_t ent[32];
+        if (bs_os_file_read(f, ent, ent_sz) != ent_sz) return 0;
+        uint32_t cpu = pm_rd_be32(ent);
+        uint64_t off = (magic == PM_MACHO_FAT_CIGAM64) ? pm_rd_be64(ent + 8) : (uint64_t)pm_rd_be32(ent + 8);
+        if (cpu == PM_MACHO_CPU_ARM64) { *out_off = off; return 1; }
+        if (!has_fallback && (cpu & PM_MACHO_CPU_ABI64) != 0u) {
+            fallback_off = off;
+            has_fallback = 1;
+        }
+    }
+    if (!has_fallback) return 0;
+    *out_off = fallback_off;
+    return 1;
+}
+
 static int pm_read_macho_meta(const char *bin_path, char *out_stem, size_t stem_cap,
                               char *out_title, size_t title_cap) {
     bs_os_file_t *f = bs_os_file_open(bin_path, BS_OS_FILE_READ);
     if (!f) return 0;
 
+    uint64_t slice_off = 0ull;
     uint8_t hdr[PM_MACHO_HDR64_SZ];
-    if (bs_os_file_read(f, hdr, sizeof(hdr)) != sizeof(hdr) ||
+    if (!pm_resolve_macho_slice(f, &slice_off) ||
+        bs_os_file_seek(f, (int64_t)slice_off, BS_OS_SEEK_SET) != 0 ||
+        bs_os_file_read(f, hdr, sizeof(hdr)) != sizeof(hdr) ||
         pm_rd_u32(hdr) != PM_MACHO_MAGIC_64) {
         (void)bs_os_file_close(f);
         return 0;
@@ -288,7 +341,7 @@ static int pm_read_macho_meta(const char *bin_path, char *out_stem, size_t stem_
             uint32_t csz = pm_rd_u32(cmds + off + 4);
             if (csz < 8u || off + csz > cmds_sz) break;
             if (cmd == PM_MACHO_LC_SEG64) {
-                found = pm_scan_macho_seg64(f, cmds + off, csz, out_stem, stem_cap,
+                found = pm_scan_macho_seg64(f, slice_off, cmds + off, csz, out_stem, stem_cap,
                                             out_title, title_cap);
             }
             off += csz;
@@ -407,7 +460,7 @@ static void pm_wine_set_dlls(bs_patron_wine_spec_t *o, const char *v) {
     pm_parse_safe_dll_csv(o->dlls, &o->dll_count, BS_PATRON_WINE_MAX_DLLS, v);
 }
 
-static void pm_wine_add_cap_dll(bs_patron_wine_spec_t *o, const char *v) {
+static void pm_wine_add_cap_dll_ex(bs_patron_wine_spec_t *o, const char *v, int is_fallback) {
     if (o->cap_dll_count >= BS_PATRON_WINE_MAX_CAP_RULES) return;
     const char *colon = strchr(v, ':');
     if (!colon) return;
@@ -423,7 +476,16 @@ static void pm_wine_add_cap_dll(bs_patron_wine_spec_t *o, const char *v) {
         (void)bs_mem_zero(NULL, rule, sizeof(*rule));
         return;
     }
+    if (is_fallback) o->cap_fallback_mask |= (1u << o->cap_dll_count);
     o->cap_dll_count++;
+}
+
+static void pm_wine_add_cap_dll(bs_patron_wine_spec_t *o, const char *v) {
+    pm_wine_add_cap_dll_ex(o, v, 0);
+}
+
+static void pm_wine_add_fallback_cap_dll(bs_patron_wine_spec_t *o, const char *v) {
+    pm_wine_add_cap_dll_ex(o, v, 1);
 }
 
 static void pm_wine_add_aux_dll(bs_patron_wine_spec_t *o, const char *v) {
@@ -532,25 +594,21 @@ typedef struct pm_wine_key_spec {
 } pm_wine_key_spec_t;
 
 static const pm_wine_key_spec_t kWineKeys[] = {
-    { "wine_dlls",            pm_wine_set_dlls            },
-    { "wine_cap_dll",         pm_wine_add_cap_dll         },
-    { "wine_aux_dll",         pm_wine_add_aux_dll         },
-    { "wine_dll_alias",       pm_wine_add_alias           },
-    { "wine_override",        pm_wine_set_override        },
-    { "wine_if_present",      pm_wine_set_if_present      },
-    { "wine_requires_staged", pm_wine_set_requires_staged },
-    { "wine_cert",            pm_wine_set_cert            },
-    { "wine_gate",            pm_wine_set_gate            },
-    { "wine_copy",            pm_wine_set_copy            },
+    { "wine_dlls",             pm_wine_set_dlls             },
+    { "wine_cap_dll",          pm_wine_add_cap_dll          },
+    { "wine_fallback_cap_dll", pm_wine_add_fallback_cap_dll },
+    { "wine_aux_dll",          pm_wine_add_aux_dll          },
+    { "wine_dll_alias",        pm_wine_add_alias            },
+    { "wine_override",         pm_wine_set_override         },
+    { "wine_if_present",       pm_wine_set_if_present       },
+    { "wine_requires_staged",  pm_wine_set_requires_staged  },
+    { "wine_cert",             pm_wine_set_cert             },
+    { "wine_gate",             pm_wine_set_gate             },
+    { "wine_copy",             pm_wine_set_copy             },
 };
 
 static void pm_parse_wine_line(bs_patron_wine_spec_t *out, const char *line, size_t len) {
-    for (size_t i = 0u; i < len; i++) {
-        if (line[i] == '#' || (line[i] == '/' && i + 1u < len && line[i + 1u] == '/')) {
-            len = i;
-            break;
-        }
-    }
+    len = pm_strip_comment_len(line, len);
     char trimmed[512];
     pm_trim_slice(line, len, trimmed, sizeof(trimmed));
     char *eq = strchr(trimmed, '=');
@@ -616,7 +674,17 @@ int bs_shopkeep_patron_inspect_wine(const char *entry_path, bs_patron_wine_spec_
 typedef void (*pm_test_key_fn_t)(bs_patron_test_spec_t *o, const char *v);
 static void pm_t_schema(bs_patron_test_spec_t *o, const char *v) { o->schema = (uint32_t)strtoul(v, NULL, 10); }
 static void pm_t_stage_ms(bs_patron_test_spec_t *o, const char *v) { o->stage_ms = (uint32_t)strtoul(v, NULL, 10); }
-static void pm_t_show_huds(bs_patron_test_spec_t *o, const char *v) { o->show_huds = (strtoul(v, NULL, 10) != 0ul) ? 1u : 0u; }
+static void pm_t_show_huds(bs_patron_test_spec_t *o, const char *v) {
+    char low[16];
+    pm_lower_copy(low, sizeof(low), v);
+    if (strcmp(low, "true") == 0 || strcmp(low, "yes") == 0 || strcmp(low, "on") == 0) {
+        o->show_huds = 1u;
+    } else if (strcmp(low, "false") == 0 || strcmp(low, "no") == 0 || strcmp(low, "off") == 0) {
+        o->show_huds = 0u;
+    } else {
+        o->show_huds = (strtoul(v, NULL, 10) != 0ul) ? 1u : 0u;
+    }
+}
 static void pm_t_name(bs_patron_test_spec_t *o, const char *v) { pm_copy_str(o->name, sizeof(o->name), v); }
 static void pm_t_kind(bs_patron_test_spec_t *o, const char *v) { pm_lower_copy(o->kind, sizeof(o->kind), v); }
 static void pm_t_cap(bs_patron_test_spec_t *o, const char *v) { pm_lower_copy(o->capability, sizeof(o->capability), v); }
@@ -663,7 +731,16 @@ int bs_shopkeep_patron_inspect_test(const char *entry_path, bs_patron_test_spec_
     test_path[0] = '\0';
     int n = snprintf(res_dir, sizeof(res_dir), "%s/Contents/Resources", clean);
     if (n <= 0 || (size_t)n >= sizeof(res_dir)) return BS_PATRON_MANIFEST_OK;
-    (void)bs_os_dir_scan_all(res_dir, pm_find_test_cb, test_path);
+    char stem[BS_POLICY_NAME_MAX];
+    if (bs_shopkeep_policy_normalize(base, stem, sizeof(stem))) {
+        char pref[1024];
+        int pn = snprintf(pref, sizeof(pref), "%s/%s.test", res_dir, stem);
+        bs_os_stat_t tst;
+        if (pn > 0 && (size_t)pn < sizeof(pref) && bs_os_stat(pref, &tst) == 0 && !tst.is_dir) {
+            pm_copy_str(test_path, sizeof(test_path), pref);
+        }
+    }
+    if (!test_path[0]) (void)bs_os_dir_scan_all(res_dir, pm_find_test_cb, test_path);
     if (!test_path[0]) return BS_PATRON_MANIFEST_OK;
     size_t len = 0u;
     char *buf = (char *)bs_os_read_file_alloc(NULL, test_path, PM_CONF_MAX_BYTES, &len);

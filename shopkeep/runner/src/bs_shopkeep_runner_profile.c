@@ -162,8 +162,13 @@ static int profile_merge_entry_cb(const char *entry_name, const char *src_path, 
         if (!dst_exists) {
             if (bs_os_mkdir_p(dst_path) != 0) return 0;
         } else if (dst_lst.is_symlink) {
+            char dst_tgt[1024];
             bs_os_stat_t dst_st;
-            if (bs_os_stat(dst_path, &dst_st) != 0 || !dst_st.is_dir) return 0;
+            if (bs_os_readlink(dst_path, dst_tgt, sizeof(dst_tgt)) != 0 ||
+                dst_tgt[0] == '/' || strstr(dst_tgt, "..") != NULL ||
+                bs_os_stat(dst_path, &dst_st) != 0 || !dst_st.is_dir) {
+                return 0;
+            }
         } else if (!dst_lst.is_dir) {
             return 0;
         }
@@ -242,9 +247,14 @@ static void ensure_steamuser_junctions(const char *su_dir) {
 static int buf_contains_ci(const char *buf, size_t len, const char *needle) {
     size_t nlen = strlen(needle);
     if (nlen == 0u || len < nlen) return 0;
+    char c0 = needle[0];
+    char c0_lo = (c0 >= 'A' && c0 <= 'Z') ? (char)(c0 + ('a' - 'A')) : c0;
+    char c0_hi = (c0 >= 'a' && c0 <= 'z') ? (char)(c0 - ('a' - 'A')) : c0;
     size_t limit = len - nlen;
     for (size_t i = 0u; i <= limit; i++) {
-        if (strncasecmp(buf + i, needle, nlen) == 0) return 1;
+        if ((buf[i] == c0_lo || buf[i] == c0_hi) && strncasecmp(buf + i, needle, nlen) == 0) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -263,10 +273,13 @@ static void fixup_legacy_user_reg(const bs_runner_paths_t *p, const char *host_u
     if (!has_legacy) return;
 
     bs_runner_kill_wineserver_fast(p);
+    bs_reg_upsert_item_t items[10];
     for (size_t i = 0u; i < 10u; i++) {
-        const profile_reg_entry_t *e = &kSteamUserRegEntries[i];
-        (void)bs_shopkeep_reg_upsert(user_reg, e->sec, e->key, e->rhs, NULL);
+        items[i].section    = kSteamUserRegEntries[i].sec;
+        items[i].value_name = kSteamUserRegEntries[i].key;
+        items[i].value_rhs  = kSteamUserRegEntries[i].rhs;
     }
+    (void)bs_shopkeep_reg_upsert_batch(user_reg, items, 10u);
 }
 
 static int host_user_is_safe(const char *name) {

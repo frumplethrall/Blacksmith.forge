@@ -24,7 +24,8 @@ typedef struct cap_api_entry {
     const char *cap_name;
 } cap_api_entry_t;
 
-static const cap_api_entry_t kCapApiMap[6] = {
+static const cap_api_entry_t kCapApiMap[7] = {
+    { BS_PE_API_D3D8,   "DirectX 8",  "driver.d3d8"  },
     { BS_PE_API_D3D9,   "DirectX 9",  "driver.d3d9"  },
     { BS_PE_API_D3D10,  "DirectX 10", "driver.d3d10" },
     { BS_PE_API_D3D11,  "DirectX 11", "driver.d3d11" },
@@ -99,7 +100,18 @@ static int cap_scan_cb(const bs_patron_manifest_t *mf, const char *entry_path, v
 }
 
 static const cap_patron_rec_t *cap_find_provider(const cap_patron_rec_t *recs, uint32_t count,
+                                                 const bs_shopkeep_policy_t *pol,
                                                  const char *cap_name, int want_disabled) {
+    char pinned[BS_POLICY_NAME_MAX];
+    if (pol && bs_shopkeep_policy_get_pin(pol, cap_name, pinned, sizeof(pinned))) {
+        for (uint32_t i = 0u; i < count; i++) {
+            if ((recs[i].disabled != 0) != (want_disabled != 0)) continue;
+            if (strcmp(recs[i].mf.stem, pinned) == 0 && cap_manifest_provides(&recs[i].mf, cap_name)) {
+                return &recs[i];
+            }
+        }
+        return NULL;
+    }
     const cap_patron_rec_t *best = NULL;
     for (uint32_t i = 0u; i < count; i++) {
         if ((recs[i].disabled != 0) != (want_disabled != 0)) continue;
@@ -113,7 +125,10 @@ static void cap_record_gap(bs_cap_check_result_t *out, const char *api_label,
                            const char *capability, const char *via_patron,
                            const char *disabled_stem) {
     for (uint32_t i = 0u; i < out->gap_count; i++) {
-        if (strcasecmp(out->gaps[i].capability, capability) == 0) return;
+        if (strcasecmp(out->gaps[i].capability, capability) == 0) {
+            cap_append_csv_unique(out->gaps[i].api_label, sizeof(out->gaps[i].api_label), api_label);
+            return;
+        }
     }
     if (out->gap_count >= BS_CAP_CHECK_MAX_GAPS) return;
     bs_cap_gap_t *g = &out->gaps[out->gap_count++];
@@ -126,17 +141,18 @@ static void cap_record_gap(bs_cap_check_result_t *out, const char *api_label,
 }
 
 static void cap_check_transitive_reqs(const cap_patron_rec_t *recs, uint32_t count,
+                                      const bs_shopkeep_policy_t *pol,
                                       const cap_patron_rec_t *prov, const char *api_label,
                                       uint32_t depth, bs_cap_check_result_t *out) {
     if (!prov || depth >= 4u) return;
     for (uint32_t i = 0u; i < prov->mf.requires_count; i++) {
         const char *req_cap = prov->mf.requires[i];
         if (!req_cap[0]) continue;
-        const cap_patron_rec_t *sub = cap_find_provider(recs, count, req_cap, 0);
+        const cap_patron_rec_t *sub = cap_find_provider(recs, count, pol, req_cap, 0);
         if (sub) {
-            cap_check_transitive_reqs(recs, count, sub, api_label, depth + 1u, out);
+            cap_check_transitive_reqs(recs, count, pol, sub, api_label, depth + 1u, out);
         } else {
-            const cap_patron_rec_t *dis = cap_find_provider(recs, count, req_cap, 1);
+            const cap_patron_rec_t *dis = cap_find_provider(recs, count, pol, req_cap, 1);
             cap_record_gap(out, api_label, req_cap, prov->mf.stem, dis ? dis->mf.stem : "");
         }
     }
@@ -168,11 +184,11 @@ int bs_shopkeep_cap_check(uint32_t pe_api_mask, const char *patrons_dir,
     for (size_t i = 0u; i < sizeof(kCapApiMap) / sizeof(kCapApiMap[0]); i++) {
         if ((pe_api_mask & kCapApiMap[i].pe_bit) == 0u) continue;
         out->required_count++;
-        const cap_patron_rec_t *prov = cap_find_provider(recs, sctx.count, kCapApiMap[i].cap_name, 0);
+        const cap_patron_rec_t *prov = cap_find_provider(recs, sctx.count, pol, kCapApiMap[i].cap_name, 0);
         if (prov) {
-            cap_check_transitive_reqs(recs, sctx.count, prov, kCapApiMap[i].api_label, 0u, out);
+            cap_check_transitive_reqs(recs, sctx.count, pol, prov, kCapApiMap[i].api_label, 0u, out);
         } else {
-            const cap_patron_rec_t *dis = cap_find_provider(recs, sctx.count, kCapApiMap[i].cap_name, 1);
+            const cap_patron_rec_t *dis = cap_find_provider(recs, sctx.count, pol, kCapApiMap[i].cap_name, 1);
             cap_record_gap(out, kCapApiMap[i].api_label, kCapApiMap[i].cap_name,
                            "", dis ? dis->mf.stem : "");
         }

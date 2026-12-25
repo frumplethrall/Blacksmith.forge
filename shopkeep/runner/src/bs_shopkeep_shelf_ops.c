@@ -54,12 +54,10 @@ static void plan_ops_add_dll_override(bs_shelf_plan_t *plan, const char *dll_nam
     if (wr > 0 && (size_t)wr < sizeof(tok)) plan_ops_add_override(plan, tok);
 }
 
-void bs_shelf_plan_add_stage(bs_shelf_plan_t *plan, const char *dll_name, const char *src_path,
-                             int is_wow64, int copy_file, const char *ov_short) {
-    if (bs_shelf_plan_has_staged(plan, dll_name, is_wow64) ||
-        plan->stage_count >= BS_SHELF_MAX_STAGE_OPS) {
-        return;
-    }
+int bs_shelf_plan_add_stage(bs_shelf_plan_t *plan, const char *dll_name, const char *src_path,
+                            int is_wow64, int copy_file, const char *ov_short) {
+    if (bs_shelf_plan_has_staged(plan, dll_name, is_wow64)) return 0;
+    if (plan->stage_count >= BS_SHELF_MAX_STAGE_OPS) return -1;
     bs_shelf_stage_op_t *op = &plan->stage_ops[plan->stage_count++];
     bs_shelf_str_copy(op->dll_name, sizeof(op->dll_name), dll_name);
     bs_shelf_str_copy(op->src_path, sizeof(op->src_path), src_path);
@@ -67,6 +65,7 @@ void bs_shelf_plan_add_stage(bs_shelf_plan_t *plan, const char *dll_name, const 
     op->copy_file = copy_file;
     if (ov_short && ov_short[0]) plan_ops_add_dll_override(plan, dll_name, ov_short);
     if (strcasecmp(dll_name, "vulkan-1.dll") == 0) plan_ops_add_override(plan, "winevulkan=d");
+    return 1;
 }
 
 const char *bs_shelf_override_short(const char *mode) {
