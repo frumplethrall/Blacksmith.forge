@@ -105,7 +105,7 @@ static int test_util_air_kernels(void) {
         "vs_vk", "fs_vk", "cs_vk", "obj_vk", "mesh_vk", "rt_dispatch_vk", "src_vk_inst"
     };
     uint32_t built = 0u;
-    for (uint32_t k = (uint32_t)BS_SMELTER_UTIL_NOOP_GFX; k <= (uint32_t)BS_SMELTER_UTIL_REPACK_TEX; k++) {
+    for (uint32_t k = (uint32_t)BS_SMELTER_UTIL_NOOP_GFX; k <= (uint32_t)BS_SMELTER_UTIL_UNPACK_LEGACY; k++) {
         uint32_t n = bs_smelter_get_util_air((bs_smelter_util_kind_t)k, NULL, buf, 65536u);
         if (!has_mtlb_magic(buf, n)) {
             fprintf(stderr, "  FAIL util kind=%u len=%u\n", k, n);
@@ -161,8 +161,10 @@ static int test_util_air_kernels(void) {
         if (buf_contains_cstr(buf, blit_n, kBlitEntries[i])) blit_found++;
         else { fprintf(stderr, "  FAIL blit missing entry %s\n", kBlitEntries[i]); ok = 0; }
     }
+    uint32_t ul_n = bs_smelter_get_util_air(BS_SMELTER_UTIL_UNPACK_LEGACY, NULL, buf, 65536u);
+    ok = ok && has_mtlb_magic(buf, ul_n) && buf_contains_cstr(buf, ul_n, "cs_unpack_legacy_2d");
     bs_mem_host_free(NULL, buf);
-    printf("[%s] T2_SMELTER_UTIL_AIR_KERNELS (built=%u/22 blit_entries=%u/13)\n", ok ? "PASS" : "FAIL", built, blit_found);
+    printf("[%s] T2_SMELTER_UTIL_AIR_KERNELS (built=%u/23 blit_entries=%u/13)\n", ok ? "PASS" : "FAIL", built, blit_found);
     return ok;
 }
 

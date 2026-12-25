@@ -1054,6 +1054,8 @@ test-smelter: audit test-smelter-run
 test-smelter-run: $(LIB_SMELTER) $(LIB_NIBBLER) $(LIB_BELLOWS) | $(TBIN)
 	$(CC) $(CFLAGS_STRICT) $(INC_SMELTER_PURE) smelter/tests/test_smelter_neutral.c $(LIB_SMELTER) $(LIB_NIBBLER) $(LIB_BELLOWS) -lc++ -lz -o $(TBIN)/test_smelter_neutral
 	$(TBIN)/test_smelter_neutral
+	$(CC) $(CFLAGS_STRICT) $(INC_SMELTER_PURE) smelter/tests/test_smelter_hardening.c $(LIB_SMELTER) $(LIB_NIBBLER) $(LIB_BELLOWS) -lc++ -lz -o $(TBIN)/test_smelter_hardening
+	$(TBIN)/test_smelter_hardening
 
 test-tongs: audit test-tongs-run
 
