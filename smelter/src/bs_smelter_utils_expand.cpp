@@ -709,8 +709,14 @@ bs_mem::Vec<uint8_t> build_rt_entry_metallib(const bs_smelter_util_cfg_t *cfg) {
   b.cond_br(ok, run_bb, exit_bb);
 
   b.set_block(run_bb);
-  ValueId pl  = b.cast(Op::BitCast, b.alloca_entry(mod.ty_array(mod.ty_i8(), 16u), 16u), i8p0);
-  ValueId ctx = b.cast(Op::BitCast, b.alloca_entry(mod.ty_array(mod.ty_i8(), 384u), 16u), i8p0);
+  TypeId pl_ty  = mod.ty_array(mod.ty_i8(), 16u);
+  TypeId ctx_ty = mod.ty_array(mod.ty_i8(), 384u);
+  ValueId pl_al  = b.alloca_entry(pl_ty, 16u);
+  ValueId ctx_al = b.alloca_entry(ctx_ty, 16u);
+  b.store(pl_al, mod.c_zero(pl_ty), 16u);
+  b.store(ctx_al, mod.c_zero(ctx_ty), 16u);
+  ValueId pl  = b.cast(Op::BitCast, pl_al, i8p0);
+  ValueId ctx = b.cast(Op::BitCast, ctx_al, i8p0);
   emit_buf_store(mod, b, ctx, 0u, mod.c_i32(0),  gx, 4u);
   emit_buf_store(mod, b, ctx, 0u, mod.c_i32(4),  gy, 4u);
   emit_buf_store(mod, b, ctx, 0u, mod.c_i32(8),  gz, 4u);
@@ -909,9 +915,11 @@ ValueId emit_rt_pos_load_comp(Module &mod, Builder &b, ValueId vb, ValueId voff6
   if (comp == 2u) {
     zero_bb = b.new_block();
     BlockId load_bb = b.new_block();
-    ValueId has_z = b.icmp(ICmpPred::Ne,
-                           b.binop(Op::And, b.binop(Op::LShr, mod.c_i32(0xA5), fmt), mod.c_i32(1)),
-                           mod.c_i32(0));
+    ValueId safe_fmt = b.select(b.icmp(ICmpPred::ULt, fmt, mod.c_i32(32)), fmt, mod.c_i32(31));
+    ValueId has_z = b.binop(Op::And, b.icmp(ICmpPred::ULt, fmt, mod.c_i32(8)),
+                            b.icmp(ICmpPred::Ne,
+                                   b.binop(Op::And, b.binop(Op::LShr, mod.c_i32(0xA5), safe_fmt), mod.c_i32(1)),
+                                   mod.c_i32(0)));
     b.cond_br(has_z, load_bb, zero_bb);
     b.set_block(zero_bb);
     b.br(dn_bb);
@@ -1175,14 +1183,186 @@ bs_mem::Vec<uint8_t> build_repack_tex_metallib(const bs_smelter_util_cfg_t *cfg)
   return emit_metallib(mod);
 }
 
+ValueId emit_u8_norm(Module &mod, Builder &b, ValueId u8v) {
+  ValueId u32v = b.cast(Op::ZExt, u8v, mod.ty_i32());
+  return b.binop(Op::FMul, b.cast(Op::UIToFP, u32v, mod.ty_float()), mod.c_float(1.0f / 255.0f));
+}
+
+ValueId emit_bits_norm(Module &mod, Builder &b, ValueId v32, uint32_t shift, uint32_t mask, float inv) {
+  ValueId sh = (shift > 0u) ? b.binop(Op::LShr, v32, mod.c_i32(static_cast<int32_t>(shift))) : v32;
+  ValueId m  = b.binop(Op::And, sh, mod.c_i32(static_cast<int32_t>(mask)));
+  return b.binop(Op::FMul, b.cast(Op::UIToFP, m, mod.ty_float()), mod.c_float(inv));
+}
+
+ValueId emit_pack_f4(Module &mod, Builder &b, ValueId r, ValueId g, ValueId bl, ValueId a) {
+  ValueId v = b.insert_elt(mod.c_undef(mod.ty_f4()), r, 0u);
+  v = b.insert_elt(v, g, 1u);
+  v = b.insert_elt(v, bl, 2u);
+  return b.insert_elt(v, a, 3u);
+}
+
+ValueId emit_unpack_3b(Module &mod, Builder &b, ValueId src, ValueId row_base, ValueId x64, ValueId fmt) {
+  ValueId x3  = b.binop(Op::Add, b.binop(Op::Shl, x64, mod.c_i64(1)), x64);
+  ValueId off = b.binop(Op::Add, row_base, x3);
+  ValueId c0  = emit_u8_norm(mod, b, emit_buf_load(mod, b, src, 1u, off, mod.ty_i8(), 1u));
+  ValueId c1  = emit_u8_norm(mod, b, emit_buf_load(mod, b, src, 1u, b.binop(Op::Add, off, mod.c_i64(1)), mod.ty_i8(), 1u));
+  ValueId c2  = emit_u8_norm(mod, b, emit_buf_load(mod, b, src, 1u, b.binop(Op::Add, off, mod.c_i64(2)), mod.ty_i8(), 1u));
+  ValueId bgr = b.icmp(ICmpPred::Eq, fmt, mod.c_i32(1));
+  return emit_pack_f4(mod, b, b.select(bgr, c2, c0), c1, b.select(bgr, c0, c2), mod.c_float(1.0f));
+}
+
+ValueId emit_unpack_1b(Module &mod, Builder &b, ValueId src, ValueId pal,
+                       ValueId row_base, ValueId x64, ValueId fmt) {
+  ValueId b0  = emit_buf_load(mod, b, src, 1u, b.binop(Op::Add, row_base, x64), mod.ty_i8(), 1u);
+  ValueId idx = b.cast(Op::ZExt, b0, mod.ty_i32());
+  ValueId res = b.alloca_entry(mod.ty_f4(), 16u);
+  BlockId b_p8 = b.new_block(), b_l8 = b.new_block(), b_dn = b.new_block();
+  b.cond_br(b.icmp(ICmpPred::Eq, fmt, mod.c_i32(2)), b_p8, b_l8);
+
+  b.set_block(b_p8);
+  ValueId poff = b.binop(Op::Shl, b.cast(Op::ZExt, idx, mod.ty_i64()), mod.c_i64(2));
+  ValueId pe   = emit_buf_load(mod, b, pal, 1u, poff, mod.ty_i32(), 4u);
+  ValueId pr   = emit_bits_norm(mod, b, pe, 0u,  255u, 1.0f / 255.0f);
+  ValueId pg   = emit_bits_norm(mod, b, pe, 8u,  255u, 1.0f / 255.0f);
+  ValueId pb   = emit_bits_norm(mod, b, pe, 16u, 255u, 1.0f / 255.0f);
+  ValueId pa   = emit_bits_norm(mod, b, pe, 24u, 255u, 1.0f / 255.0f);
+  b.store(res, emit_pack_f4(mod, b, pr, pg, pb, pa), 16u);
+  b.br(b_dn);
+
+  b.set_block(b_l8);
+  ValueId lum = b.binop(Op::FMul, b.cast(Op::UIToFP, idx, mod.ty_float()), mod.c_float(1.0f / 255.0f));
+  b.store(res, emit_pack_f4(mod, b, lum, lum, lum, mod.c_float(1.0f)), 16u);
+  b.br(b_dn);
+
+  b.set_block(b_dn);
+  return b.load(res, 16u);
+}
+
+ValueId emit_unpack_2b(Module &mod, Builder &b, ValueId src, ValueId row_base,
+                       ValueId x64, ValueId fmt, ValueId flags) {
+  ValueId off = b.binop(Op::Add, row_base, b.binop(Op::Shl, x64, mod.c_i64(1)));
+  ValueId lo  = b.cast(Op::ZExt, emit_buf_load(mod, b, src, 1u, off, mod.ty_i8(), 1u), mod.ty_i32());
+  ValueId hi  = b.cast(Op::ZExt, emit_buf_load(mod, b, src, 1u, b.binop(Op::Add, off, mod.c_i64(1)), mod.ty_i8(), 1u), mod.ty_i32());
+  ValueId v16 = b.binop(Op::Or, lo, b.binop(Op::Shl, hi, mod.c_i32(8)));
+
+  ValueId la_l = b.binop(Op::FMul, b.cast(Op::UIToFP, lo, mod.ty_float()), mod.c_float(1.0f / 255.0f));
+  ValueId la_a = b.binop(Op::FMul, b.cast(Op::UIToFP, hi, mod.ty_float()), mod.c_float(1.0f / 255.0f));
+  ValueId c_la = emit_pack_f4(mod, b, la_l, la_l, la_l, la_a);
+
+  ValueId a1_on = b.icmp(ICmpPred::Ne, b.binop(Op::And, flags, mod.c_i32(1)), mod.c_i32(0));
+  ValueId a1_v  = emit_bits_norm(mod, b, v16, 15u, 1u, 1.0f);
+  ValueId c_555 = emit_pack_f4(mod, b, emit_bits_norm(mod, b, v16, 10u, 31u, 1.0f / 31.0f),
+                               emit_bits_norm(mod, b, v16, 5u, 31u, 1.0f / 31.0f),
+                               emit_bits_norm(mod, b, v16, 0u, 31u, 1.0f / 31.0f),
+                               b.select(a1_on, a1_v, mod.c_float(1.0f)));
+  ValueId c_565 = emit_pack_f4(mod, b, emit_bits_norm(mod, b, v16, 11u, 31u, 1.0f / 31.0f),
+                               emit_bits_norm(mod, b, v16, 5u, 63u, 1.0f / 63.0f),
+                               emit_bits_norm(mod, b, v16, 0u, 31u, 1.0f / 31.0f),
+                               mod.c_float(1.0f));
+  ValueId c_444 = emit_pack_f4(mod, b, emit_bits_norm(mod, b, v16, 8u, 15u, 1.0f / 15.0f),
+                               emit_bits_norm(mod, b, v16, 4u, 15u, 1.0f / 15.0f),
+                               emit_bits_norm(mod, b, v16, 0u, 15u, 1.0f / 15.0f),
+                               emit_bits_norm(mod, b, v16, 12u, 15u, 1.0f / 15.0f));
+
+  ValueId r = b.select(b.icmp(ICmpPred::Eq, fmt, mod.c_i32(5)), c_555, c_la);
+  r = b.select(b.icmp(ICmpPred::Eq, fmt, mod.c_i32(6)), c_565, r);
+  return b.select(b.icmp(ICmpPred::Eq, fmt, mod.c_i32(7)), c_444, r);
+}
+
+bs_mem::Vec<uint8_t> build_unpack_legacy_metallib(const bs_smelter_util_cfg_t *cfg) {
+  Module mod;
+  TypeId i8p_dev  = mod.ty_ptr(mod.ty_i8(), 1u);
+  TypeId i8p_con  = mod.ty_ptr(mod.ty_i8(), 2u);
+  FuncId cs = mod.add_entry(
+      util_entry_name(cfg, 0u, "cs_unpack_legacy_2d"), Stage::Kernel, mod.ty_void(),
+      {i8p_dev, i8p_dev, i8p_con, mod.ty_tex2d_ptr(), mod.ty_i3()},
+      {make_buf_pm(util_buf_slot(cfg, 0u), 1u, false, 1u, 1u, "uchar", "src_buf"),
+       make_buf_pm(util_buf_slot(cfg, 1u), 1u, false, 4u, 4u, "uint", "pal_buf"),
+       make_buf_pm(util_buf_slot(cfg, 2u), 2u, false, 32u, 4u, "UnpackPC", "pc"),
+       make_repack_tex_pm(util_tex_slot(cfg, 0u), 0u, true, false, "dst_tex"),
+       make_gid_pm()},
+      {});
+  Builder b(mod, cs);
+  BlockId work_bb = b.new_block(), b_3b = b.new_block(), b_not3 = b.new_block();
+  BlockId b_1b = b.new_block(), b_2b = b.new_block(), wr_bb = b.new_block(), exit_bb = b.new_block();
+  ValueId src = b.param(0u), pal = b.param(1u), pc = b.param(2u), dst = b.param(3u), gid = b.param(4u);
+  ValueId x = b.extract_elt(gid, 0u), y = b.extract_elt(gid, 1u);
+  ValueId fmt = emit_buf_load(mod, b, pc, 2u, mod.c_i32(0), mod.ty_i32(), 4u);
+  ValueId dw  = emit_buf_load(mod, b, pc, 2u, mod.c_i32(4), mod.ty_i32(), 4u);
+  ValueId dh  = emit_buf_load(mod, b, pc, 2u, mod.c_i32(8), mod.ty_i32(), 4u);
+  b.cond_br(b.binop(Op::And, b.icmp(ICmpPred::ULt, x, dw), b.icmp(ICmpPred::ULt, y, dh)), work_bb, exit_bb);
+
+  b.set_block(work_bb);
+  ValueId pitch   = emit_buf_load(mod, b, pc, 2u, mod.c_i32(12), mod.ty_i32(), 4u);
+  ValueId soff    = emit_buf_load(mod, b, pc, 2u, mod.c_i32(16), mod.ty_i32(), 4u);
+  ValueId dst_mip = emit_buf_load(mod, b, pc, 2u, mod.c_i32(20), mod.ty_i32(), 4u);
+  ValueId flags   = emit_buf_load(mod, b, pc, 2u, mod.c_i32(28), mod.ty_i32(), 4u);
+  ValueId x64     = b.cast(Op::ZExt, x, mod.ty_i64());
+  ValueId row_b   = b.binop(Op::Add, b.cast(Op::ZExt, soff, mod.ty_i64()),
+                            b.binop(Op::Mul, b.cast(Op::ZExt, y, mod.ty_i64()),
+                                    b.cast(Op::ZExt, pitch, mod.ty_i64())));
+  ValueId out_al  = b.alloca_entry(mod.ty_f4(), 16u);
+  b.cond_br(b.icmp(ICmpPred::ULt, fmt, mod.c_i32(2)), b_3b, b_not3);
+
+  b.set_block(b_3b);
+  b.store(out_al, emit_unpack_3b(mod, b, src, row_b, x64, fmt), 16u);
+  b.br(wr_bb);
+
+  b.set_block(b_not3);
+  ValueId is_1b = b.binop(Op::Or, b.icmp(ICmpPred::Eq, fmt, mod.c_i32(2)),
+                          b.icmp(ICmpPred::Eq, fmt, mod.c_i32(4)));
+  b.cond_br(is_1b, b_1b, b_2b);
+
+  b.set_block(b_1b);
+  b.store(out_al, emit_unpack_1b(mod, b, src, pal, row_b, x64, fmt), 16u);
+  b.br(wr_bb);
+
+  b.set_block(b_2b);
+  b.store(out_al, emit_unpack_2b(mod, b, src, row_b, x64, fmt, flags), 16u);
+  b.br(wr_bb);
+
+  b.set_block(wr_bb);
+  ValueId coord = b.insert_elt(b.insert_elt(mod.c_undef(mod.ty_i2()), x, 0u), y, 1u);
+  b.write_tex_generic(1u, false, 0u, 2u, dst, coord, mod.c_i32(0), mod.c_i32(0),
+                      b.load(out_al, 16u), dst_mip);
+  b.br(exit_bb);
+
+  b.set_block(exit_bb);
+  b.ret_void();
+  return emit_metallib(mod);
+}
+
+using UtilExpandFn = bs_mem::Vec<uint8_t> (*)(const bs_smelter_util_cfg_t *);
+
+struct UtilExpandEntry {
+  uint32_t     kind;
+  UtilExpandFn fn;
+};
+
+constexpr uint32_t kUtilExpandBase = 18u;
+constexpr UtilExpandEntry kUtilExpandBuilders[6] = {
+  { 18u, build_fan_ib_metallib        },
+  { 19u, build_ycbcr_metallib         },
+  { 20u, build_rt_entry_metallib      },
+  { 21u, build_rt_ind_metallib        },
+  { 22u, build_repack_tex_metallib    },
+  { 23u, build_unpack_legacy_metallib },
+};
+
+consteval bool verify_util_expand_builders() {
+  for (size_t i = 0; i < 6u; ++i) {
+    if (kUtilExpandBuilders[i].kind != kUtilExpandBase + i) return false;
+  }
+  return true;
+}
+static_assert(verify_util_expand_builders(), "kUtilExpandBuilders index drift");
+
 }  // namespace
 
 bs_mem::Vec<uint8_t> build_util_metallib(uint32_t kind, const bs_smelter_util_cfg_t *cfg) {
-  if (kind == 18u) return build_fan_ib_metallib(cfg);
-  if (kind == 19u) return build_ycbcr_metallib(cfg);
-  if (kind == 20u) return build_rt_entry_metallib(cfg);
-  if (kind == 21u) return build_rt_ind_metallib(cfg);
-  if (kind == 22u) return build_repack_tex_metallib(cfg);
+  if (kind >= kUtilExpandBase && kind < kUtilExpandBase + 6u) {
+    return kUtilExpandBuilders[kind - kUtilExpandBase].fn(cfg);
+  }
   return build_util_core_metallib(kind, cfg);
 }
 

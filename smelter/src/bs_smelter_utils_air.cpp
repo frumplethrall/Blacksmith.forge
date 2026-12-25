@@ -31,7 +31,7 @@ bool air_record_reject(bs_smelter_air_stats *st, uint32_t stage,
   }
   if (st->used < 128u) {
     auto &b = st->buckets[st->used++];
-    b.reason = r;
+    snprintf(b.reason, sizeof(b.reason), "%s", r);
     b.code   = code;
     b.line   = line;
     b.stage  = stage;
@@ -89,16 +89,23 @@ uint32_t air_format_reject_stats(const bs_smelter_air_stats *stats, char *out_bu
 
 void air_dump_reject_stats(const bs_smelter_air_stats *stats, struct bs_nibbler *nibbler) {
   if (!stats || !nibbler) return;
-  ScopedBsLock lk(stats->mtx);
-  if (stats->ok_total == 0u && stats->rej_total == 0u) return;
-  bs_mem::Vec<bs_smelter_air_stats::Bucket> sorted(stats->buckets, stats->buckets + stats->used);
+  uint32_t ok_total = 0u, rej_total = 0u;
+  bs_mem::Vec<bs_smelter_air_stats::Bucket> sorted;
+  {
+    ScopedBsLock lk(stats->mtx);
+    ok_total = stats->ok_total;
+    rej_total = stats->rej_total;
+    if (ok_total == 0u && rej_total == 0u) return;
+    sorted.assign(stats->buckets, stats->buckets + stats->used);
+  }
   bs_mem::sort(sorted.begin(), sorted.end(), [](const bs_smelter_air_stats::Bucket &a, const bs_smelter_air_stats::Bucket &b) {
     return a.count > b.count;
   });
   bs_nibbler_fault(nibbler, "engine.dair", BS_NIB_LEVEL_INFO, "reject_summary", __func__,
-                   stats->ok_total, stats->rej_total, BS_NIB_FMT_U32, "buckets", (uint32_t)sorted.size());
+                   ok_total, rej_total, BS_NIB_FMT_U32, "buckets", (uint32_t)sorted.size());
   size_t lim = std::min<size_t>(sorted.size(), 32u);
   for (size_t i = 0u; i < lim; i++) {
+    /* detail_tag must have static .rodata lifetime for Nibbler's async E-core ring. */
     bs_nibbler_fault(nibbler, "engine.dair", BS_NIB_LEVEL_INFO, "reject_bucket", __func__,
                      sorted[i].count, sorted[i].line, BS_NIB_FMT_STR_U32,
                      air_stage_tag(sorted[i].stage), sorted[i].code);
@@ -1367,10 +1374,18 @@ RtInstSrcPtr emit_rt_inst_resolve_src(Module &mod, Builder &b, const bs_smelter_
   b.br(dn_bb);
 
   b.set_block(ind_bb);
-  uint64_t va_base  = (cfg && cfg->bda_max_slots > 0u) ? cfg->bda_va_base    : 0ull;
-  uint32_t va_shift = (cfg && cfg->bda_max_slots > 0u) ? cfg->bda_slot_shift : 0u;
-  uint64_t va_mask  = (cfg && cfg->bda_max_slots > 0u) ? cfg->bda_off_mask   : 0ull;
-  uint32_t va_max   = (cfg && cfg->bda_max_slots > 0u) ? cfg->bda_max_slots  : 0u;
+  uint32_t va_max = (cfg && cfg->bda_max_slots > 0u) ? cfg->bda_max_slots : 0u;
+  if (va_max == 0u) {
+    ValueId null_p = b.cast(Op::IntToPtr, mod.c_i64(0), i8p_dev);
+    b.br(dn_bb);
+    b.set_block(dn_bb);
+    ValueId ok_v  = b.phi(mod.ty_i1(), {{mod.c_i1(true), dir_bb}, {mod.c_i1(false), ind_bb}});
+    ValueId ptr_v = b.phi(i8p_dev,     {{dir_ptr, dir_bb},        {null_p, ind_bb}});
+    return { ok_v, ptr_v };
+  }
+  uint64_t va_base  = cfg->bda_va_base;
+  uint32_t va_shift = cfg->bda_slot_shift;
+  uint64_t va_mask  = cfg->bda_off_mask;
   ValueId va     = emit_buf_load(mod, b, src, 1u, b.binop(Op::Shl, gid64, mod.c_i64(3)), mod.ty_i64(), 8u);
   ValueId bbase  = mod.c_i64((int64_t)va_base);
   ValueId rel    = b.binop(Op::Sub, va, bbase);
