@@ -13,7 +13,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 #define BS_DRV_CURSOR_MAX_PIXELS (BS_INGRESS_CURSOR_MAX_DIM * BS_INGRESS_CURSOR_MAX_DIM)
 
@@ -124,27 +123,45 @@ LONG bs_drv_change_display_settings(LPDEVMODEW displays, LPCWSTR primary_name,
                                     HWND hwnd, DWORD flags, LPVOID lparam) {
     (void)primary_name;
     (void)hwnd;
-    (void)flags;
     (void)lparam;
+    int test_only = ((flags & CDS_TEST) != 0u) ? 1 : 0;
+    uint32_t vw = 0u, vh = 0u, vhz = 0u;
+    int active = 0;
+
     pthread_mutex_lock(&g_cursor_track.lock);
-    if (displays && displays->dmSize >= sizeof(DEVMODEW) &&
-        displays->dmPelsWidth >= 320u && displays->dmPelsHeight >= 240u) {
-        g_cursor_track.virt_mode_active = 1;
-        g_cursor_track.virt_w           = (uint32_t)displays->dmPelsWidth;
-        g_cursor_track.virt_h           = (uint32_t)displays->dmPelsHeight;
-        g_cursor_track.virt_hz          = displays->dmDisplayFrequency
-                                              ? (uint32_t)displays->dmDisplayFrequency
-                                              : 60u;
+    if (!displays || (displays->dmFields & (DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY)) == 0u) {
+        if (!test_only) {
+            g_cursor_track.virt_mode_active = 0;
+            g_cursor_track.virt_w = g_cursor_track.virt_h = g_cursor_track.virt_hz = 0u;
+        }
     } else {
-        g_cursor_track.virt_mode_active = 0;
-        g_cursor_track.virt_w           = 0u;
-        g_cursor_track.virt_h           = 0u;
-        g_cursor_track.virt_hz          = 0u;
+        if (displays->dmSize < sizeof(DEVMODEW)) {
+            pthread_mutex_unlock(&g_cursor_track.lock);
+            return DISP_CHANGE_BADMODE;
+        }
+        uint32_t req_w  = (displays->dmFields & DM_PELSWIDTH)
+                              ? (uint32_t)displays->dmPelsWidth : g_cursor_track.virt_w;
+        uint32_t req_h  = (displays->dmFields & DM_PELSHEIGHT)
+                              ? (uint32_t)displays->dmPelsHeight : g_cursor_track.virt_h;
+        uint32_t req_hz = (displays->dmFields & DM_DISPLAYFREQUENCY) && displays->dmDisplayFrequency
+                              ? (uint32_t)displays->dmDisplayFrequency
+                              : (g_cursor_track.virt_hz ? g_cursor_track.virt_hz : 60u);
+        if ((displays->dmFields & (DM_PELSWIDTH | DM_PELSHEIGHT)) != 0u &&
+            (req_w < 320u || req_h < 240u || req_w > 16384u || req_h > 16384u)) {
+            pthread_mutex_unlock(&g_cursor_track.lock);
+            return DISP_CHANGE_BADMODE;
+        }
+        if (!test_only && req_w >= 320u && req_h >= 240u) {
+            g_cursor_track.virt_mode_active = 1;
+            g_cursor_track.virt_w           = req_w;
+            g_cursor_track.virt_h           = req_h;
+            g_cursor_track.virt_hz          = req_hz;
+        }
     }
-    uint32_t vw = g_cursor_track.virt_w;
-    uint32_t vh = g_cursor_track.virt_h;
-    uint32_t vhz = g_cursor_track.virt_hz;
-    int active = g_cursor_track.virt_mode_active;
+    vw     = g_cursor_track.virt_w;
+    vh     = g_cursor_track.virt_h;
+    vhz    = g_cursor_track.virt_hz;
+    active = g_cursor_track.virt_mode_active;
     pthread_mutex_unlock(&g_cursor_track.lock);
     if (bs_drv_log_enabled()) {
         fprintf(stderr, "wineblacksmith: ChangeDisplaySettings active=%d %ux%u@%uHz flags=0x%x\n",
@@ -153,32 +170,30 @@ LONG bs_drv_change_display_settings(LPDEVMODEW displays, LPCWSTR primary_name,
     return DISP_CHANGE_SUCCESSFUL;
 }
 
-UINT bs_drv_update_display_devices(const struct gdi_device_manager *device_manager, void *param) {
-    if (!device_manager) return STATUS_INVALID_PARAMETER;
-
-    bs_display_state_file_t st;
-    (void)bs_mem_zero(NULL, &st, sizeof(st));
-    int loaded = 0;
-
+static void drv_load_display_state(bs_display_state_file_t *st) {
+    (void)bs_mem_zero(NULL, st, sizeof(*st));
     const char *region = getenv("MTLF_REGION");
     if (region && region[0]) {
         char path[512];
         snprintf(path, sizeof(path), "%s.display", region);
         FILE *fp = fopen(path, "rb");
         if (fp) {
-            if (fread(&st, 1u, sizeof(st), fp) == sizeof(st) &&
-                st.magic == BS_DISPLAY_STATE_MAGIC &&
-                st.version == BS_DISPLAY_STATE_VER &&
-                st.display_w >= 320u && st.display_h >= 240u) {
-                loaded = 1;
-            }
+            int ok = (fread(st, 1u, sizeof(*st), fp) == sizeof(*st) &&
+                      st->magic == BS_DISPLAY_STATE_MAGIC &&
+                      st->version == BS_DISPLAY_STATE_VER &&
+                      st->display_w >= 320u && st->display_h >= 240u);
             fclose(fp);
+            if (ok) return;
         }
     }
+    populate_fallback_modes(st);
+}
 
-    if (!loaded) {
-        populate_fallback_modes(&st);
-    }
+UINT bs_drv_update_display_devices(const struct gdi_device_manager *device_manager, void *param) {
+    if (!device_manager) return STATUS_INVALID_PARAMETER;
+
+    bs_display_state_file_t st;
+    drv_load_display_state(&st);
 
     /* Apply active virtual Internal Display Surface mode (set via ChangeDisplaySettingsEx)
      * so games switch internal resolution freely without changing the macOS desktop. */
