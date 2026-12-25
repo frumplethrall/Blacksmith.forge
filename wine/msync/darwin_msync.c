@@ -1082,6 +1082,47 @@ static int wait_any_multi(darwin_msync_t *ctx, uint32_t caller_tid,
     return final_rc;
 }
 
+static int wait_all_attach_one(darwin_msync_shm_t *shm, uint32_t sid, uint32_t gen,
+                               uint32_t pgen, uint32_t tid, uint32_t w, uint32_t nd) {
+    darwin_msync_slot_t *s = &shm->slots[sid];
+    int attached = 0;
+    mlock_acquire(&s->lock);
+    if (s->type != DMSYNC_TYPE_NONE && s->gen == gen &&
+        !slot_is_signaled_locked(s, tid, pgen)) {
+        attach_node_locked(shm, s, sid, w, nd);
+        attached = 1;
+    }
+    mlock_release(&s->lock);
+    return attached;
+}
+
+static int wait_all_park_multi(darwin_msync_t *ctx, uint32_t tid, uint32_t blk_slot,
+                               uint32_t blk_gen, uint32_t blk_pgen, uint32_t alert_slot,
+                               uint32_t alert_gen, uint32_t alert_pgen, uint64_t deadline,
+                               int has_deadline, uint32_t *efaults) {
+    darwin_msync_shm_t *shm = ctx->shm;
+    uint32_t w = alloc_waiter_block(shm);
+    if (w == 0u) return DMSYNC_FULL;
+    atomic_store_explicit(&shm->waiters[w].woke, 0u, memory_order_release);
+    uint32_t n1 = alloc_node(shm), n2 = alert_slot ? alloc_node(shm) : 0u;
+    if (!n1 || (alert_slot && !n2)) {
+        if (n1) free_node(shm, n1);
+        if (n2) free_node(shm, n2);
+        free_waiter_block(shm, w);
+        return DMSYNC_FULL;
+    }
+    int reg1 = wait_all_attach_one(shm, blk_slot, blk_gen, blk_pgen, tid, w, n1);
+    int reg2 = (reg1 && alert_slot) ? wait_all_attach_one(shm, alert_slot, alert_gen, alert_pgen, tid, w, n2) : 0;
+    int src = DMSYNC_OK;
+    if (reg1 && (!alert_slot || reg2) &&
+        atomic_load_explicit(&shm->waiters[w].woke, memory_order_acquire) == 0u)
+        src = sleep_on_word(&shm->waiters[w].woke, 0u, deadline, has_deadline, efaults);
+    if (reg2) unlink_node_from_slot(shm, alert_slot, n2); else if (n2) free_node(shm, n2);
+    if (reg1) unlink_node_from_slot(shm, blk_slot, n1); else free_node(shm, n1);
+    free_waiter_block(shm, w);
+    return src;
+}
+
 /* Atomic, deadlock-free WaitAll (locks all unique slots in strictly ascending slot-index order!). */
 static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
                            uint32_t count, const uint32_t *slots, uint32_t alert_slot,
@@ -1193,60 +1234,13 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
             return DMSYNC_TIMEOUT;
         }
 
-        /* Wait on the blocking slot (+ alert_slot if alertable) strictly via multi-waiter nodes
-         * so single-target wake_any on S1 never strands sibling WaitSingle consumers. */
         uint32_t blk_slot = sorted[blocker];
-        darwin_msync_slot_t *bs = &shm->slots[blk_slot];
-        {
-            for (uint32_t i = count; i > 0u; i--) mlock_release(&shm->slots[sorted[i - 1u]].lock);
-            uint32_t w = alloc_waiter_block(shm);
-            if (w == 0u) return DMSYNC_FULL;
-            atomic_store_explicit(&shm->waiters[w].woke, 0u, memory_order_release);
-            uint32_t n1 = alloc_node(shm), n2 = alert_slot ? alloc_node(shm) : 0u;
-            if (!n1 || (alert_slot && !n2)) {
-                if (n1) free_node(shm, n1);
-                if (n2) free_node(shm, n2);
-                free_waiter_block(shm, w);
-                return DMSYNC_FULL;
-            }
-            int skip_sleep = 0;
-            int reg1 = 0, reg2 = 0;
-            mlock_acquire(&bs->lock);
-            if (bs->type == DMSYNC_TYPE_NONE || bs->gen != start_gen[blocker] ||
-                slot_is_signaled_locked(bs, caller_tid, start_pgen[blocker])) {
-                skip_sleep = 1;
-            } else {
-                attach_node_locked(shm, bs, blk_slot, w, n1);
-                reg1 = 1;
-            }
-            mlock_release(&bs->lock);
-
-            if (!skip_sleep && alert_slot) {
-                darwin_msync_slot_t *as = &shm->slots[alert_slot];
-                mlock_acquire(&as->lock);
-                if (as->type == DMSYNC_TYPE_NONE || as->gen != alert_gen ||
-                    slot_is_signaled_locked(as, caller_tid, alert_pgen)) {
-                    skip_sleep = 1;
-                } else {
-                    attach_node_locked(shm, as, alert_slot, w, n2);
-                    reg2 = 1;
-                }
-                mlock_release(&as->lock);
-            }
-
-            int src = DMSYNC_OK;
-            if (!skip_sleep && atomic_load_explicit(&shm->waiters[w].woke, memory_order_acquire) == 0u) {
-                src = sleep_on_word(&shm->waiters[w].woke, 0u, deadline, has_deadline, &efaults);
-            }
-
-            if (reg2) unlink_node_from_slot(shm, alert_slot, n2);
-            else if (n2) free_node(shm, n2);
-            if (reg1) unlink_node_from_slot(shm, blk_slot, n1);
-            else      free_node(shm, n1);
-            free_waiter_block(shm, w);
-            if (src == DMSYNC_ERR_IO) return DMSYNC_ERR_IO;
-            atomic_fetch_add_explicit(&ctx->spurious_wakes, 1ull, memory_order_relaxed);
-        }
+        for (uint32_t i = count; i > 0u; i--) mlock_release(&shm->slots[sorted[i - 1u]].lock);
+        int prc = wait_all_park_multi(ctx, caller_tid, blk_slot, start_gen[blocker],
+                                      start_pgen[blocker], alert_slot, alert_gen, alert_pgen,
+                                      deadline, has_deadline, &efaults);
+        if (prc == DMSYNC_FULL || prc == DMSYNC_ERR_IO) return prc;
+        atomic_fetch_add_explicit(&ctx->spurious_wakes, 1ull, memory_order_relaxed);
     }
 }
 
