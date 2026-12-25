@@ -12,7 +12,8 @@
 int main(int argc, char **argv) {
     if (argc < 2 || !argv[1][0]) return 1;
     char disp_path[528];
-    snprintf(disp_path, sizeof(disp_path), "%s.display", argv[1]);
+    int n = snprintf(disp_path, sizeof(disp_path), "%s.display", argv[1]);
+    if (n < 0 || (size_t)n >= sizeof(disp_path)) return 1;
 
     uint32_t w = 1920u, h = 1080u, hz = 60u;
     bs_window_query_main_display(&w, &h, &hz);

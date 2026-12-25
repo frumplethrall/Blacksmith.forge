@@ -1,6 +1,6 @@
 /*
  * Blacksmith/shopkeep/ingress/src/bs_shopkeep_gdi_window.c
- * Sealed pure-C11 host binding Forge "gdi.v1" surfaces to native macOS
+ * Sealed pure-C23 host binding Forge "gdi.v1" surfaces to native macOS
  * bs_surface_window_t desktop windows and routing native window/input events
  * straight into Forge's event bus (bs_forge_dispatch_event -> "display.v1").
  *
@@ -14,8 +14,6 @@
 #include "bs_window.h"
 
 #include "bs_bellows_lock.h"
-#include <stdlib.h>
-#include <string.h>
 
 typedef struct bs_gdi_win_entry {
     bs_gdi_window_host_t *host;         /* Immutable for lifetime of host */
@@ -37,11 +35,13 @@ struct bs_gdi_window_host {
     p_gdi_service_v1_t     *gdi;
     bs_surface_app_loop_t  *app_loop;
     uint32_t                 windowed;
+    uint32_t                 destroying;
     uint32_t                 visible_win_count;
     uint32_t                 active_hwnd;
     uint32_t                 active_w;
     uint32_t                 active_h;
     uint32_t                 vk_hwnd_count;
+    uint32_t                 vk_hwnd_next;
     uint32_t                 vk_hwnds[P_GDI_MAX_SURFACES];
     bs_lock_t                lock;
     bs_waitword_t            win_ww;
@@ -120,7 +120,7 @@ static bs_gdi_win_entry_t *alloc_entry_locked(bs_gdi_window_host_t *host) {
 }
 
 static void gdi_host_ensure_active_target(bs_gdi_window_host_t *host, uint32_t hwnd,
-                                          uint32_t width, uint32_t height) {
+                                          uint32_t width, uint32_t height, int emit_resize) {
     if (!host || !host->disp || hwnd == 0u) return;
     int need_surface = 0;
     int need_dims    = 0;
@@ -146,7 +146,7 @@ static void gdi_host_ensure_active_target(bs_gdi_window_host_t *host, uint32_t h
     if (need_dims && host->disp->on_swapchain) {
         host->disp->on_swapchain(host->disp->ctx, width, height);
     }
-    if (need_dims && host->forge) {
+    if (emit_resize && need_dims && host->forge) {
         bs_window_event_t rev = { BS_WINDOW_EVENT_RESIZE, width, height, 0u };
         (void)bs_forge_dispatch_event(host->forge, BS_FORGE_EVENT_WINDOW, &rev, (uint32_t)sizeof(rev));
     }
@@ -180,7 +180,7 @@ static void gdi_host_on_window_event(void *user_ctx, const bs_surface_window_eve
         default: return;
     }
 
-    gdi_host_ensure_active_target(host, hwnd, w, h);
+    gdi_host_ensure_active_target(host, hwnd, w, h, (win_type != BS_WINDOW_EVENT_RESIZE) ? 1 : 0);
 
     bs_window_event_t fev;
     fev.event_type = win_type;
@@ -217,7 +217,7 @@ static void gdi_host_on_input_event(void *user_ctx, const bs_surface_input_event
         default: return;
     }
 
-    gdi_host_ensure_active_target(host, hwnd, w, h);
+    gdi_host_ensure_active_target(host, hwnd, w, h, 1);
 
     bs_input_event_t fev;
     fev.event_type = in_type;
@@ -302,17 +302,24 @@ void bs_gdi_window_host_destroy(bs_gdi_window_host_t *host) {
     bs_surface_window_t *to_destroy[P_GDI_MAX_SURFACES];
     uint32_t n = 0u;
     bs_lock_lock(&host->lock);
-    for (uint32_t i = 0u; i < P_GDI_MAX_SURFACES; i++) {
-        bs_gdi_win_entry_t *e = &host->entries[i];
-        if (!e->in_use) continue;
-        e->closing = 1u;
-        (void)gdi_host_dec_visible_locked(host, e);
-        if (e->win) {
-            to_destroy[n++] = e->win;
-            e->win = NULL;
+    host->destroying = 1u;
+    host->windowed   = 0u;
+    int progress;
+    do {
+        progress = 0;
+        for (uint32_t i = 0u; i < P_GDI_MAX_SURFACES; i++) {
+            bs_gdi_win_entry_t *e = &host->entries[i];
+            if (!e->in_use || e->closing) continue;
+            e->closing = 1u;
+            progress   = 1;
+            (void)gdi_host_dec_visible_locked(host, e);
+            if (e->win && n < P_GDI_MAX_SURFACES) {
+                to_destroy[n++] = e->win;
+                e->win = NULL;
+            }
+            gdi_host_wait_win_ops_locked(host, e);
         }
-        gdi_host_wait_win_ops_locked(host, e);
-    }
+    } while (progress);
     bs_lock_unlock(&host->lock);
 
     for (uint32_t i = 0u; i < n; i++) {
@@ -336,11 +343,21 @@ void bs_gdi_window_host_destroy(bs_gdi_window_host_t *host) {
 int bs_gdi_window_host_create_surface(bs_gdi_window_host_t *host, bs_ingress_gdi_create_t *arg) {
     if (!host || !arg || arg->width == 0u || arg->height == 0u) return BS_INGRESS_ERR_INVALID;
 
+    bs_lock_lock(&host->lock);
+    uint32_t dead = host->destroying;
+    bs_lock_unlock(&host->lock);
+    if (dead) return BS_INGRESS_ERR_INVALID;
+
     uint32_t sid = 0u;
     int grc = host->gdi->surface_create(host->gdi->ctx, arg->hwnd, arg->width, arg->height, &sid);
     if (grc != P_GDI_OK || sid == 0u) return map_gdi_rc(grc);
 
     bs_lock_lock(&host->lock);
+    if (host->destroying) {
+        bs_lock_unlock(&host->lock);
+        host->gdi->surface_destroy(host->gdi->ctx, sid);
+        return BS_INGRESS_ERR_INVALID;
+    }
     bs_gdi_win_entry_t *e = alloc_entry_locked(host);
     if (!e) {
         bs_lock_unlock(&host->lock);
@@ -386,7 +403,7 @@ int bs_gdi_window_host_create_surface(bs_gdi_window_host_t *host, bs_ingress_gdi
         bs_surface_app_loop_t *loop = NULL;
         bs_lock_lock(&host->lock);
         if (!e->in_use || e->closing || e->surface_id != sid ||
-            !host->windowed || is_vk_hwnd_locked(host, arg->hwnd)) {
+            host->destroying || !host->windowed || is_vk_hwnd_locked(host, arg->hwnd)) {
             destroy_late = 1;
         } else {
             e->win = win;
@@ -410,7 +427,8 @@ int bs_gdi_window_host_create_surface(bs_gdi_window_host_t *host, bs_ingress_gdi
 }
 
 int bs_gdi_window_host_resize_surface(bs_gdi_window_host_t *host, const bs_ingress_gdi_resize_t *arg) {
-    if (!host || !arg || arg->surface_id == 0u || arg->width == 0u || arg->height == 0u) {
+    if (!host || !host->gdi || !host->gdi->surface_resize ||
+        !arg || arg->surface_id == 0u || arg->width == 0u || arg->height == 0u) {
         return BS_INGRESS_ERR_INVALID;
     }
     int grc = host->gdi->surface_resize(host->gdi->ctx, arg->surface_id, arg->width, arg->height);
@@ -427,7 +445,8 @@ int bs_gdi_window_host_resize_surface(bs_gdi_window_host_t *host, const bs_ingre
 }
 
 int bs_gdi_window_host_flush_surface(bs_gdi_window_host_t *host, const bs_ingress_gdi_flush_t *arg) {
-    if (!host || !arg || arg->surface_id == 0u || !arg->pixels_ptr || arg->byte_len == 0u) {
+    if (!host || !host->gdi || !host->gdi->surface_flush ||
+        !arg || arg->surface_id == 0u || !arg->pixels_ptr || arg->byte_len == 0u) {
         return BS_INGRESS_ERR_INVALID;
     }
     p_gdi_flush_desc_t desc;
@@ -447,7 +466,8 @@ int bs_gdi_window_host_flush_surface(bs_gdi_window_host_t *host, const bs_ingres
 }
 
 int bs_gdi_window_host_blit_surface(bs_gdi_window_host_t *host, const bs_ingress_gdi_blit_t *arg) {
-    if (!host || !arg || arg->dst_surface_id == 0u || arg->src_surface_id == 0u) {
+    if (!host || !host->gdi || !host->gdi->surface_blit ||
+        !arg || arg->dst_surface_id == 0u || arg->src_surface_id == 0u) {
         return BS_INGRESS_ERR_INVALID;
     }
     p_gdi_blit_desc_t desc;
@@ -504,12 +524,16 @@ int bs_gdi_window_host_set_frame(bs_gdi_window_host_t *host, const bs_ingress_gd
     int found        = 0;
     int ensure_loop  = 0;
     int cancel_loop  = 0;
+    int vis_delta    = 0;
+    uint32_t prev_w  = 0u, prev_h = 0u;
     uint32_t want_vis = arg->visible ? 1u : 0u;
     bs_lock_lock(&host->lock);
     loop = host->app_loop;
     bs_gdi_win_entry_t *e = find_entry_locked(host, arg->surface_id);
     if (e) {
-        found = 1;
+        found  = 1;
+        prev_w = e->width;
+        prev_h = e->height;
         if (e->win) {
             __atomic_fetch_add(&e->win_ops, 1u, __ATOMIC_ACQ_REL);
             held = e;
@@ -517,8 +541,10 @@ int bs_gdi_window_host_set_frame(bs_gdi_window_host_t *host, const bs_ingress_gd
             if (want_vis && !e->visible) {
                 e->visible = 1u;
                 host->visible_win_count++;
+                vis_delta   = 1;
                 ensure_loop = 1;
             } else if (!want_vis && e->visible) {
+                vis_delta = -1;
                 if (gdi_host_dec_visible_locked(host, e) == 0u) cancel_loop = 1;
             } else if (want_vis) {
                 ensure_loop = 1;
@@ -532,13 +558,25 @@ int bs_gdi_window_host_set_frame(bs_gdi_window_host_t *host, const bs_ingress_gd
     bs_lock_unlock(&host->lock);
     if (!found) return BS_INGRESS_ERR_INVALID;
     if (!win) return BS_INGRESS_OK;
-    if (cancel_loop && loop) {
-        bs_surface_app_loop_cancel_pending(loop);
-    }
     int rc = (bs_surface_window_set_frame(win, arg->x, arg->y, arg->width, arg->height,
                                           arg->visible) == BS_SURFACE_WIN_OK)
         ? BS_INGRESS_OK : BS_INGRESS_ERR_FAILED;
-    if (rc == BS_INGRESS_OK && ensure_loop && loop) {
+    if (rc != BS_INGRESS_OK) {
+        bs_lock_lock(&host->lock);
+        if (held->in_use && !held->closing && held->surface_id == arg->surface_id) {
+            if (vis_delta > 0 && held->visible) {
+                (void)gdi_host_dec_visible_locked(host, held);
+            } else if (vis_delta < 0 && !held->visible) {
+                held->visible = 1u;
+                host->visible_win_count++;
+            }
+            held->width  = prev_w;
+            held->height = prev_h;
+        }
+        bs_lock_unlock(&host->lock);
+    } else if (cancel_loop && loop) {
+        bs_surface_app_loop_cancel_pending(loop);
+    } else if (ensure_loop && loop) {
         bs_surface_app_loop_ensure(loop);
     }
     gdi_host_release_win(host, held);
@@ -556,11 +594,12 @@ int bs_gdi_window_host_destroy_surface(bs_gdi_window_host_t *host, const bs_ingr
     loop = host->app_loop;
     bs_gdi_win_entry_t *e = find_entry_locked(host, arg->surface_id);
     if (e) {
+        uint32_t closing_hwnd = e->hwnd;
         e->closing = 1u; /* Keep in_use=1 until bs_surface_window_destroy finishes draining */
         if (e->visible && gdi_host_dec_visible_locked(host, e) == 0u) {
             cancel_loop = 1;
         }
-        if (host->active_hwnd == e->hwnd) {
+        if (host->active_hwnd == closing_hwnd) {
             host->active_hwnd = 0u;
             host->active_w    = 0u;
             host->active_h    = 0u;
@@ -587,7 +626,9 @@ int bs_gdi_window_host_destroy_surface(bs_gdi_window_host_t *host, const bs_ingr
 }
 
 int bs_gdi_window_host_get_info(bs_gdi_window_host_t *host, bs_ingress_gdi_info_t *arg) {
-    if (!host || !arg || arg->surface_id == 0u) return BS_INGRESS_ERR_INVALID;
+    if (!host || !host->gdi || !host->gdi->surface_get_info || !arg || arg->surface_id == 0u) {
+        return BS_INGRESS_ERR_INVALID;
+    }
     p_gdi_surface_info_t info;
     (void)bs_mem_zero(host->mem, &info, sizeof(info));
     int grc = host->gdi->surface_get_info(host->gdi->ctx, arg->surface_id, &info);
@@ -610,27 +651,37 @@ void bs_gdi_window_host_claim_vk_hwnd(bs_gdi_window_host_t *host, uint32_t hwnd)
 
     bs_lock_lock(&host->lock);
     loop = host->app_loop;
-    if (!is_vk_hwnd_locked(host, hwnd) && host->vk_hwnd_count < P_GDI_MAX_SURFACES) {
-        host->vk_hwnds[host->vk_hwnd_count++] = hwnd;
+    if (!is_vk_hwnd_locked(host, hwnd)) {
+        if (host->vk_hwnd_count < P_GDI_MAX_SURFACES) {
+            host->vk_hwnds[host->vk_hwnd_count++] = hwnd;
+        } else {
+            host->vk_hwnds[host->vk_hwnd_next] = hwnd;
+            host->vk_hwnd_next = (host->vk_hwnd_next + 1u) % P_GDI_MAX_SURFACES;
+        }
     }
     if (host->active_hwnd == hwnd) {
         host->active_hwnd = 0u;
         host->active_w    = 0u;
         host->active_h    = 0u;
     }
-    for (uint32_t i = 0u; i < P_GDI_MAX_SURFACES; i++) {
-        bs_gdi_win_entry_t *e = &host->entries[i];
-        if (e->in_use && !e->closing && e->hwnd == hwnd && e->win) {
-            if (e->visible && gdi_host_dec_visible_locked(host, e) == 0u) {
-                cancel_loop = 1;
+    int progress;
+    do {
+        progress = 0;
+        for (uint32_t i = 0u; i < P_GDI_MAX_SURFACES; i++) {
+            bs_gdi_win_entry_t *e = &host->entries[i];
+            if (e->in_use && !e->closing && e->hwnd == hwnd && e->win) {
+                progress = 1;
+                if (e->visible && gdi_host_dec_visible_locked(host, e) == 0u) {
+                    cancel_loop = 1;
+                }
+                if (n < P_GDI_MAX_SURFACES) to_destroy[n++] = e->win;
+                e->win          = NULL;
+                e->win_draining = 1u;
+                gdi_host_wait_win_ops_locked(host, e);
+                e->win_draining = 0u;
             }
-            to_destroy[n++] = e->win;
-            e->win          = NULL;
-            e->win_draining = 1u;
-            gdi_host_wait_win_ops_locked(host, e);
-            e->win_draining = 0u;
         }
-    }
+    } while (progress);
     bs_lock_unlock(&host->lock);
 
     if (cancel_loop && loop) {
@@ -646,6 +697,10 @@ int bs_gdi_window_host_set_windowed(bs_gdi_window_host_t *host, uint32_t windowe
     uint32_t want = windowed ? 1u : 0u;
     if (want) {
         bs_lock_lock(&host->lock);
+        if (host->destroying) {
+            bs_lock_unlock(&host->lock);
+            return BS_INGRESS_ERR_INVALID;
+        }
         if (host->app_loop) {
             host->windowed = 1u;
             bs_lock_unlock(&host->lock);
@@ -657,6 +712,11 @@ int bs_gdi_window_host_set_windowed(bs_gdi_window_host_t *host, uint32_t windowe
         if (!created) return BS_INGRESS_ERR_NOMEM;
 
         bs_lock_lock(&host->lock);
+        if (host->destroying) {
+            bs_lock_unlock(&host->lock);
+            bs_surface_app_loop_destroy(created);
+            return BS_INGRESS_ERR_INVALID;
+        }
         if (!host->app_loop) {
             host->app_loop = created;
             created        = NULL;
@@ -672,28 +732,29 @@ int bs_gdi_window_host_set_windowed(bs_gdi_window_host_t *host, uint32_t windowe
     uint32_t n = 0u;
 
     bs_lock_lock(&host->lock);
-    host->windowed = want;
+    host->windowed = 0u;
     loop           = host->app_loop;
-    if (!want) {
-        for (uint32_t i = 0u; i < P_GDI_MAX_SURFACES; i++) {
+    int progress;
+    do {
+        progress = 0;
+        for (uint32_t i = 0u; i < P_GDI_MAX_SURFACES && host->windowed == 0u; i++) {
             bs_gdi_win_entry_t *e = &host->entries[i];
             if (e->in_use && !e->closing && e->win) {
+                progress = 1;
                 (void)gdi_host_dec_visible_locked(host, e);
-                to_destroy[n++] = e->win;
+                if (n < P_GDI_MAX_SURFACES) to_destroy[n++] = e->win;
                 e->win          = NULL;
                 e->win_draining = 1u;
                 gdi_host_wait_win_ops_locked(host, e);
                 e->win_draining = 0u;
             }
         }
-    }
+    } while (progress && host->windowed == 0u);
     bs_lock_unlock(&host->lock);
 
-    if (!want) {
-        if (loop) bs_surface_app_loop_cancel_pending(loop);
-        for (uint32_t i = 0u; i < n; i++) {
-            bs_surface_window_destroy(to_destroy[i]);
-        }
+    if (loop) bs_surface_app_loop_cancel_pending(loop);
+    for (uint32_t i = 0u; i < n; i++) {
+        bs_surface_window_destroy(to_destroy[i]);
     }
     return BS_INGRESS_OK;
 }

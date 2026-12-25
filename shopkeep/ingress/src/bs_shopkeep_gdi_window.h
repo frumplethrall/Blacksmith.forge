@@ -1,6 +1,6 @@
 /*
  * Blacksmith/shopkeep/ingress/src/bs_shopkeep_gdi_window.h
- * Private sealed pure-C11 host encapsulating the mapping between Forge "gdi.v1"
+ * Private sealed pure-C23 host encapsulating the mapping between Forge "gdi.v1"
  * surfaces and native macOS bs_surface_window_t desktop windows.
  *
  * ZERO Metal, Objective-C, AppKit, Win32, Vulkan, Direct3D, or Wine headers;

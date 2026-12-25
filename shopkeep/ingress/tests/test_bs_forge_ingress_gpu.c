@@ -374,6 +374,83 @@ static int run_t0c_patron_guest_rpc(const bs_ingress_create_info_t *ci, const ch
     return err;
 }
 
+#include <time.h>
+
+typedef struct t0d_wake_probe {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             entered;
+    int             cleared;
+    int             observed_uaf;
+} t0d_wake_probe_t;
+
+static void t0d_slow_wake_cb(void *user_ctx) {
+    t0d_wake_probe_t *p = (t0d_wake_probe_t *)user_ctx;
+    pthread_mutex_lock(&p->mu);
+    p->entered = 1;
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    struct timespec ts = { 0, 30000000L };
+    nanosleep(&ts, NULL);
+    if (__atomic_load_n(&p->cleared, __ATOMIC_ACQUIRE) != 0) {
+        __atomic_store_n(&p->observed_uaf, 1, __ATOMIC_RELEASE);
+    }
+}
+
+typedef struct t0d_clear_arg {
+    bs_ingress_rt_t  *rt;
+    t0d_wake_probe_t *probe;
+} t0d_clear_arg_t;
+
+static void *t0d_clear_worker(void *arg) {
+    t0d_clear_arg_t *ca = (t0d_clear_arg_t *)arg;
+    pthread_mutex_lock(&ca->probe->mu);
+    while (!ca->probe->entered) pthread_cond_wait(&ca->probe->cv, &ca->probe->mu);
+    pthread_mutex_unlock(&ca->probe->mu);
+    bs_ingress_rt_set_cmd_wake_cb(ca->rt, NULL, NULL);
+    __atomic_store_n(&ca->probe->cleared, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int run_t0d_cmd_wake_cb_fence(const bs_ingress_create_info_t *ci) {
+    const char *saved_dir = getenv("BLACKSMITH_PATRONS_DIR");
+    char saved_copy[512];
+    saved_copy[0] = '\0';
+    if (saved_dir && saved_dir[0]) snprintf(saved_copy, sizeof(saved_copy), "%s", saved_dir);
+    unsetenv("BLACKSMITH_PATRONS_DIR");
+
+    int err = 0;
+    bs_ingress_rt_t *rt = bs_ingress_rt_create(ci);
+    if (!rt) {
+        err++;
+    } else {
+        t0d_wake_probe_t probe = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 };
+        bs_ingress_rt_set_cmd_wake_cb(rt, t0d_slow_wake_cb, &probe);
+        t0d_clear_arg_t carg = { rt, &probe };
+        pthread_t th;
+        int rc_th = pthread_create(&th, NULL, t0d_clear_worker, &carg);
+        bs_ingress_disp_input_t inp;
+        bs_mem_zero(NULL, &inp, sizeof(inp));
+        inp.event_type = BS_INPUT_EVENT_KEYDOWN;
+        inp.code       = 0x00u;
+        int rc_in = bs_ingress_dispatch(rt, BS_INGRESS_OP_DISP_INJECT_INPUT, &inp);
+        if (rc_th == 0) pthread_join(th, NULL);
+        pthread_mutex_destroy(&probe.mu);
+        pthread_cond_destroy(&probe.cv);
+        bs_ingress_rt_destroy(rt);
+        if (rc_th != 0 || rc_in != BS_INGRESS_OK || probe.entered != 1 || probe.observed_uaf != 0) {
+            fprintf(stderr, "[FAIL] T0D_CMD_WAKE_CB_FENCE: th=%d in=%d entered=%d uaf=%d\n",
+                    rc_th, rc_in, probe.entered, probe.observed_uaf);
+            err++;
+        } else {
+            printf("[PASS] T0D_CMD_WAKE_CB_FENCE: set_cmd_wake_cb(NULL) fenced active callback before return\n");
+        }
+    }
+    if (saved_copy[0]) setenv("BLACKSMITH_PATRONS_DIR", saved_copy, 1);
+    else unsetenv("BLACKSMITH_PATRONS_DIR");
+    return err;
+}
+
 int main(int argc, char **argv) {
     int fails = 0;
     int zero_patron = 0;
@@ -481,6 +558,7 @@ int main(int argc, char **argv) {
         }
     }
     fails += run_t0c_patron_guest_rpc(&ci, rpc_patrons_dir);
+    fails += run_t0d_cmd_wake_cb_fence(&ci);
     if (zero_patron) {
         printf("BS_SUBSYS_INGRESS_GPU_SUMMARY: fails=%d (mode=zero-patron)\n", fails);
         return (fails == 0) ? 0 : 1;

@@ -71,7 +71,12 @@ struct bs_ingress_rt {
     /* Per-instance Win32 display command queue (replaces legacy Ring B) */
     bs_lock_t                          cmd_lock;
     bs_waitword_t                      cmd_ww;
+    bs_waitword_t                      wake_cb_ww;
+    uint32_t                           wake_cb_inflight;
     uint64_t                           cmd_event_seq;
+    uint64_t                           cmd_ring_drops;
+    uint32_t                           ring_drop_logged;
+    uint32_t                           gdi_windowed;
     uint64_t                           last_present_ns;
     uint64_t                           abs_move_last_wake_ns;
     int                                abs_move_sent_this_frame;
@@ -113,14 +118,25 @@ static int ingress_missing_cap(bs_ingress_rt_t *rt, uint32_t bit,
     return BS_INGRESS_ERR_MISSING_CAP;
 }
 
+static int ingress_wake_cb_idle_pred(void *p) {
+    const bs_ingress_rt_t *rt = (const bs_ingress_rt_t *)p;
+    return (__atomic_load_n(&rt->wake_cb_inflight, __ATOMIC_ACQUIRE) == 0u) ? 1 : 0;
+}
+
 static void ingress_cmd_signal_event(bs_ingress_rt_t *rt) {
     __atomic_fetch_add(&rt->cmd_event_seq, 1ull, __ATOMIC_RELEASE);
     bs_waitword_wake_all(&rt->cmd_ww);
     bs_lock_lock(&rt->cmd_lock);
     bs_ingress_cmd_wake_cb_t cb  = rt->cmd_wake_cb;
     void                    *ctx = rt->cmd_wake_ctx;
+    if (cb) __atomic_fetch_add(&rt->wake_cb_inflight, 1u, __ATOMIC_ACQ_REL);
     bs_lock_unlock(&rt->cmd_lock);
-    if (cb) cb(ctx);
+    if (cb) {
+        cb(ctx);
+        if (__atomic_sub_fetch(&rt->wake_cb_inflight, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            bs_waitword_wake_all(&rt->wake_cb_ww);
+        }
+    }
 }
 
 static int ingress_is_presenting_locked(const bs_ingress_rt_t *rt, uint64_t now_ns) {
@@ -181,13 +197,24 @@ static void ingress_on_post_event(void *user_ctx, uint32_t event_kind,
 static void ingress_disp_cmd_sink(void *sink_ctx, const bs_display_cmd_t *cmd) {
     bs_ingress_rt_t *rt = (bs_ingress_rt_t *)sink_ctx;
     if (!rt || !cmd || __atomic_load_n(&rt->cmd_stop, __ATOMIC_ACQUIRE) != 0) return;
+    int dropped = 0;
     bs_lock_lock(&rt->cmd_lock);
     if (rt->cmd_count < BS_INGRESS_CMD_RING_CAP) {
         rt->cmd_ring[rt->cmd_tail] = *cmd;
         rt->cmd_tail = (rt->cmd_tail + 1u) % BS_INGRESS_CMD_RING_CAP;
         rt->cmd_count++;
+    } else {
+        dropped = 1;
     }
     bs_lock_unlock(&rt->cmd_lock);
+    if (dropped) {
+        uint64_t total = __atomic_add_fetch(&rt->cmd_ring_drops, 1ull, __ATOMIC_RELAXED);
+        if (rt->nibbler && __atomic_exchange_n(&rt->ring_drop_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+            bs_nibbler_fault(rt->nibbler, "shopkeep.ingress", BS_NIB_LEVEL_WARN,
+                             "cmd_ring_overflow", __func__, (uint32_t)BS_INGRESS_CMD_RING_CAP,
+                             (uint32_t)total, BS_NIB_FMT_U32, "cmd_op", cmd->op);
+        }
+    }
     ingress_cmd_signal_event(rt);
 }
 
@@ -219,7 +246,9 @@ bs_ingress_rt_t *bs_ingress_rt_create(const bs_ingress_create_info_t *info) {
     rt->host_mem          = host_mem;
     rt->cmd_lock          = (bs_lock_t)BS_LOCK_INIT;
     rt->cmd_ww            = (bs_waitword_t)BS_WAITWORD_INIT;
+    rt->wake_cb_ww        = (bs_waitword_t)BS_WAITWORD_INIT;
     rt->patron_ch_lock    = (bs_lock_t)BS_LOCK_INIT;
+    rt->gdi_windowed      = (cfg.windowed == BS_INGRESS_WINDOW_GDI_ONLY) ? 1u : 0u;
     rt->last_sdl_relative = BS_DISPLAY_SDL_REL_UNKNOWN;
 
     bs_host_create_info_t hci;
@@ -291,8 +320,10 @@ int bs_ingress_rt_upgrade(bs_ingress_rt_t *rt, const bs_ingress_create_info_t *i
     }
 
     if (info->windowed == BS_INGRESS_WINDOW_FULL) {
+        uint32_t prev_gdi_win = __atomic_load_n(&rt->gdi_windowed, __ATOMIC_ACQUIRE);
         if (rt->gdi_host) {
             (void)bs_gdi_window_host_set_windowed(rt->gdi_host, 0u);
+            __atomic_store_n(&rt->gdi_windowed, 0u, __ATOMIC_RELEASE);
         }
         bs_host_create_info_t hci;
         (void)bs_mem_zero(rt->host_mem, &hci, sizeof(hci));
@@ -310,6 +341,10 @@ int bs_ingress_rt_upgrade(bs_ingress_rt_t *rt, const bs_ingress_create_info_t *i
         hci.renderer_tag                   = NULL;
         hci.display_state_path             = info->display_state_path;
         if (bs_host_enable_window(rt->host, &hci) != BS_FORGE_OK) {
+            if (prev_gdi_win && rt->gdi_host &&
+                bs_gdi_window_host_set_windowed(rt->gdi_host, 1u) == BS_INGRESS_OK) {
+                __atomic_store_n(&rt->gdi_windowed, 1u, __ATOMIC_RELEASE);
+            }
             return BS_INGRESS_ERR_FAILED;
         }
     } else if (info->windowed == BS_INGRESS_WINDOW_GDI_ONLY) {
@@ -318,6 +353,7 @@ int bs_ingress_rt_upgrade(bs_ingress_rt_t *rt, const bs_ingress_create_info_t *i
         if (!has_full_win && rt->gdi_host) {
             int grc = bs_gdi_window_host_set_windowed(rt->gdi_host, 1u);
             if (grc != BS_INGRESS_OK) return grc;
+            __atomic_store_n(&rt->gdi_windowed, 1u, __ATOMIC_RELEASE);
         }
     }
 
@@ -351,9 +387,13 @@ int bs_ingress_rt_upgrade(bs_ingress_rt_t *rt, const bs_ingress_create_info_t *i
 void bs_ingress_rt_set_cmd_wake_cb(bs_ingress_rt_t *rt, bs_ingress_cmd_wake_cb_t cb, void *user_ctx) {
     if (!rt) return;
     bs_lock_lock(&rt->cmd_lock);
+    int had_prev     = (rt->cmd_wake_cb != NULL) ? 1 : 0;
     rt->cmd_wake_cb  = cb;
     rt->cmd_wake_ctx = cb ? user_ctx : NULL;
     bs_lock_unlock(&rt->cmd_lock);
+    if (had_prev) {
+        (void)bs_waitword_wait(&rt->wake_cb_ww, ingress_wake_cb_idle_pred, rt, BS_FUTEX_INFINITE);
+    }
 }
 
 static void ingress_fence_callbacks(bs_ingress_rt_t *rt, uint32_t cb_wait_ms) {
@@ -369,6 +409,7 @@ static void ingress_fence_callbacks(bs_ingress_rt_t *rt, uint32_t cb_wait_ms) {
     if (rt->host) {
         bs_host_fence_callbacks(rt->host, cb_wait_ms);
     }
+    (void)bs_waitword_wait(&rt->wake_cb_ww, ingress_wake_cb_idle_pred, rt, cb_wait_ms);
 }
 
 static void ingress_clear_cached_ptrs(bs_ingress_rt_t *rt) {
@@ -565,10 +606,13 @@ static int ingress_op_disp_present(bs_ingress_rt_t *rt, void *args) {
     if (!rt->disp || !rt->disp->on_present) {
         return ingress_missing_cap(rt, INGRESS_MCAP_DISPLAY, "driver.display", BS_INGRESS_OP_DISP_PRESENT);
     }
-    if (rt->win_svc && rt->win_svc->set_relative_hint && a->sdl_relative != rt->last_sdl_relative) {
-        rt->last_sdl_relative = a->sdl_relative;
-        int hint = (a->sdl_relative == 1u) ? 1 : ((a->sdl_relative == 0u) ? 0 : -1);
-        rt->win_svc->set_relative_hint(rt->win_svc->ctx, hint);
+    if (rt->win_svc && rt->win_svc->set_relative_hint) {
+        uint32_t prev_rel = __atomic_load_n(&rt->last_sdl_relative, __ATOMIC_ACQUIRE);
+        if (a->sdl_relative != prev_rel) {
+            __atomic_store_n(&rt->last_sdl_relative, a->sdl_relative, __ATOMIC_RELEASE);
+            int hint = (a->sdl_relative == 1u) ? 1 : ((a->sdl_relative == 0u) ? 0 : -1);
+            rt->win_svc->set_relative_hint(rt->win_svc->ctx, hint);
+        }
     }
     uint64_t now_ns = bs_forge_now_ns();
     bs_lock_lock(&rt->cmd_lock);
@@ -667,7 +711,7 @@ static int ingress_op_disp_get_cursor_debug(bs_ingress_rt_t *rt, void *args) {
 static int ingress_op_core_wait_idle(bs_ingress_rt_t *rt, void *args) {
     bs_ingress_wait_idle_t *a = (bs_ingress_wait_idle_t *)args;
     uint32_t ms = a ? a->timeout_ms : 5000u;
-    if (rt->sync_svc && rt->sync_svc->vt->wait_idle) {
+    if (rt->sync_svc && rt->sync_svc->vt && rt->sync_svc->vt->wait_idle) {
         (void)rt->sync_svc->vt->wait_idle(rt->sync_svc->sync, ms);
     }
     return BS_INGRESS_OK;
@@ -700,7 +744,9 @@ static int ingress_op_core_set_uma(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_core_done_frame(bs_ingress_rt_t *rt, void *args) {
     bs_ingress_frame_arg_t *a = (bs_ingress_frame_arg_t *)args;
-    if (!a || !rt->sync_svc || !rt->sync_svc->vt->poll_done) return BS_INGRESS_ERR_INVALID;
+    if (!a || !rt->sync_svc || !rt->sync_svc->vt || !rt->sync_svc->vt->poll_done) {
+        return BS_INGRESS_ERR_INVALID;
+    }
     a->frame_n = rt->sync_svc->vt->poll_done(rt->sync_svc->sync);
     return BS_INGRESS_OK;
 }
@@ -756,7 +802,8 @@ static int ingress_op_gdi_get_info(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_postfx_reg_stage(bs_ingress_rt_t *rt, void *args) {
     bs_ingress_postfx_reg_stage_t *a = (bs_ingress_postfx_reg_stage_t *)args;
-    if (!rt->polish_svc || !rt->polish_svc->vt->pfx_register_stage || !a || !a->desc_ptr) {
+    if (!rt->polish_svc || !rt->polish_svc->vt || !rt->polish_svc->vt->pfx_register_stage ||
+        !a || !a->desc_ptr) {
         return BS_INGRESS_ERR_INVALID;
     }
     return rt->polish_svc->vt->pfx_register_stage(
@@ -768,7 +815,7 @@ static int ingress_op_postfx_reg_stage(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_postfx_unreg(bs_ingress_rt_t *rt, void *args) {
     const bs_ingress_handle_arg_t *a = (const bs_ingress_handle_arg_t *)args;
-    if (!rt->polish_svc || !rt->polish_svc->vt->pfx_unregister_stage || !a) {
+    if (!rt->polish_svc || !rt->polish_svc->vt || !rt->polish_svc->vt->pfx_unregister_stage || !a) {
         return BS_INGRESS_ERR_INVALID;
     }
     return rt->polish_svc->vt->pfx_unregister_stage(rt->polish_svc->polish, a->handle) == BS_CORE_OK
@@ -777,7 +824,7 @@ static int ingress_op_postfx_unreg(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_postfx_set_en(bs_ingress_rt_t *rt, void *args) {
     const bs_ingress_postfx_set_en_t *a = (const bs_ingress_postfx_set_en_t *)args;
-    if (!rt->polish_svc || !rt->polish_svc->vt->pfx_set_stage_enabled || !a) {
+    if (!rt->polish_svc || !rt->polish_svc->vt || !rt->polish_svc->vt->pfx_set_stage_enabled || !a) {
         return BS_INGRESS_ERR_INVALID;
     }
     return rt->polish_svc->vt->pfx_set_stage_enabled(
@@ -787,7 +834,8 @@ static int ingress_op_postfx_set_en(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_postfx_upd_params(bs_ingress_rt_t *rt, void *args) {
     const bs_ingress_postfx_upd_params_t *a = (const bs_ingress_postfx_upd_params_t *)args;
-    if (!rt->polish_svc || !rt->polish_svc->vt->pfx_update_stage_params || !a || !a->params_ptr) {
+    if (!rt->polish_svc || !rt->polish_svc->vt || !rt->polish_svc->vt->pfx_update_stage_params ||
+        !a || !a->params_ptr) {
         return BS_INGRESS_ERR_INVALID;
     }
     return rt->polish_svc->vt->pfx_update_stage_params(
@@ -798,7 +846,8 @@ static int ingress_op_postfx_upd_params(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_postfx_upload_lut(bs_ingress_rt_t *rt, void *args) {
     bs_ingress_postfx_upload_lut_t *a = (bs_ingress_postfx_upload_lut_t *)args;
-    if (!rt->polish_svc || !rt->polish_svc->vt->pfx_upload_lut3d || !a || !a->data_ptr) {
+    if (!rt->polish_svc || !rt->polish_svc->vt || !rt->polish_svc->vt->pfx_upload_lut3d ||
+        !a || !a->data_ptr) {
         return BS_INGRESS_ERR_INVALID;
     }
     return rt->polish_svc->vt->pfx_upload_lut3d(
@@ -810,7 +859,7 @@ static int ingress_op_postfx_upload_lut(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_postfx_destroy_lut(bs_ingress_rt_t *rt, void *args) {
     const bs_ingress_postfx_destroy_lut_t *a = (const bs_ingress_postfx_destroy_lut_t *)args;
-    if (!rt->polish_svc || !rt->polish_svc->vt->pfx_destroy_lut3d || !a) {
+    if (!rt->polish_svc || !rt->polish_svc->vt || !rt->polish_svc->vt->pfx_destroy_lut3d || !a) {
         return BS_INGRESS_ERR_INVALID;
     }
     return rt->polish_svc->vt->pfx_destroy_lut3d(
@@ -820,7 +869,7 @@ static int ingress_op_postfx_destroy_lut(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_postfx_reg_custom(bs_ingress_rt_t *rt, void *args) {
     bs_ingress_postfx_reg_custom_t *a = (bs_ingress_postfx_reg_custom_t *)args;
-    if (!rt->polish_svc || !rt->polish_svc->vt->pfx_register_custom_point_op ||
+    if (!rt->polish_svc || !rt->polish_svc->vt || !rt->polish_svc->vt->pfx_register_custom_point_op ||
         !a || !a->func_name_ptr || !a->air_bytes_ptr || a->air_len == 0u) {
         return BS_INGRESS_ERR_INVALID;
     }
@@ -835,7 +884,7 @@ static int ingress_op_postfx_reg_custom(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_postfx_execute(bs_ingress_rt_t *rt, void *args) {
     const bs_ingress_postfx_execute_t *a = (const bs_ingress_postfx_execute_t *)args;
-    if (!rt->frame_svc || !rt->frame_svc->cmd ||
+    if (!rt->frame_svc || !rt->frame_svc->vt || !rt->frame_svc->cmd ||
         !rt->frame_svc->vt->enc_primary || !rt->frame_svc->vt->emit_polish_postfx ||
         !a || !a->ids_ptr || !a->frame_ptr) {
         return BS_INGRESS_ERR_INVALID;
@@ -851,7 +900,8 @@ static int ingress_op_postfx_execute(bs_ingress_rt_t *rt, void *args) {
 
 static int ingress_op_postfx_get_stats(bs_ingress_rt_t *rt, void *args) {
     const bs_ingress_postfx_stats_t *a = (const bs_ingress_postfx_stats_t *)args;
-    if (!rt->polish_svc || !rt->polish_svc->vt->pfx_get_stats || !a || !a->out_stats_ptr) {
+    if (!rt->polish_svc || !rt->polish_svc->vt || !rt->polish_svc->vt->pfx_get_stats ||
+        !a || !a->out_stats_ptr) {
         return BS_INGRESS_ERR_INVALID;
     }
     rt->polish_svc->vt->pfx_get_stats(
@@ -864,7 +914,10 @@ static int ingress_op_overlay_create(bs_ingress_rt_t *rt, void *args) {
     if (!a) return BS_INGRESS_ERR_INVALID;
     const p_overlay_service_v1_t *overlay = ingress_overlay(rt);
     if (!overlay) return ingress_missing_cap(rt, INGRESS_MCAP_OVERLAY, "feature.overlay", BS_INGRESS_OP_OVERLAY_CREATE);
-    if (!rt->win_svc || !rt->win_svc->has_window(rt->win_svc->ctx)) return BS_INGRESS_ERR_INVALID;
+    if (!overlay->create_overlay || !rt->win_svc || !rt->win_svc->has_window ||
+        !rt->win_svc->has_window(rt->win_svc->ctx)) {
+        return BS_INGRESS_ERR_INVALID;
+    }
     p_overlay_create_desc_t desc;
     (void)bs_mem_zero(rt->host_mem, &desc, sizeof(desc));
     desc.size = (uint32_t)sizeof(desc);
@@ -890,6 +943,7 @@ static int ingress_op_overlay_present_iosurf(bs_ingress_rt_t *rt, void *args) {
         return ingress_missing_cap(rt, INGRESS_MCAP_OVERLAY, "feature.overlay",
                                    BS_INGRESS_OP_OVERLAY_PRESENT_IOSURFACE);
     }
+    if (!overlay->present_external_iosurface) return BS_INGRESS_ERR_INVALID;
     return overlay->present_external_iosurface(overlay->ctx, a->overlay_id,
                                                (void *)(uintptr_t)a->iosurface_ref,
                                                a->width, a->height) == P_OVL_OK
@@ -904,6 +958,7 @@ static int ingress_op_overlay_set_interactive(bs_ingress_rt_t *rt, void *args) {
         return ingress_missing_cap(rt, INGRESS_MCAP_OVERLAY, "feature.overlay",
                                    BS_INGRESS_OP_OVERLAY_SET_INTERACTIVE);
     }
+    if (!overlay->set_input_mode) return BS_INGRESS_ERR_INVALID;
     uint32_t mode = a->flag ? P_OVL_INPUT_MODAL : P_OVL_INPUT_PASSTHROUGH;
     return (overlay->set_input_mode(overlay->ctx, a->overlay_id, mode) == P_OVL_OK)
                ? BS_INGRESS_OK : BS_INGRESS_ERR_FAILED;
@@ -914,6 +969,7 @@ static int ingress_op_overlay_destroy(bs_ingress_rt_t *rt, void *args) {
     if (!a || a->handle == 0u) return BS_INGRESS_ERR_INVALID;
     const p_overlay_service_v1_t *overlay = ingress_overlay(rt);
     if (!overlay) return ingress_missing_cap(rt, INGRESS_MCAP_OVERLAY, "feature.overlay", BS_INGRESS_OP_OVERLAY_DESTROY);
+    if (!overlay->destroy_overlay) return BS_INGRESS_ERR_INVALID;
     overlay->destroy_overlay(overlay->ctx, a->handle);
     return BS_INGRESS_OK;
 }
@@ -926,6 +982,7 @@ static int ingress_op_overlay_set_visible(bs_ingress_rt_t *rt, void *args) {
         return ingress_missing_cap(rt, INGRESS_MCAP_OVERLAY, "feature.overlay",
                                    BS_INGRESS_OP_OVERLAY_SET_VISIBLE);
     }
+    if (!overlay->set_visible) return BS_INGRESS_ERR_INVALID;
     return (overlay->set_visible(overlay->ctx, a->overlay_id, a->flag ? 1u : 0u) == P_OVL_OK)
                ? BS_INGRESS_OK : BS_INGRESS_ERR_FAILED;
 }
@@ -938,6 +995,7 @@ static int ingress_op_overlay_upload_bgra(bs_ingress_rt_t *rt, void *args) {
         return ingress_missing_cap(rt, INGRESS_MCAP_OVERLAY, "feature.overlay",
                                    BS_INGRESS_OP_OVERLAY_UPLOAD_BGRA);
     }
+    if (!overlay->upload_bgra_frame) return BS_INGRESS_ERR_INVALID;
     return (overlay->upload_bgra_frame(overlay->ctx, a->overlay_id,
                                        (const void *)(uintptr_t)a->pixels_ptr,
                                        a->width, a->height, a->src_pitch,
@@ -950,6 +1008,7 @@ static int ingress_op_overlay_set_rect(bs_ingress_rt_t *rt, void *args) {
     if (!a || a->overlay_id == 0u) return BS_INGRESS_ERR_INVALID;
     const p_overlay_service_v1_t *overlay = ingress_overlay(rt);
     if (!overlay) return ingress_missing_cap(rt, INGRESS_MCAP_OVERLAY, "feature.overlay", BS_INGRESS_OP_OVERLAY_SET_RECT);
+    if (!overlay->set_custom_rect) return BS_INGRESS_ERR_INVALID;
     return (overlay->set_custom_rect(overlay->ctx, a->overlay_id,
                                      a->x, a->y, a->w, a->h) == P_OVL_OK)
                ? BS_INGRESS_OK : BS_INGRESS_ERR_FAILED;
@@ -957,24 +1016,43 @@ static int ingress_op_overlay_set_rect(bs_ingress_rt_t *rt, void *args) {
 
 static const bs_guest_rpc_service_v1_t *ingress_resolve_guest_rpc(bs_host_t *host,
                                                                   const char *req_name,
-                                                                  const char *prefixed) {
+                                                                  const char *prefixed,
+                                                                  const char **out_matched_name) {
+    if (out_matched_name) *out_matched_name = NULL;
     if (!host || !req_name || !req_name[0]) return NULL;
     void *svc = ingress_resolve_provider(host, BS_CAP_DOMAIN_ANY, req_name, NULL);
-    if (!svc && prefixed && prefixed[0]) {
-        svc = ingress_resolve_provider(host, BS_CAP_DOMAIN_ANY, prefixed, NULL);
+    if (svc) {
+        if (out_matched_name) *out_matched_name = req_name;
+        return (const bs_guest_rpc_service_v1_t *)svc;
     }
-    if (!svc) svc = bs_host_lookup_service(host, req_name);
-    if (!svc && prefixed && prefixed[0]) svc = bs_host_lookup_service(host, prefixed);
-    return (const bs_guest_rpc_service_v1_t *)svc;
+    if (prefixed && prefixed[0]) {
+        svc = ingress_resolve_provider(host, BS_CAP_DOMAIN_ANY, prefixed, NULL);
+        if (svc) {
+            if (out_matched_name) *out_matched_name = prefixed;
+            return (const bs_guest_rpc_service_v1_t *)svc;
+        }
+    }
+    svc = bs_host_lookup_service(host, req_name);
+    if (svc) {
+        if (out_matched_name) *out_matched_name = req_name;
+        return (const bs_guest_rpc_service_v1_t *)svc;
+    }
+    if (prefixed && prefixed[0]) {
+        svc = bs_host_lookup_service(host, prefixed);
+        if (svc) {
+            if (out_matched_name) *out_matched_name = prefixed;
+            return (const bs_guest_rpc_service_v1_t *)svc;
+        }
+    }
+    return NULL;
 }
 
 static uint32_t ingress_find_patron_channel_locked(const bs_ingress_rt_t *rt,
-                                                   const char *req_name,
-                                                   const char *prefixed) {
+                                                   const char *exact_name) {
+    if (!exact_name || !exact_name[0]) return 0u;
     for (uint32_t i = 1u; i < BS_INGRESS_MAX_PATRON_CHANNELS; i++) {
         if (__atomic_load_n(&rt->patron_channels[i].ready, __ATOMIC_ACQUIRE) == 0u) continue;
-        if (strcmp(rt->patron_channels[i].cap_name, req_name) == 0 ||
-            (prefixed && prefixed[0] && strcmp(rt->patron_channels[i].cap_name, prefixed) == 0)) {
+        if (strcmp(rt->patron_channels[i].cap_name, exact_name) == 0) {
             return i;
         }
     }
@@ -1000,7 +1078,7 @@ static int ingress_op_patron_bind(bs_ingress_rt_t *rt, void *args) {
     }
 
     bs_lock_lock(&rt->patron_ch_lock);
-    uint32_t existing = ingress_find_patron_channel_locked(rt, req_name, prefixed);
+    uint32_t existing = ingress_find_patron_channel_locked(rt, req_name);
     if (existing != 0u) {
         a->out_channel_id  = existing;
         a->out_abi_version = rt->patron_channels[existing].abi_version;
@@ -1010,8 +1088,10 @@ static int ingress_op_patron_bind(bs_ingress_rt_t *rt, void *args) {
     }
     bs_lock_unlock(&rt->patron_ch_lock);
 
-    const bs_guest_rpc_service_v1_t *rpc = ingress_resolve_guest_rpc(rt->host, req_name, prefixed);
-    if (!rpc) {
+    const char *matched_name = NULL;
+    const bs_guest_rpc_service_v1_t *rpc =
+        ingress_resolve_guest_rpc(rt->host, req_name, prefixed, &matched_name);
+    if (!rpc || !matched_name) {
         return ingress_missing_cap(rt, INGRESS_MCAP_PATRON, "guest.rpc", BS_INGRESS_OP_PATRON_BIND);
     }
     if (rpc->size < (uint32_t)sizeof(bs_guest_rpc_service_v1_t) ||
@@ -1020,7 +1100,7 @@ static int ingress_op_patron_bind(bs_ingress_rt_t *rt, void *args) {
     }
 
     bs_lock_lock(&rt->patron_ch_lock);
-    uint32_t slot = ingress_find_patron_channel_locked(rt, req_name, prefixed);
+    uint32_t slot = ingress_find_patron_channel_locked(rt, matched_name);
     if (slot == 0u) {
         for (uint32_t i = 1u; i < BS_INGRESS_MAX_PATRON_CHANNELS; i++) {
             if (__atomic_load_n(&rt->patron_channels[i].ready, __ATOMIC_ACQUIRE) == 0u) {
@@ -1033,9 +1113,8 @@ static int ingress_op_patron_bind(bs_ingress_rt_t *rt, void *args) {
             return BS_INGRESS_ERR_FULL;
         }
         ingress_patron_channel_t *ch = &rt->patron_channels[slot];
-        const char *store_name = prefixed[0] ? prefixed : req_name;
-        size_t slen = strlen(store_name);
-        (void)bs_mem_copy(rt->host_mem, ch->cap_name, sizeof(ch->cap_name), store_name, slen + 1u);
+        size_t slen = strlen(matched_name);
+        (void)bs_mem_copy(rt->host_mem, ch->cap_name, sizeof(ch->cap_name), matched_name, slen + 1u);
         ch->abi_version = rpc->abi_version;
         ch->ctx         = rpc->ctx;
         ch->call        = rpc->call;
