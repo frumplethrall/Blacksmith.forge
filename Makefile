@@ -87,7 +87,6 @@ INC_FORGE_INGRESS   := \
 	$(INC_FORGE) $(INC_WINDOW)
 
 INC_WINE_UNIXLIB    := -Iwine/include -Ishopkeep/ingress/include $(INC_BELLOWS)
-INC_WINEDRV         := $(INC_BELLOWS)
 INC_PE_VK           := -Iwine/include -Iwine/vk_pe -Ishopkeep/ingress/include $(INC_BELLOWS) $(VK_INC)
 INC_VK_ICD          := -Iwine/vk_pe -Ishopkeep/ingress/include $(INC_BELLOWS) $(VK_ICD_INC)
 
@@ -253,15 +252,11 @@ RUNNER_OBJS         := $(OBJ)/bs_shopkeep_config.o $(OBJ)/bs_shopkeep_policy.o $
 LIB_SHOPKEEP_RUNNER := $(BUILD)/libbs_shopkeep_runner.a
 RUNNER_CLI          := $(BUILD)/bs_shopkeep_runner
 
-# ---- 6. Wine UnixLib (.so) & Thin PE Bridges + ARM64EC vulkan-1.dll + wineblacksmith.so ----
+# ---- 6. Wine UnixLib (.so) & Thin PE Bridges + ARM64EC vulkan-1.dll ----
+# LGPL-2.1 Wine patches, wineblacksmith driver, darwin_msync, and lsteamclient live in Blacksmith.vineyard.
+VINEYARD_DIR     ?= ../vineyard
+VINEYARD_DRV_DIR ?= $(VINEYARD_DIR)/drv
 WINE_SO          := $(BUILD)/bs_forge_ingress.so
-WINE_DRV_SO      := wine/drv/aarch64-unix/wineblacksmith.so
-WINE_DRV_OBJS    := $(OBJ)/bs_drv_display.o $(OBJ)/bs_drv_gdi_bridge.o $(OBJ)/bs_drv_input.o $(OBJ)/wineblacksmith_unix.o
-LIB_MSYNC        := $(BUILD)/libbs_darwin_msync.a
-WINE_SRC_INC     ?= $(firstword $(wildcard $(BS_WORKSPACE_ROOT)/deps/wine-11.23-patched/include $(BS_WORKSPACE_ROOT)/deps/wine-11.23/wine-11.23/include))
-WINE_BLD_INC     ?= $(BS_WORKSPACE_ROOT)/deps/wine-11.23-patched-build/include
-CFLAGS_WINEDRV   := -arch arm64 -O2 -std=c23 -fno-builtin -fPIC -fvisibility=hidden -DWINE_UNIX_LIB -D__WINESRC__ -Wall -Wextra -Werror -MMD -MP \
-                    $(if $(WINE_BLD_INC),-I$(WINE_BLD_INC)) $(if $(WINE_SRC_INC),-I$(WINE_SRC_INC)) $(INC_WINEDRV)
 WINE_DLL         := $(BUILD)/bs_forge_ingress.dll
 WINE_VK_DLL      := $(BUILD)/vulkan-1.dll
 WINE_EC_DIR      := $(BUILD)/arm64ec
@@ -290,7 +285,7 @@ STEAM_RUNNER_ID ?= 11.23-blacksmith-fex
 STEAM_TOOL_DIR  ?= $(HOME)/Library/Application Support/Steam/compatibilitytools.d/$(STEAM_TOOL_ID)
 WINE_APP_BUNDLE ?= ../BlacksmithWINE.app
 
-.PHONY: all bellows nibbler smelter tongs anvil casts core window forge sdk-payload runtime install-runtime release wine vk-icd fetch-vkd3d build-lsteamclient test-icd test-icd-run test-with-patrons test-dxvk-wine test-vkd3d-wine test-wine-32 test-lsteamclient-32 test-cts test-cts-run test-smelter test-smelter-run test-tongs test-tongs-run test-anvil test-anvil-run test-casts test-casts-run test-mem-exclusivity audit smoke-regress install-wine install-steam test test-wine clean
+.PHONY: all bellows nibbler smelter tongs anvil casts core window forge sdk-payload runtime install-runtime release wine vk-icd fetch-vkd3d test-icd test-icd-run test-with-patrons test-dxvk-wine test-vkd3d-wine test-wine-32 test-lsteamclient-32 test-cts test-cts-run test-smelter test-smelter-run test-tongs test-tongs-run test-anvil test-anvil-run test-casts test-casts-run test-mem-exclusivity audit smoke-regress install-wine install-steam test test-wine clean
 
 all: bellows nibbler smelter tongs anvil casts core window forge $(CAST_DYLIBS) $(LIB_HOST) $(LIB_HOST_DYLIB) $(LIB_INGRESS) $(LIB_SHOPKEEP_RUNNER) $(RUNNER_CLI) wine vk-icd
 
@@ -303,7 +298,7 @@ casts: $(LIB_CASTS)
 core: $(LIB_CORE) $(LIB_MEM_HOST)
 window: $(LIB_WIN)
 forge: $(LIB_FORGE)
-wine: $(WINE_SO) $(WINE_DRV_SO) $(LIB_MSYNC) $(DISP_SEED) $(if $(MINGW64),$(LIB_MEM_HOST_PE) $(WINE_DLL) $(WINE_VK_DLL),) $(if $(MINGW_ARM64EC),$(WINE_EC_DLL) $(WINE_EC_VK_DLL),) $(if $(MINGW32),$(LIB_MEM_HOST_PE32) $(WINE_I386_DLL) $(WINE_I386_VK_DLL),)
+wine: $(WINE_SO) $(DISP_SEED) $(if $(MINGW64),$(LIB_MEM_HOST_PE) $(WINE_DLL) $(WINE_VK_DLL),) $(if $(MINGW_ARM64EC),$(WINE_EC_DLL) $(WINE_EC_VK_DLL),) $(if $(MINGW32),$(LIB_MEM_HOST_PE32) $(WINE_I386_DLL) $(WINE_I386_VK_DLL),)
 vk-icd: $(VK_ICD_DYLIB) $(VK_ICD_JSON) $(VK_KHRONOS_DYLIB)
 
 $(OBJ) $(GEN) $(TBIN) $(WINE_EC_DIR) $(WINE_I386_DIR) $(CAST_DYLIB_DIR):
@@ -585,15 +580,14 @@ sdk-payload: $(LIB_HOST_DYLIB) $(LIB_BELLOWS) $(VK_KHRONOS_DYLIB) $(SDK_PUB_HDRS
 	@echo "[OK] Packaged Forge SDK payload -> $(SDK_PAYLOAD_DIR)/"
 
 runtime: $(CAST_DYLIBS) $(RUNNER_CLI) $(LIB_HOST_DYLIB) \
-         $(WINE_SO) $(WINE_DRV_SO) $(DISP_SEED) $(VK_ICD_DYLIB) $(VK_ICD_JSON) $(VK_KHRONOS_DYLIB) \
+         $(WINE_SO) $(DISP_SEED) $(VK_ICD_DYLIB) $(VK_ICD_JSON) $(VK_KHRONOS_DYLIB) \
          $(WINE_EC_DLL) $(WINE_EC_VK_DLL) \
          $(WINE_I386_DLL) $(WINE_I386_VK_DLL) \
-         shopkeep/runner/patrons.conf steam-tool/run steam-tool/toolmanifest.vdf shopkeep/runner/shelves/shelf_wine1123/shelf.conf LICENSE NOTICE | $(BUILD)
+         shopkeep/runner/patrons.conf steam-tool/run steam-tool/toolmanifest.vdf shopkeep/runner/shelves/shelf_vkd3d/shelf.conf LICENSE NOTICE | $(BUILD)
 	@rm -rf "$(RUNTIME_DIR)"
 	@mkdir -p "$(RUNTIME_DIR)/Casts" \
 	          "$(RUNTIME_DIR)/bin/arm64ec" \
 	          "$(RUNTIME_DIR)/bin/i386" \
-	          "$(RUNTIME_DIR)/bin/drv" \
 	          "$(RUNTIME_DIR)/Shelves" \
 	          "$(RUNTIME_DIR)/steam-tool"
 	@cp shopkeep/runner/patrons.conf "$(RUNTIME_DIR)/patrons.conf"
@@ -615,7 +609,6 @@ runtime: $(CAST_DYLIBS) $(RUNNER_CLI) $(LIB_HOST_DYLIB) \
 		mkdir -p "$(RUNTIME_DIR)/bin/vkd3d"; \
 		cp -R "$(BUILD)/vkd3d/." "$(RUNTIME_DIR)/bin/vkd3d/"; \
 	fi
-	@cp -R wine/drv/. "$(RUNTIME_DIR)/bin/drv/"
 	@cp -R shopkeep/runner/shelves/. "$(RUNTIME_DIR)/Shelves/"
 	@find "$(RUNTIME_DIR)" -name '.DS_Store' -delete
 	@cp LICENSE "$(RUNTIME_DIR)/LICENSE"
@@ -631,8 +624,7 @@ runtime: $(CAST_DYLIBS) $(RUNNER_CLI) $(LIB_HOST_DYLIB) \
 		"$(RUNTIME_DIR)/bin/bs_forge_ingress.so" \
 		"$(RUNTIME_DIR)/bin/bs_display_seed" \
 		"$(RUNTIME_DIR)/bin/blacksmith_vk_icd.bsmith" \
-		"$(RUNTIME_DIR)/bin/blacksmith_vk_khronos.bsmith" \
-		"$(RUNTIME_DIR)/bin/drv/aarch64-unix/wineblacksmith.so" >/dev/null 2>&1
+		"$(RUNTIME_DIR)/bin/blacksmith_vk_khronos.bsmith" >/dev/null 2>&1
 	@echo "[OK] Packaged pre-compiled Blacksmith runtime -> $(RUNTIME_DIR)/"
 
 install-runtime: runtime
@@ -691,29 +683,6 @@ $(WINE_SO): $(OBJ)/bs_wine_unixlib.o $(LIB_INGRESS) $(LIB_HOST_DYLIB) abi/bs_abi
 	@rm -f $(BUILD)/aarch64-unix/libblacksmith_host.dylib
 	@ln -sfn ../bs_forge_ingress.so $(BUILD)/aarch64-unix/bs_forge_ingress.so
 	@ln -sfn ../blacksmith.bsmith $(BUILD)/aarch64-unix/blacksmith.bsmith
-
-$(OBJ)/bs_drv_display.o: wine/drv/src/bs_drv_display.c wine/drv/src/bs_drv_display.h abi/bs_abi_display_state_wire.h abi/bs_abi_ingress_wire.h | $(OBJ)
-	$(CC) $(CFLAGS_WINEDRV) -c $< -o $@
-
-$(OBJ)/bs_drv_gdi_bridge.o: wine/drv/src/bs_drv_gdi_bridge.c wine/drv/src/bs_drv_gdi_bridge.h abi/bs_abi_ingress_wire.h | $(OBJ)
-	$(CC) $(CFLAGS_WINEDRV) -c $< -o $@
-
-$(OBJ)/bs_drv_input.o: wine/drv/src/bs_drv_input.c wine/drv/src/bs_drv_input.h wine/drv/src/bs_drv_gdi_bridge.h abi/bs_abi_display_cmd_wire.h abi/bs_abi_ingress_wire.h | $(OBJ)
-	$(CC) $(CFLAGS_WINEDRV) -c $< -o $@
-
-$(OBJ)/wineblacksmith_unix.o: wine/drv/src/wineblacksmith_unix.c wine/drv/src/bs_drv_display.h wine/drv/src/bs_drv_gdi_bridge.h wine/drv/src/bs_drv_input.h | $(OBJ)
-	$(CC) $(CFLAGS_WINEDRV) -c $< -o $@
-
-$(WINE_DRV_SO): $(WINE_DRV_OBJS) $(OBJ)/bellows_bs_bellows_mem_host.o abi/bs_abi_version.h
-	@mkdir -p $(dir $@)
-	rm -f $@
-	$(CC) -arch arm64 -dynamiclib -Wl,-install_name,@rpath/wineblacksmith.so $(BS_DYLIB_VER_LD) -Wl,-undefined,dynamic_lookup -o $@ $(WINE_DRV_OBJS) $(OBJ)/bellows_bs_bellows_mem_host.o
-
-$(OBJ)/darwin_msync.o: wine/msync/darwin_msync.c wine/msync/darwin_msync.h bellows/contract/bs_bellows_mem_ops.h | $(OBJ)
-	$(CC) $(CFLAGS_OBJ) -Iwine/msync $(INC_BELLOWS) -c $< -o $@
-
-$(LIB_MSYNC): $(OBJ)/darwin_msync.o | $(BUILD)
-	rm -f $@ && $(AR) rcs $@ $^
 
 $(OBJ)/bs_shopkeep_display_seed.o: shopkeep/ingress/src/bs_shopkeep_display_seed.c window/include/bs_window.h bellows/contract/bs_bellows_mem_ops.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_WINDOW) -c $< -o $@
