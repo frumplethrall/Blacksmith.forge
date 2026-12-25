@@ -10,6 +10,7 @@
 #include "bs_bellows_mem_ops.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,26 @@ static int ipc_set_nosigpipe(int fd) {
     return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
 }
 
+static void ipc_set_cloexec(int fd) {
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
+static void ipc_set_nonblock(int fd) {
+    if (fd < 0) return;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+static void ipc_drain_wake_pipe(int rfd) {
+    uint8_t drain[64];
+    for (;;) {
+        ssize_t r = read(rfd, drain, sizeof(drain));
+        if (r > 0) continue;
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
 static int ipc_write_raw_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0u;
@@ -88,6 +109,7 @@ bs_ipc_listener_t *bs_ipc_listen(const char *sock_path, uint32_t backlog, uint32
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return NULL;
+    ipc_set_cloexec(fd);
     (void)bs_mem_zero(NULL, &addr, sizeof(addr));
     addr.sun_family = AF_UNIX;
     (void)bs_mem_copy(NULL, addr.sun_path, sizeof(addr.sun_path), sock_path, plen + 1u);
@@ -123,6 +145,7 @@ bs_ipc_conn_t *bs_ipc_accept(bs_ipc_listener_t *l) {
     if (!l || l->fd < 0) return NULL;
     int cfd = accept(l->fd, NULL, NULL);
     if (cfd < 0) return NULL;
+    ipc_set_cloexec(cfd);
     (void)ipc_set_nosigpipe(cfd);
     bs_ipc_conn_t *c = (bs_ipc_conn_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*c));
     if (!c) {
@@ -141,6 +164,7 @@ bs_ipc_conn_t *bs_ipc_connect(const char *sock_path) {
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return NULL;
+    ipc_set_cloexec(fd);
     (void)ipc_set_nosigpipe(fd);
     (void)bs_mem_zero(NULL, &addr, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -251,6 +275,7 @@ int bs_ipc_recv_all(bs_ipc_conn_t *c, void *buf, size_t len, bs_ipc_fd_t **out_f
         }
     }
     if (rx_fd >= 0) {
+        ipc_set_cloexec(rx_fd);
         if (out_fd) {
             bs_ipc_fd_t *box = (bs_ipc_fd_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*box));
             if (!box) {
@@ -287,11 +312,16 @@ bs_ipc_poller_t *bs_ipc_poller_create(void) {
         bs_ipc_poller_destroy(p);
         return NULL;
     }
+    ipc_set_cloexec(p->wake_pipe[0]);
+    ipc_set_cloexec(p->wake_pipe[1]);
+    ipc_set_nonblock(p->wake_pipe[0]);
+    ipc_set_nonblock(p->wake_pipe[1]);
     p->kq_fd = kqueue();
     if (p->kq_fd < 0) {
         bs_ipc_poller_destroy(p);
         return NULL;
     }
+    ipc_set_cloexec(p->kq_fd);
     struct kevent ev;
     EV_SET(&ev, (uintptr_t)p->wake_pipe[0], EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
     if (kevent(p->kq_fd, &ev, 1, NULL, 0, NULL) != 0) {
@@ -355,6 +385,7 @@ int bs_ipc_poller_wait(bs_ipc_poller_t *p, bs_ipc_event_t *out_evs,
         int ident = (int)kevs[i].ident;
         out_evs[i].udata = kevs[i].udata;
         if (ident == p->wake_pipe[0]) {
+            ipc_drain_wake_pipe(p->wake_pipe[0]);
             out_evs[i].kind = BS_IPC_EV_WAKE;
         } else if (ident == p->listen_fd) {
             out_evs[i].kind = BS_IPC_EV_ACCEPT;
@@ -375,6 +406,7 @@ bs_ipc_shm_t *bs_ipc_shm_create(const char *dir_path, size_t byte_len) {
     if (n <= 0 || (size_t)n >= sizeof(tmpl)) return NULL;
     int fd = mkstemp(tmpl);
     if (fd < 0) return NULL;
+    ipc_set_cloexec(fd);
     (void)unlink(tmpl);
     if (ftruncate(fd, (off_t)byte_len) != 0) {
         (void)close(fd);

@@ -106,24 +106,17 @@ int bs_waitword_wait(bs_waitword_t *ww, bs_wait_pred_fn pred, void *ctx, uint32_
     int infinite = (timeout_ms == BS_FUTEX_INFINITE) ? 1 : 0;
     uint64_t deadline_ns = infinite ? 0ull : futex_deadline_ns(timeout_ms);
 
-    /* Dekker seq_cst registration: guarantees any concurrent waker either observes
-     * woken < total (and bumps epoch + wakes) or its state store is visible below. */
+    /* Load epoch strictly BEFORE registering waiter so any concurrent waker
+     * observing our registration is guaranteed to advance epoch past ep. */
+    uint32_t ep = atomic_load_explicit(&w->epoch, memory_order_seq_cst);
     atomic_fetch_add_explicit(&w->state, kWaiterOne, memory_order_seq_cst);
     int rc = BS_FUTEX_TIMEOUT;
-    int parked_once = 0;
     for (;;) {
-        uint32_t ep = atomic_load_explicit(&w->epoch, memory_order_acquire);
-        if (parked_once) {
-            /* Release our in-flight wake ticket before re-checking pred so a new waker
-             * can wake us again if we end up parking on ep. */
-            futex_consume_woken_before_repark(w);
-        }
         if (pred(ctx)) {
             rc = BS_FUTEX_OK;
             break;
         }
         int prc = futex_park_once(w, ep, infinite, deadline_ns);
-        parked_once = 1;
         if (prc == BS_FUTEX_TIMEOUT) {
             rc = pred(ctx) ? BS_FUTEX_OK : BS_FUTEX_TIMEOUT;
             break;
@@ -132,6 +125,10 @@ int bs_waitword_wait(bs_waitword_t *ww, bs_wait_pred_fn pred, void *ctx, uint32_
             rc = BS_FUTEX_INVALID;
             break;
         }
+        /* Load next epoch strictly BEFORE releasing our in-flight wake ticket so
+         * a subsequent waker can always wake us again if we re-park on ep. */
+        ep = atomic_load_explicit(&w->epoch, memory_order_seq_cst);
+        futex_consume_woken_before_repark(w);
     }
     futex_unregister_waiter(w);
     return rc;
@@ -148,11 +145,11 @@ void bs_waitword_wake_one(bs_waitword_t *ww) {
         if (__builtin_expect(woken >= total, 1)) return;
         uint32_t next = (cur & ~kWokenMask) | (woken + 1u);
         if (atomic_compare_exchange_weak_explicit(&w->state, &cur, next,
-                                                  memory_order_acq_rel, memory_order_relaxed)) {
+                                                  memory_order_seq_cst, memory_order_relaxed)) {
             break;
         }
     }
-    atomic_fetch_add_explicit(&w->epoch, 1u, memory_order_release);
+    atomic_fetch_add_explicit(&w->epoch, 1u, memory_order_seq_cst);
     (void)os_sync_wake_by_address_any((void *)&w->epoch, sizeof(uint32_t),
                                       OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
@@ -168,11 +165,11 @@ void bs_waitword_wake_all(bs_waitword_t *ww) {
         if (__builtin_expect(woken >= total, 1)) return;
         uint32_t next = (total << kWaiterShift) | total;
         if (atomic_compare_exchange_weak_explicit(&w->state, &cur, next,
-                                                  memory_order_acq_rel, memory_order_relaxed)) {
+                                                  memory_order_seq_cst, memory_order_relaxed)) {
             break;
         }
     }
-    atomic_fetch_add_explicit(&w->epoch, 1u, memory_order_release);
+    atomic_fetch_add_explicit(&w->epoch, 1u, memory_order_seq_cst);
     (void)os_sync_wake_by_address_all((void *)&w->epoch, sizeof(uint32_t),
                                       OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
