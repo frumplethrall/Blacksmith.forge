@@ -431,3 +431,100 @@ static int pe_rsrc_first_leaf(bs_os_file_t *f, const pe_parsed_hdr_t *h, int64_t
     *out_sz  = data_sz;
     return 1;
 }
+
+static int pe_icon_better(const pe_icon_slot_t *a, const pe_icon_slot_t *b) {
+    if (a->area != b->area) return a->area > b->area;
+    if (a->bpp != b->bpp) return a->bpp > b->bpp;
+    return (a->is_png != b->is_png) ? (a->is_png > b->is_png) : (a->blob_sz > b->blob_sz);
+}
+
+static uint32_t pe_collect_group_icons(bs_os_file_t *f, const pe_parsed_hdr_t *h, int64_t rsrc_off,
+                                       uint32_t rt_icon_sub, int64_t goff, uint32_t gsz,
+                                       pe_icon_slot_t *slots, size_t *out_total_blobs) {
+    static const uint8_t kPngSig[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    uint8_t ghdr[6];
+    if (gsz < 6u || pe_read_at(f, goff, ghdr, 6u) != 6u ||
+        pe_rd16(ghdr) != 0u || pe_rd16(ghdr + 2u) != 1u) return 0u;
+    uint32_t raw_cnt = (uint32_t)pe_rd16(ghdr + 4u), max_cnt = (gsz - 6u) / 14u;
+    if (raw_cnt > max_cnt) raw_cnt = max_cnt;
+    if (raw_cnt > BS_PE_MAX_ICON_ENTS) raw_cnt = BS_PE_MAX_ICON_ENTS;
+    uint32_t n = 0u;
+    size_t blob_sum = 0u;
+    const size_t max_blobs = BS_PE_MAX_ICO_BYTES - 6u - (size_t)BS_PE_MAX_ICON_ENTS * 16u;
+    for (uint32_t i = 0u; i < raw_cnt; i++) {
+        uint8_t ge[14], probe[16];
+        uint32_t icon_sub = 0u, isz = 0u;
+        int64_t ioff = 0;
+        if (pe_read_at(f, goff + 6 + (int64_t)i * 14, ge, 14u) != 14u) break;
+        if (!pe_rsrc_find_id(f, h->file_size, rsrc_off, rt_icon_sub & 0x7FFFFFFFu,
+                             (uint32_t)pe_rd16(ge + 12u), &icon_sub) ||
+            !pe_rsrc_first_leaf(f, h, rsrc_off, icon_sub, 1u, &ioff, &isz) ||
+            blob_sum + (size_t)isz > max_blobs) continue;
+        size_t got_p = pe_read_at(f, ioff, probe, sizeof(probe));
+        pe_icon_slot_t s = {
+            .w = ge[0], .h = ge[1], .cc = ge[2],
+            .is_png = (got_p >= 8u && bs_mem_cmp(probe, kPngSig, 8u) == 0) ? 1u : 0u,
+            .planes = pe_rd16(ge + 4u), .bpp = pe_rd16(ge + 6u),
+            .area = (ge[0] ? (uint32_t)ge[0] : 256u) * (ge[1] ? (uint32_t)ge[1] : 256u),
+            .blob_sz = isz, .blob_off = ioff,
+        };
+        if (!s.is_png && s.bpp == 0u && got_p >= 16u) s.bpp = pe_rd16(probe + 14u);
+        uint32_t pos = n++;
+        while (pos > 0u && pe_icon_better(&s, &slots[pos - 1u])) {
+            slots[pos] = slots[pos - 1u];
+            pos--;
+        }
+        slots[pos] = s;
+        blob_sum += (size_t)isz;
+    }
+    *out_total_blobs = blob_sum;
+    return n;
+}
+
+int bs_shopkeep_pe_extract_icon_ico(const char *exe_path, const char *out_ico_path) {
+    if (!exe_path || !exe_path[0] || !out_ico_path || !out_ico_path[0]) return -1;
+    bs_os_file_t *f = bs_os_file_open(exe_path, BS_OS_FILE_READ);
+    if (!f) return -1;
+    int rc = -1;
+    pe_parsed_hdr_t h;
+    int64_t rsrc_off = 0, goff = 0;
+    uint32_t grp_sub = 0u, icon_sub = 0u, gsz = 0u;
+    if (pe_parse_headers(f, &h) == 0 && h.nsec > 0u && h.rsrc_rva != 0u &&
+        pe_rva_to_off(h.rsrc_rva, h.secs, h.nsec, &rsrc_off) &&
+        pe_rsrc_find_id(f, h.file_size, rsrc_off, 0u, BS_PE_RT_GROUP_ICON, &grp_sub) &&
+        pe_rsrc_find_id(f, h.file_size, rsrc_off, 0u, BS_PE_RT_ICON, &icon_sub) &&
+        (icon_sub & 0x80000000u) != 0u &&
+        pe_rsrc_first_leaf(f, &h, rsrc_off, grp_sub, 0u, &goff, &gsz)) {
+        pe_icon_slot_t slots[BS_PE_MAX_ICON_ENTS];
+        size_t blob_sum = 0u;
+        uint32_t cnt = pe_collect_group_icons(f, &h, rsrc_off, icon_sub, goff, gsz, slots, &blob_sum);
+        size_t total_sz = 6u + (size_t)cnt * 16u + blob_sum;
+        uint8_t *buf = (cnt > 0u && total_sz <= BS_PE_MAX_ICO_BYTES)
+                           ? (uint8_t *)bs_mem_host_alloc(NULL, (uint64_t)total_sz, 16u) : NULL;
+        if (buf) {
+            pe_wr16(buf + 0u, 0u); pe_wr16(buf + 2u, 1u); pe_wr16(buf + 4u, (uint16_t)cnt);
+            size_t cur = 6u + (size_t)cnt * 16u;
+            int ok = 1;
+            for (uint32_t i = 0u; i < cnt; i++) {
+                uint8_t *e = buf + 6u + (size_t)i * 16u;
+                e[0] = slots[i].w; e[1] = slots[i].h; e[2] = slots[i].cc; e[3] = 0u;
+                pe_wr16(e + 4u, slots[i].planes); pe_wr16(e + 6u, slots[i].bpp);
+                pe_wr32(e + 8u, slots[i].blob_sz); pe_wr32(e + 12u, (uint32_t)cur);
+                if (pe_read_at(f, slots[i].blob_off, buf + cur, slots[i].blob_sz) != slots[i].blob_sz) {
+                    ok = 0; break;
+                }
+                cur += (size_t)slots[i].blob_sz;
+            }
+            if (ok) {
+                size_t prev_sz = 0u;
+                void *prev = bs_os_read_file_alloc(NULL, out_ico_path, BS_PE_MAX_ICO_BYTES, &prev_sz);
+                if (prev && prev_sz == total_sz && bs_mem_cmp(prev, buf, total_sz) == 0) rc = 0;
+                else rc = (bs_os_write_file_atomic(out_ico_path, buf, total_sz) == 0) ? 1 : -1;
+                if (prev) bs_mem_host_free(NULL, prev);
+            }
+            bs_mem_host_free(NULL, buf);
+        }
+    }
+    (void)bs_os_file_close(f);
+    return rc;
+}
