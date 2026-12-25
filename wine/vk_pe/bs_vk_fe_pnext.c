@@ -398,11 +398,13 @@ static void pnext_fill_ext_props_node(VkBaseOutStructure *st,
     switch (st->sType) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES: {
             VkPhysicalDevicePushDescriptorProperties *p = (VkPhysicalDevicePushDescriptorProperties *)st;
+            PNEXT_ZERO_KEEP_HDR(p);
             p->maxPushDescriptors = ep->max_push_descriptors;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES: {
             VkPhysicalDeviceMaintenance4Properties *p = (VkPhysicalDeviceMaintenance4Properties *)st;
+            PNEXT_ZERO_KEEP_HDR(p);
             p->maxBufferSize = ep->max_buffer_size;
             break;
         }
@@ -438,42 +440,40 @@ static void pnext_fill_ext_props_node(VkBaseOutStructure *st,
             break;
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT: {
             VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *p = (VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *)st;
+            PNEXT_ZERO_KEEP_HDR(p);
             p->maxVertexAttribDivisor = ep->max_vtx_attrib_divisor;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES: {
             VkPhysicalDeviceVertexAttributeDivisorProperties *p = (VkPhysicalDeviceVertexAttributeDivisorProperties *)st;
+            PNEXT_ZERO_KEEP_HDR(p);
             p->maxVertexAttribDivisor       = ep->max_vtx_attrib_divisor;
             p->supportsNonZeroFirstInstance = ep->supports_nonzero_first_inst ? VK_TRUE : VK_FALSE;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR:
-            if (caps->feat_v14 & VK_FEAT_V14_RAY_TRACING) {
-                pnext_fill_rt_as_props((VkPhysicalDeviceAccelerationStructurePropertiesKHR *)st);
-            }
+            if (caps->feat_v14 & VK_FEAT_V14_RAY_TRACING) pnext_fill_rt_as_props((VkPhysicalDeviceAccelerationStructurePropertiesKHR *)st);
+            else PNEXT_ZERO_KEEP_HDR((VkPhysicalDeviceAccelerationStructurePropertiesKHR *)st);
             break;
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR:
-            if (caps->feat_v14 & VK_FEAT_V14_RAY_TRACING_PIPE) {
-                pnext_fill_rt_pipe_props((VkPhysicalDeviceRayTracingPipelinePropertiesKHR *)st);
-            }
+            if (caps->feat_v14 & VK_FEAT_V14_RAY_TRACING_PIPE) pnext_fill_rt_pipe_props((VkPhysicalDeviceRayTracingPipelinePropertiesKHR *)st);
+            else PNEXT_ZERO_KEEP_HDR((VkPhysicalDeviceRayTracingPipelinePropertiesKHR *)st);
             break;
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT:
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT: {
+            VkPhysicalDeviceSampleLocationsPropertiesEXT *p = (VkPhysicalDeviceSampleLocationsPropertiesEXT *)st;
+            PNEXT_ZERO_KEEP_HDR(p);
             if (caps->feat_v14 & VK_FEAT_V14_SAMPLE_LOCS) {
-                VkPhysicalDeviceSampleLocationsPropertiesEXT *p = (VkPhysicalDeviceSampleLocationsPropertiesEXT *)st;
                 uint32_t sc = (caps->sample_counts ? caps->sample_counts : 0x7u) & ~(uint32_t)VK_SAMPLE_COUNT_1_BIT;
-                p->sampleLocationSampleCounts       = (VkSampleCountFlags)sc;
-                p->maxSampleLocationGridSize.width  = 1u;
-                p->maxSampleLocationGridSize.height = 1u;
-                p->sampleLocationCoordinateRange[0] = 0.0f;
-                p->sampleLocationCoordinateRange[1] = 0.9375f;
-                p->sampleLocationSubPixelBits       = 4u;
-                p->variableSampleLocations          = VK_TRUE;
+                p->sampleLocationSampleCounts = (VkSampleCountFlags)sc;
+                p->maxSampleLocationGridSize.width = 1u; p->maxSampleLocationGridSize.height = 1u;
+                p->sampleLocationCoordinateRange[0] = 0.0f; p->sampleLocationCoordinateRange[1] = 0.9375f;
+                p->sampleLocationSubPixelBits = 4u; p->variableSampleLocations = VK_TRUE;
             }
             break;
+        }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT:
-            if (caps->feat_v14 & VK_FEAT_V14_MESH_SHADER) {
-                pnext_fill_mesh_props((VkPhysicalDeviceMeshShaderPropertiesEXT *)st, caps);
-            }
+            if (caps->feat_v14 & VK_FEAT_V14_MESH_SHADER) pnext_fill_mesh_props((VkPhysicalDeviceMeshShaderPropertiesEXT *)st, caps);
+            else PNEXT_ZERO_KEEP_HDR((VkPhysicalDeviceMeshShaderPropertiesEXT *)st);
             break;
         default:
             pnext_fill_v14_misc_props(st, caps, ep);
@@ -513,18 +513,17 @@ static void pnext_fill_core_props_node(VkBaseOutStructure *st,
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
             VkPhysicalDeviceSubgroupProperties *p = (VkPhysicalDeviceSubgroupProperties *)st;
-            p->subgroupSize              = sg;
-            p->supportedStages           = ep->subgroup_supported_stages;
-            p->supportedOperations       = ep->subgroup_supported_ops;
+            PNEXT_ZERO_KEEP_HDR(p);
+            p->subgroupSize = sg; p->supportedStages = ep->subgroup_supported_stages;
+            p->supportedOperations = ep->subgroup_supported_ops;
             p->quadOperationsInAllStages = ep->subgroup_quad_all_stages ? VK_TRUE : VK_FALSE;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: {
             VkPhysicalDeviceSubgroupSizeControlProperties *p = (VkPhysicalDeviceSubgroupSizeControlProperties *)st;
-            p->minSubgroupSize              = sg;
-            p->maxSubgroupSize              = sg;
-            p->maxComputeWorkgroupSubgroups = sg;
-            p->requiredSubgroupSizeStages   = ep->subgroup_req_stages;
+            PNEXT_ZERO_KEEP_HDR(p);
+            p->minSubgroupSize = sg; p->maxSubgroupSize = sg;
+            p->maxComputeWorkgroupSubgroups = sg; p->requiredSubgroupSizeStages = ep->subgroup_req_stages;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
@@ -536,6 +535,7 @@ static void pnext_fill_core_props_node(VkBaseOutStructure *st,
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES: {
             VkPhysicalDeviceMultiviewProperties *p = (VkPhysicalDeviceMultiviewProperties *)st;
+            PNEXT_ZERO_KEEP_HDR(p);
             p->maxMultiviewViewCount     = (caps->feat_v11 & VK_FEAT_V11_MULTIVIEW) ? 6u : 0u;
             p->maxMultiviewInstanceIndex = 0x0FFFFFFFu;
             break;
@@ -567,6 +567,7 @@ static void pnext_fill_core_props_node(VkBaseOutStructure *st,
             break;
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES: {
             VkPhysicalDeviceInlineUniformBlockProperties *p = (VkPhysicalDeviceInlineUniformBlockProperties *)st;
+            PNEXT_ZERO_KEEP_HDR(p);
             p->maxInlineUniformBlockSize                                = ep->max_iub_size;
             p->maxPerStageDescriptorInlineUniformBlocks                 = ep->max_per_stage_iubs;
             p->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks  = ep->max_per_stage_iubs;
@@ -576,6 +577,7 @@ static void pnext_fill_core_props_node(VkBaseOutStructure *st,
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES: {
             VkPhysicalDeviceTexelBufferAlignmentProperties *p = (VkPhysicalDeviceTexelBufferAlignmentProperties *)st;
+            PNEXT_ZERO_KEEP_HDR(p);
             p->storageTexelBufferOffsetAlignmentBytes       = 16ull;
             p->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
             p->uniformTexelBufferOffsetAlignmentBytes       = 16ull;
@@ -815,7 +817,7 @@ static void pnext_fill_desc_idx_feats(VkPhysicalDeviceDescriptorIndexingFeatures
         _f->fld2 = _b;                                                        \
     } while (0)
 
-static void pnext_fill_ext_feats_a(VkBaseOutStructure *st, uint32_t m11, uint32_t m12) {
+static int pnext_fill_ext_feats_a(VkBaseOutStructure *st, uint32_t m11, uint32_t m12) {
     switch (st->sType) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
             VkPhysicalDevice16BitStorageFeatures *f = (VkPhysicalDevice16BitStorageFeatures *)st;
@@ -904,11 +906,12 @@ static void pnext_fill_ext_feats_a(VkBaseOutStructure *st, uint32_t m11, uint32_
             PNEXT_ZERO_KEEP_HDR(f);
             break;
         }
-        default: break;
+        default: return 0;
     }
+    return 1;
 }
 
-static void pnext_fill_ext_feats_b(VkBaseOutStructure *st, uint32_t m13) {
+static int pnext_fill_ext_feats_b(VkBaseOutStructure *st, uint32_t m13) {
     switch (st->sType) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES:
             PNEXT_FEAT2(VkPhysicalDeviceInlineUniformBlockFeatures, inlineUniformBlock, descriptorBindingInlineUniformBlockUpdateAfterBind, m13, VK_FEAT_V13_INLINE_UNIFORM_BLOCK);
@@ -958,8 +961,9 @@ static void pnext_fill_ext_feats_b(VkBaseOutStructure *st, uint32_t m13) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES:
             PNEXT_FEAT1(VkPhysicalDeviceImageRobustnessFeatures, robustImageAccess, m13, VK_FEAT_V13_ROBUST_IMAGE_ACCESS);
             break;
-        default: break;
+        default: return 0;
     }
+    return 1;
 }
 
 static void pnext_fill_atomic_float_feats(VkPhysicalDeviceShaderAtomicFloatFeaturesEXT *f, uint32_t m14) {
@@ -1107,9 +1111,9 @@ void bs_vk_fe_pnext_fill_feats(void *pNext, const vk_ans_props_pkt_t *caps) {
                 pnext_fill_desc_idx_feats((VkPhysicalDeviceDescriptorIndexingFeatures *)st, m12);
                 break;
         default:
-            pnext_fill_ext_feats_a(st, m11, m12);
-            pnext_fill_ext_feats_b(st, m13);
-            pnext_fill_ext_feats_c(st, m14, caps->feat_ext);
+            if (!pnext_fill_ext_feats_a(st, m11, m12) && !pnext_fill_ext_feats_b(st, m13)) {
+                pnext_fill_ext_feats_c(st, m14, caps->feat_ext);
+            }
             break;
         }
     }
