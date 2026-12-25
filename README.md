@@ -79,13 +79,16 @@ flowchart LR
     S["Blacksmith.sdk\n(SDK, Tools, Docs, Examples)"]
     P["Blacksmith.<name>.patron\n(Optional Drop-In Plugins)"]
     SH["Blacksmith.shelves\n(Runtime & Storefront Recipes)"]
+    V["Blacksmith.vineyard\n(Optional Wine Patches & Driver)"]
     A["Blacksmith\n(Desktop App & Masterlist)"]
 
     F -->|"sdk-payload"| S
     S -->|"build dep"| P
+    S -->|"build dep"| V
     S -->|"build dep"| A
     F -. "Runtime + Casts" .-> A
     SH -. "Shelf Recipes" .-> A
+    V -. "On-Demand Wine Setup" .-> A
     P -. "Patron Bundles" .-> A
 ```
 
@@ -95,6 +98,7 @@ flowchart LR
 | **[frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk)** | Standalone C23/C++20 SDK, build tools, examples, and developer guides |
 | **[frumplethrall/Blacksmith](https://github.com/frumplethrall/Blacksmith)** | Native macOS desktop control plane (`Blacksmith.app`) and canonical `masterlist.json` |
 | **[frumplethrall/Blacksmith.shelves](https://github.com/frumplethrall/Blacksmith.shelves)** | Declarative runtime and storefront Shelf recipes |
+| **[frumplethrall/Blacksmith.vineyard](https://github.com/frumplethrall/Blacksmith.vineyard)** | Optional on-demand Wine 11.23 patch series, `wineblacksmith` driver, `darwin_msync`, and `lsteamclient` scripts (`LGPL-2.1-or-later`) |
 | **`frumplethrall/Blacksmith.<name>.patron`** | Independent drop-in `.patron` plugins (graphics APIs, display/GDI, overlays, upscalers) |
 
 ---
@@ -119,6 +123,5 @@ Every GitHub Release publishes a SHA-256-verified [`blacksmith-source.json`](bla
 
 - **Developer Guides:** Architecture, API Reference, Native Recomp, Wine Bridge, Overlay, Versioning, and Masterlist specifications live in [frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk).
 - **Internal API Map:** Box-level symbol tables live in [api_index/](api_index/).
-- **Blacksmith Forge Engine (`blacksmith.bsmith`):** [PolyForm Strict License 1.0.0](LICENSE) (`PolyForm-Strict-1.0.0`, source-available). Open to inspect, build, and run for personal and noncommercial use; redistribution, competing apps, and commercial use require written permission from the author. Upstream pull requests to `Blacksmith.forge` are welcome; studios or commercial projects interested in shipping with Forge may contact `frumplethrall` directly.
-- **Wine Graphics Driver Bridge (`wine/drv/`):** **GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)** (see [NOTICE](NOTICE)). Compiles against Wine's LGPL-2.1 driver headers; Blacksmith Forge itself (`blacksmith.bsmith`) has zero dependency on Wine and distributes zero upstream Wine binaries.
-- **External Wine Patches & Storefront Scripts:** Blacksmith's Wine patch series (`LGPL-2.1-or-later`) is maintained separately outside `Blacksmith.forge`; optional developer scripts referencing Valve Proton and NotProton (`GPL-3.0`) operate strictly out-of-tree without bundling upstream sources or binaries (see [NOTICE](NOTICE)).
+- **Blacksmith Forge (`Blacksmith.forge` / `blacksmith.bsmith`):** [PolyForm Strict License 1.0.0](LICENSE) (`PolyForm-Strict-1.0.0`, source-available) across 100% of this repository. Open to inspect, build, and run for personal and noncommercial use; redistribution, competing apps, and commercial use require written permission from the author. Upstream pull requests to `Blacksmith.forge` are welcome; studios or commercial projects interested in shipping with Forge may contact `frumplethrall` directly.
+- **External Wine Support (`Blacksmith.vineyard`):** Upstream Wine, Blacksmith's Wine 11.23 patch series, the `wineblacksmith` Wine driver, `darwin_msync`, and `lsteamclient` scripts (`LGPL-2.1-or-later`) live in the separate [frumplethrall/Blacksmith.vineyard](https://github.com/frumplethrall/Blacksmith.vineyard) repository and are downloaded on demand at Wine-install time—zero LGPL or GPL code lives inside `Blacksmith.forge` (see [NOTICE](NOTICE)).
