@@ -609,6 +609,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlot(VkDevice device,
     if (!st || !pPrivateDataSlot) return VK_ERROR_INITIALIZATION_FAILED;
     bs_vk_mutex_lock(&st->lock);
     uint32_t s = ++st->next_slot;
+    if (s == 0u) s = ++st->next_slot;
     bs_vk_mutex_unlock(&st->lock);
     *pPrivateDataSlot = (VkPrivateDataSlot)(uintptr_t)s;
     return VK_SUCCESS;
@@ -695,9 +696,10 @@ static VkResult vk_queue_submit2_one(VkQueue queue, const VkSubmitInfo2 *s2, VkF
     VkPipelineStageFlags wstg_stack[64];
     VkSemaphore          sig_stack[64];
     uint64_t             val_stack[64];
-    uint32_t n  = s2->commandBufferInfoCount;
+    uint32_t n  = s2->pCommandBufferInfos ? s2->commandBufferInfoCount : 0u;
     uint32_t wc = s2->pWaitSemaphoreInfos   ? s2->waitSemaphoreInfoCount   : 0u;
     uint32_t sc = s2->pSignalSemaphoreInfos ? s2->signalSemaphoreInfoCount : 0u;
+    if (n > 1048576u || wc > 1048576u || sc > 1048576u) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
     VkCommandBuffer      *cbs   = (n  <= 64u) ? cbs_stack  : (VkCommandBuffer *)bs_mem_host_alloc(NULL, (size_t)n * sizeof(*cbs), 16u);
     VkSemaphore          *waits = (wc <= 64u) ? wait_stack : (VkSemaphore *)bs_mem_host_alloc(NULL, (size_t)wc * sizeof(*waits), 16u);
@@ -1463,7 +1465,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCopyImageToImage(VkDevice device, const VkCopyI
         bs_vk_fe_pack_img_copy_region(&c, VK_CMD_COPY_IMG, si, di,
                                       &r->srcSubresource, &r->srcOffset,
                                       &r->dstSubresource, &r->dstOffset, &r->extent);
-        (void)bs_vk_client_send_pkt(cli, VK_KIND_HOST_IMG_COPY, &c, (uint32_t)sizeof(c));
+        if (bs_vk_client_send_pkt(cli, VK_KIND_HOST_IMG_COPY, &c, (uint32_t)sizeof(c)) != BS_VK_CLI_OK) {
+            return VK_ERROR_DEVICE_LOST;
+        }
     }
     bs_vk_fe_sync_drain(device);
     return VK_SUCCESS;
@@ -1485,7 +1489,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkTransitionImageLayout(VkDevice device, uint32_t
         pkt.mip_count   = pTransitions[i].subresourceRange.levelCount;
         pkt.base_layer  = pTransitions[i].subresourceRange.baseArrayLayer;
         pkt.layer_count = pTransitions[i].subresourceRange.layerCount;
-        (void)bs_vk_client_send_pkt(cli, VK_KIND_HOST_IMG_TRANSITION, &pkt, (uint32_t)sizeof(pkt));
+        if (bs_vk_client_send_pkt(cli, VK_KIND_HOST_IMG_TRANSITION, &pkt, (uint32_t)sizeof(pkt)) != BS_VK_CLI_OK) {
+            return VK_ERROR_DEVICE_LOST;
+        }
     }
     return VK_SUCCESS;
 }
