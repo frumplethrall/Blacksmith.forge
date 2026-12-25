@@ -948,23 +948,26 @@ install-wine: wine $(LIB_HOST_DYLIB)
 	@if [ ! -f "$(WINE_APP_ROOT)/i386-windows/vulkan-1.dll.stock_bak" ] && [ -f "$(WINE_APP_ROOT)/i386-windows/vulkan-1.dll" ]; then \
 		cp "$(WINE_APP_ROOT)/i386-windows/vulkan-1.dll" "$(WINE_APP_ROOT)/i386-windows/vulkan-1.dll.stock_bak"; \
 	fi
-	rm -f "$(WINE_APP_ROOT)/aarch64-unix/bs_forge_ingress.so" "$(WINE_APP_ROOT)/aarch64-unix/libblacksmith_host.dylib" "$(WINE_APP_ROOT)/aarch64-unix/blacksmith.bsmith" "$(WINE_APP_ROOT)/aarch64-unix/wineblacksmith.so"
+	rm -f "$(WINE_APP_ROOT)/aarch64-unix/bs_forge_ingress.so" "$(WINE_APP_ROOT)/aarch64-unix/libblacksmith_host.dylib" "$(WINE_APP_ROOT)/aarch64-unix/blacksmith.bsmith"
 	cp $(WINE_SO) "$(WINE_APP_ROOT)/aarch64-unix/bs_forge_ingress.so"
 	cp $(LIB_HOST_DYLIB) "$(WINE_APP_ROOT)/aarch64-unix/blacksmith.bsmith"
-	cp $(WINE_DRV_SO) "$(WINE_APP_ROOT)/aarch64-unix/wineblacksmith.so"
 	cp $(WINE_EC_DLL) "$(WINE_APP_ROOT)/aarch64-windows/bs_forge_ingress.dll"
 	cp $(WINE_EC_VK_DLL) "$(WINE_APP_ROOT)/aarch64-windows/vulkan-1.dll"
-	cp wine/drv/aarch64-windows/wineblacksmith.drv "$(WINE_APP_ROOT)/aarch64-windows/wineblacksmith.drv"
 	cp $(WINE_I386_DLL) "$(WINE_APP_ROOT)/i386-windows/bs_forge_ingress.dll"
 	cp $(WINE_I386_VK_DLL) "$(WINE_APP_ROOT)/i386-windows/vulkan-1.dll"
-	cp wine/drv/i386-windows/wineblacksmith.drv "$(WINE_APP_ROOT)/i386-windows/wineblacksmith.drv"
+	@if [ -d "$(VINEYARD_DRV_DIR)" ]; then \
+		rm -f "$(WINE_APP_ROOT)/aarch64-unix/wineblacksmith.so"; \
+		cp "$(VINEYARD_DRV_DIR)/aarch64-unix/wineblacksmith.so" "$(WINE_APP_ROOT)/aarch64-unix/wineblacksmith.so"; \
+		cp "$(VINEYARD_DRV_DIR)/aarch64-windows/wineblacksmith.drv" "$(WINE_APP_ROOT)/aarch64-windows/wineblacksmith.drv"; \
+		cp "$(VINEYARD_DRV_DIR)/i386-windows/wineblacksmith.drv" "$(WINE_APP_ROOT)/i386-windows/wineblacksmith.drv"; \
+	fi
 	@if [ -f "$(BUILD)/lsteamclient/aarch64-unix/lsteamclient.so" ]; then \
 		rm -f "$(WINE_APP_ROOT)/aarch64-unix/lsteamclient.so"; \
 		cp "$(BUILD)/lsteamclient/aarch64-unix/lsteamclient.so" "$(WINE_APP_ROOT)/aarch64-unix/lsteamclient.so"; \
 	fi
-	@echo "Installed Blacksmith C2 ARM64 UnixLib + wineblacksmith.so + ARM64EC & i386 WoW64 PE DLLs into $(WINE_APP_ROOT)"
+	@echo "Installed Blacksmith Forge ARM64 UnixLib + ARM64EC & i386 WoW64 PE DLLs into $(WINE_APP_ROOT)"
 
-install-steam: build-lsteamclient install-wine fetch-vkd3d $(CAST_DYLIBS) $(LIB_HOST_DYLIB) $(RUNNER_CLI)
+install-steam: install-wine fetch-vkd3d $(CAST_DYLIBS) $(LIB_HOST_DYLIB) $(RUNNER_CLI)
 	@rm -rf "$(STEAM_TOOL_DIR)/Patrons" "$(STEAM_TOOL_DIR)/Casts" "$(STEAM_TOOL_DIR)/bin/drv" "$(STEAM_TOOL_DIR)/bin/dxvk" "$(STEAM_TOOL_DIR)/bin/bs_shopkeep_runner" "$(STEAM_TOOL_DIR)/bin/bs_forge_ingress.so" "$(STEAM_TOOL_DIR)/bin/libblacksmith_host.dylib" "$(STEAM_TOOL_DIR)/bin/blacksmith.bsmith" "$(STEAM_TOOL_DIR)/bin/aarch64-unix/bs_forge_ingress.so" "$(STEAM_TOOL_DIR)/bin/aarch64-unix/libblacksmith_host.dylib" "$(STEAM_TOOL_DIR)/bin/aarch64-unix/blacksmith.bsmith" "$(STEAM_TOOL_DIR)/bin/bs_display_seed"
 	@mkdir -p "$(STEAM_TOOL_DIR)/bin/aarch64-unix" "$(STEAM_TOOL_DIR)/bin/arm64ec" "$(STEAM_TOOL_DIR)/bin/i386" "$(STEAM_TOOL_DIR)/bin/drv" "$(STEAM_TOOL_DIR)/bin/vkd3d" "$(STEAM_TOOL_DIR)/Casts" "$(STEAM_TOOL_DIR)/Patrons" "$(STEAM_TOOL_DIR)/Shelves"
 	@rm -rf "$(STEAM_TOOL_DIR)/app-root" "$(STEAM_TOOL_DIR)/notproton-runner" "$(STEAM_TOOL_DIR)/bs_pe_probe.py" "$(STEAM_TOOL_DIR)/bin/x86_64-windows" "$(STEAM_TOOL_DIR)/bin/vulkan-1.dll" "$(STEAM_TOOL_DIR)/bin/aarch64-unix/bs_inproc_forge.so"
@@ -998,7 +1001,10 @@ install-steam: build-lsteamclient install-wine fetch-vkd3d $(CAST_DYLIBS) $(LIB_
 	cp $(WINE_I386_VK_DLL) "$(STEAM_TOOL_DIR)/bin/i386/vulkan-1.dll"
 	cp $(DISP_SEED) "$(STEAM_TOOL_DIR)/bin/bs_display_seed"
 	chmod +x "$(STEAM_TOOL_DIR)/bin/bs_display_seed"
-	cp -R wine/drv/. "$(STEAM_TOOL_DIR)/bin/drv/"
+	@if [ -d "$(VINEYARD_DRV_DIR)" ]; then \
+		cp -R "$(VINEYARD_DRV_DIR)/." "$(STEAM_TOOL_DIR)/bin/drv/"; \
+		codesign --force --sign - "$(STEAM_TOOL_DIR)/bin/drv/aarch64-unix/wineblacksmith.so" >/dev/null 2>&1; \
+	fi
 	@codesign --force --sign - \
 		"$(STEAM_TOOL_DIR)/Casts/vol.bsmith" \
 		"$(STEAM_TOOL_DIR)/bin/bs_shopkeep_runner" \
@@ -1006,8 +1012,7 @@ install-steam: build-lsteamclient install-wine fetch-vkd3d $(CAST_DYLIBS) $(LIB_
 		"$(STEAM_TOOL_DIR)/bin/blacksmith.bsmith" \
 		"$(STEAM_TOOL_DIR)/bin/bs_forge_ingress.so" \
 		"$(STEAM_TOOL_DIR)/bin/aarch64-unix/blacksmith.bsmith" \
-		"$(STEAM_TOOL_DIR)/bin/aarch64-unix/bs_forge_ingress.so" \
-		"$(STEAM_TOOL_DIR)/bin/drv/aarch64-unix/wineblacksmith.so" >/dev/null 2>&1
+		"$(STEAM_TOOL_DIR)/bin/aarch64-unix/bs_forge_ingress.so" >/dev/null 2>&1
 	@if [ -d "$(WINE_APP_BUNDLE)/Contents/SharedSupport/CrossOver/lib/wine" ]; then \
 		ln -sfn "$$(cd "$(WINE_APP_BUNDLE)" && pwd)" "$(STEAM_TOOL_DIR)/BlacksmithWINE.app"; \
 	fi
@@ -1188,10 +1193,6 @@ test: audit $(TBIN)/core_test_harness.o $(TEST_AIR_OBJS) | $(TBIN)
 	@echo "=== [12/17] test_bs_surface_window (pure C23 sealed native macOS surface window) ==="
 	$(CC) $(CFLAGS_STRICT) $(INC_WINDOW) window/tests/test_bs_surface_window.c $(LIB_WIN) $(LIB_BELLOWS) $(LIB_MEM_HOST) $(FW_WINDOW) -lc++ -o $(TBIN)/test_bs_surface_window
 	$(TBIN)/test_bs_surface_window
-
-	@echo "=== [13/17] test_darwin_msync (pure C23 sealed macOS shared-memory NT sync engine) ==="
-	$(CC) $(CFLAGS_STRICT) -Iwine/msync $(INC_BELLOWS) wine/msync/test_darwin_msync.c $(LIB_MSYNC) $(LIB_MEM_HOST) -lpthread -o $(TBIN)/test_darwin_msync
-	$(TBIN)/test_darwin_msync
 
 	@echo "=== [14/17] test_bs_core_metal4_ext + test_bs_core_hw_scope_gpu + test_bs_core_render_gpu + snapshot + overlay_channel (MTL_DEBUG_LAYER=1) ==="
 	$(CXX) $(OBJCXXFLAGS) $(INC_CORE) -Icore/tests core/tests/test_bs_core_metal4_ext.mm $(TBIN)/core_test_harness.o $(TBIN)/test_core_m4ext_air.o $(TBIN)/test_core_m4ext_bin_air.o $(TBIN)/test_core_m4ext_stitch_air.o $(TBIN)/test_m4_core_ext_log_air.o $(LIB_CORE) $(LIB_NIBBLER) $(LIB_BELLOWS) $(FW_CORE) -o $(TBIN)/test_bs_core_metal4_ext
@@ -1486,16 +1487,10 @@ exec("def strip_c(s):\n o,i,n=[],0,len(s)\n while i<n:\n  c=s[i]\n  if c==\"/\" 
 exec("""local_ws = os.path.isdir("../SessionTemplateFolder") and not os.path.islink("../SessionTemplateFolder")\nall_cands = ("../API_INDEX.md", "../APIIndex.md", "API_INDEX.md", "APIIndex.md")\nbad_links = [p for p in all_cands if os.path.islink(p)]\nif bad_links: sys.exit(f"[FAIL] Gate A14: symlinked router forbidden: {bad_links[0]}")\ncands = ("../API_INDEX.md", "../APIIndex.md") if local_ws else all_cands\nidx = next((p for p in cands if os.path.isfile(p)), None)\non_disk = sorted(glob.glob("api_index/*.md"))\nerrs = []\nif idx:\n router_txt = open(idx).read()\n raw_links = re.findall(r"(?:Blacksmith/)?api_index/[A-Za-z0-9_.-]+\\.md", router_txt)\n linked = sorted(set(re.sub(r"^Blacksmith/", "", p) for p in raw_links))\n if idx.startswith("../"):\n  for bp in sorted(set(p for p in raw_links if not p.startswith("Blacksmith/"))):\n   errs.append(f"{idx}: top-level router link `{bp}` must use `Blacksmith/` prefix")\n for p in linked:\n  if not os.path.isfile(p): errs.append(f"{idx}: broken router link to missing `{p}`")\n for p in on_disk:\n  if p not in linked: errs.append(f"{idx}: orphan box index `{p}` not linked in router")\n files = [idx] + [p for p in linked if os.path.isfile(p)]\nelif local_ws:\n sys.exit("[FAIL] Gate A14: top-level ../API_INDEX.md missing!")\nelse:\n if not on_disk: sys.exit("[FAIL] Gate A14: api_index/*.md missing!")\n linked = on_disk\n files = list(on_disk)\nrows = checked = 0; cache = {}; indexed_hdrs = set()\nfor f in files:\n for ln_no, line in enumerate(open(f), 1):\n  if not line.startswith("|"): continue\n  cols = [c.strip() for c in line.strip().strip("|").split("|")]\n  if len(cols) != 4: continue\n  hm = re.search(r"`([A-Za-z0-9_./-]+\\.h(?:pp)?)`", cols[1])\n  if not hm: continue\n  hdr = hm.group(1); rows += 1; indexed_hdrs.add(hdr)\n  if not os.path.isfile(hdr): errs.append(f"{f}:L{ln_no}: header not found: {hdr}"); continue\n  if hdr not in cache: cache[hdr] = open(hdr).read()\n  syms = re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", cols[0])\n  if not syms: errs.append(f"{f}:L{ln_no}: no symbols listed for {hdr}"); continue\n  if len(syms) > 12: errs.append(f"{f}:L{ln_no}: {len(syms)} symbols exceeds 12-symbol row cap")\n  if len(cols[2]) > 200: errs.append(f"{f}:L{ln_no}: Contract col {len(cols[2])} chars > 200")\n  if len(cols[3]) > 160: errs.append(f"{f}:L{ln_no}: Use-instead-of col {len(cols[3])} chars > 160")\n  for sym in syms:\n   checked += 1\n   if not re.search(rf"\\b{re.escape(sym)}\\b", cache[hdr]):\n    errs.append(f"{f}:L{ln_no}: symbol `{sym}` not declared in `{hdr}`")\npub_hdrs = sorted(set(glob.glob("abi/*.h") + glob.glob("*/contract/*.h") + glob.glob("window/include/*.h") + glob.glob("shopkeep/*/include/*.h")))\nfor ph in pub_hdrs:\n if ph not in indexed_hdrs: errs.append(f"unindexed public contract header `{ph}` (add to owning api_index/<box>.md)")\nif checked == 0: sys.exit("[FAIL] Gate A14: API_INDEX.md / api_index/*.md has 0 verified entries!")\nif errs: sys.exit("[FAIL] Gate A14: API_INDEX drift detected:\\n  " + "\\n  ".join(errs))\nlabel = f"{idx} router" if idx else "standalone api_index/*.md"\nprint(f"[PASS] Gate A14: {label} + {len(linked)} box index(es) verified ({rows} rows, {checked}/{checked} symbols live, {len(pub_hdrs)}/{len(pub_hdrs)} public contract headers indexed)")""")'
 	@python3 -c 'import glob, re, sys; \
 exec("""def strip_c(s):\n o, i, n = [], 0, len(s)\n while i < n:\n  c = s[i]\n  if c == "/" and i + 1 < n and s[i + 1] == "/":\n   while i < n and s[i] != "\\n": i += 1\n  elif c == "/" and i + 1 < n and s[i + 1] == "*":\n   i += 2\n   while i + 1 < n and not (s[i] == "*" and s[i + 1] == "/"): o.append("\\n" if s[i] == "\\n" else " "); i += 1\n   i += 2\n  else: o.append(c); i += 1\n return "".join(o)\nh = [f for f in sorted(glob.glob("wine/vk_pe/*.c")) if re.search(r"bs_vk_client_alloc_staging\\([^;]*,\\s*8ull\\b", strip_c(open(f).read()))]\nif h: sys.exit(f"[FAIL] Gate A15a: hardcoded 8ull staging retire epoch in {h}")\nh = [f for f in ["wine/vk_pe/bs_vk_fe_sync.c"] if re.search(r"bs_vk_client_wait_frame\\([^;]*,\\s*30000u?\\b", strip_c(open(f).read()))]\nif h: sys.exit(f"[FAIL] Gate A15b: hardcoded 30000u wait timeout in {h}")\nh = [f for p in ("smelter/src/*.cpp","smelter/src/*.hpp") for f in sorted(glob.glob(p)) if re.search(r"OP_DEMOTE[^0-9]*238\\b|\\b238u?\\b[^\\n]*Demote", open(f).read())]\nif h: sys.exit(f"[FAIL] Gate A15d: stale OpDemote=238 opcode in {h}")\nh = [f for p in ("forge/**/*.c","forge/**/*.cpp","shopkeep/**/*.c","shopkeep/**/*.cpp") for f in sorted(glob.glob(p, recursive=True)) if "/tests/" not in f and re.search(r"\\bgetenv\\s*\\(", strip_c(open(f).read()))]\nif h: sys.exit(f"[FAIL] Gate A15e: stray raw getenv() in forge/shopkeep (use bellows bs_os_getenv): {h}")\nh = [f for p in ("wine/xess_pe/*","wine/fsr_pe/*","wine/dlss_pe/*","wine/*/bs_pe_interop_bind.*") for f in sorted(glob.glob(p))]\nif h: sys.exit(f"[FAIL] Gate A15f: retired vendor upscaler PE/interop files still in Blacksmith (owned by out-of-tree Patrons): {h}")\nprint("[PASS] Gate A15: Wave A-F regression locks clean (0 8ull staging, 0 30000u waits, 0 OpDemote=238, 0 forge/shopkeep raw getenv, 0 legacy vendor upscaler PEs)")""")'
-	@if grep -nE '\bswitch\s*\(' wine/drv/src/bs_drv_input.c; then \
-		echo "[FAIL] Gate A15g: switch statement regressed in wine/drv/src/bs_drv_input.c (keep k_drv_cmd_ops[] table)!"; exit 1; \
-	fi
-	@if ! grep -q 'MOUSEEVENTF_MOVE_NOCOALESCE' wine/drv/src/bs_drv_input.c || ! grep -q 'SEND_HWMSG_RAWINPUT' wine/drv/src/bs_drv_input.c; then \
-		echo "[FAIL] Gate A15g: bs_drv_input.c missing MOUSEEVENTF_MOVE_NOCOALESCE or SEND_HWMSG_RAWINPUT!"; exit 1; \
-	fi
 	@if [ $$(wc -l < window/src/bs_window.swift) -gt 1800 ]; then \
 		echo "[FAIL] Gate A15g: window/src/bs_window.swift exceeds 1800-line ceiling!"; exit 1; \
 	fi
-	@echo "[PASS] Gate A15g: Raw mouse + input driver locks clean (0 switch in bs_drv_input.c, SEND_HWMSG_RAWINPUT + NOCOALESCE active, bs_window.swift <=1800L)"
+	@echo "[PASS] Gate A15g: Native window lock clean (window/src/bs_window.swift <=1800L; Wine input driver moved to Blacksmith.vineyard)"
 	@if nm $(VK_ICD_DYLIB) $(WINE_SO) 2>/dev/null | grep -iE 'spvc_|spirv_cross' || otool -L $(VK_ICD_DYLIB) $(WINE_SO) 2>/dev/null | grep -i 'spirv-cross'; then \
 		echo "[FAIL] Gate A16a: SPIRV-Cross symbol or dylib linked into $(VK_ICD_DYLIB) or $(WINE_SO)!"; exit 1; \
 	fi
@@ -1525,12 +1520,14 @@ exec("""def strip_c(s):\n o, i, n = [], 0, len(s)\n while i < n:\n  c = s[i]\n  
 	            "$(RUNTIME_DIR)/bin/blacksmith_vk_icd.bsmith" \
 	            "$(RUNTIME_DIR)/bin/blacksmith_vk_khronos.bsmith" \
 	            "$(RUNTIME_DIR)/bin/bs_display_seed" \
-	            "$(RUNTIME_DIR)/bin/drv/aarch64-unix/wineblacksmith.so" \
 	            "$(RUNTIME_DIR)/Casts/vol.bsmith"; do \
 		if [ ! -f "$$bin" ]; then echo "[FAIL] Gate A22a: missing runtime payload $$bin"; exit 1; fi; \
 		bad=$$(otool -L "$$bin" | tail -n +2 | grep -vE '^[[:space:]]*(/System/|/usr/lib/|@rpath/|@loader_path/)' || true); \
 		if [ -n "$$bad" ]; then echo "[FAIL] Gate A22a: non-system dylib in $$bin: $$bad"; exit 1; fi; \
 	done
+	@if [ -e "$(RUNTIME_DIR)/bin/drv" ] || [ -e "$(RUNTIME_DIR)/Shelves/shelf_wine1123" ]; then \
+		echo "[FAIL] Gate A22a: Vineyard LGPL Wine driver or shelf_wine1123 leaked into Forge runtime $(RUNTIME_DIR)!"; exit 1; \
+	fi
 	@for bsm in "$(RUNTIME_DIR)/bin/blacksmith.bsmith" \
 	            "$(RUNTIME_DIR)/bin/blacksmith_vk_icd.bsmith" \
 	            "$(RUNTIME_DIR)/bin/blacksmith_vk_khronos.bsmith" \
@@ -1545,8 +1542,7 @@ exec("""def strip_c(s):\n o, i, n = [], 0, len(s)\n while i < n:\n  c = s[i]\n  
 	@if ! grep -q '"./blacksmith_vk_icd.bsmith"' "$(RUNTIME_DIR)/bin/blacksmith_icd.json"; then \
 		echo "[FAIL] Gate A22a: blacksmith_icd.json must point to ./blacksmith_vk_icd.bsmith"; exit 1; \
 	fi
-	@for shf in "$(RUNTIME_DIR)/Shelves/shelf_wine1123/shelf.conf" \
-	            "$(RUNTIME_DIR)/Shelves/shelf_vkd3d/shelf.conf" \
+	@for shf in "$(RUNTIME_DIR)/Shelves/shelf_vkd3d/shelf.conf" \
 	            "$(RUNTIME_DIR)/patrons.conf" \
 	            "$(RUNTIME_DIR)/steam-tool/run" \
 	            "$(RUNTIME_DIR)/steam-tool/toolmanifest.vdf"; do \
@@ -1622,8 +1618,8 @@ test-wine: audit install-wine | $(TBIN)
 	@WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=d" ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /t REG_SZ /d blacksmith /f >/dev/null 2>&1
 	@WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wineserver -w
 	@WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wineserver -k 2>/dev/null || true
-	@cp -f wine/drv/aarch64-windows/wineblacksmith.drv "$(CURDIR)/$(BUILD)/test_wine_pfx/drive_c/windows/system32/wineblacksmith.drv"
-	@BLACKSMITH_PATRONS_DIR="$(BLACKSMITH_PATRONS_DIR)" MTL_DEBUG_LAYER=1 WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx WINEDEBUG=-all WINEDLLOVERRIDES="winemac.drv=d;mscoree,mshtml=d" WINEDLLPATH="$(CURDIR)/$(BUILD):$(CURDIR)/wine/drv" P_GDI_HEADLESS=1 P_GDI_TRACE=/tmp/bs_make_gdi_trace.log BS_WINEDRV_LOG=1 ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wine $(TBIN)/test_bs_wine_gdi_window.exe 2>/tmp/bs_make_winedrv.log
+	@cp -f "$(VINEYARD_DRV_DIR)/aarch64-windows/wineblacksmith.drv" "$(CURDIR)/$(BUILD)/test_wine_pfx/drive_c/windows/system32/wineblacksmith.drv"
+	@BLACKSMITH_PATRONS_DIR="$(BLACKSMITH_PATRONS_DIR)" MTL_DEBUG_LAYER=1 WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx WINEDEBUG=-all WINEDLLOVERRIDES="winemac.drv=d;mscoree,mshtml=d" WINEDLLPATH="$(CURDIR)/$(BUILD):$(VINEYARD_DRV_DIR)" P_GDI_HEADLESS=1 P_GDI_TRACE=/tmp/bs_make_gdi_trace.log BS_WINEDRV_LOG=1 ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wine $(TBIN)/test_bs_wine_gdi_window.exe 2>/tmp/bs_make_winedrv.log
 	@WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wineserver -k 2>/dev/null || true
 	@grep -q "CREATE id=" /tmp/bs_make_gdi_trace.log && grep -q "FLUSH id=" /tmp/bs_make_gdi_trace.log && grep -q "TITLE id=" /tmp/bs_make_gdi_trace.log && grep -q "FRAME id=" /tmp/bs_make_gdi_trace.log && grep -q "DESTROY id=" /tmp/bs_make_gdi_trace.log && grep -q "SetCursor hcur=.* 4x4 hot=(1,2) pub=1" /tmp/bs_make_winedrv.log && grep -q "SetCursor hcur=.* 4x4 hot=(1,1) pub=1" /tmp/bs_make_winedrv.log && grep -q "SetCursor -> HIDDEN" /tmp/bs_make_winedrv.log && grep -q "GetCursorInfo -> HIDDEN" /tmp/bs_make_winedrv.log && grep -q "ClipCursor .* -> mode=2" /tmp/bs_make_winedrv.log && grep -q "ClipCursor .* -> mode=1" /tmp/bs_make_winedrv.log && grep -q "ClipCursor .* -> mode=0" /tmp/bs_make_winedrv.log && echo "[PASS] VERIFIED Win32 GDI + Cursor + ClipCursor -> wineblacksmith.so -> Forge gdi.v1 (CREATE+FLUSH+TITLE+FRAME+DESTROY+CURSOR+CLIP 2/1/0)"
 	@echo "=== [WINE E2E 8/14] test_bs_wine_surface_extent.exe (VK_KHR_win32_surface HWND client-rect extent, MTL_DEBUG_LAYER=1) ==="
@@ -1650,9 +1646,9 @@ test-wine: audit install-wine | $(TBIN)
 	@WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=d" ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /t REG_SZ /d blacksmith /f >/dev/null 2>&1
 	@WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wineserver -w
 	@WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wineserver -k 2>/dev/null || true
-	@cp -f wine/drv/aarch64-windows/wineblacksmith.drv "$(CURDIR)/$(BUILD)/test_wine_pfx/drive_c/windows/system32/wineblacksmith.drv"
+	@cp -f "$(VINEYARD_DRV_DIR)/aarch64-windows/wineblacksmith.drv" "$(CURDIR)/$(BUILD)/test_wine_pfx/drive_c/windows/system32/wineblacksmith.drv"
 	@cp -f build/arm64ec/bs_forge_ingress.dll "$(CURDIR)/$(BUILD)/test_wine_pfx/drive_c/windows/system32/bs_forge_ingress.dll"
-	@BLACKSMITH_PATRONS_DIR="$(BLACKSMITH_PATRONS_DIR)" MTL_DEBUG_LAYER=1 WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx WINEDEBUG=-all WINEDLLOVERRIDES="bs_forge_ingress=n;winemac.drv=d;mscoree,mshtml=d" WINEDLLPATH="$(CURDIR)/$(BUILD):$(CURDIR)/wine/drv" P_GDI_HEADLESS=1 BS_WINEDRV_LOG=1 ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wine $(TBIN)/test_bs_wine_raw_mouse.exe 2>/tmp/bs_make_raw_winedrv.log
+	@BLACKSMITH_PATRONS_DIR="$(BLACKSMITH_PATRONS_DIR)" MTL_DEBUG_LAYER=1 WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx WINEDEBUG=-all WINEDLLOVERRIDES="bs_forge_ingress=n;winemac.drv=d;mscoree,mshtml=d" WINEDLLPATH="$(CURDIR)/$(BUILD):$(VINEYARD_DRV_DIR)" P_GDI_HEADLESS=1 BS_WINEDRV_LOG=1 ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wine $(TBIN)/test_bs_wine_raw_mouse.exe 2>/tmp/bs_make_raw_winedrv.log
 	@WINEPREFIX=$(CURDIR)/$(BUILD)/test_wine_pfx ../BlacksmithWINE.app/Contents/SharedSupport/CrossOver/bin/wineserver -k 2>/dev/null || true
 	@grep -q "ClipCursor reset=0 clip=0x[1-9a-f].* -> mode=2" /tmp/bs_make_raw_winedrv.log && grep -q "ClipCursor .* clip=0x0 -> mode=0" /tmp/bs_make_raw_winedrv.log && echo "[PASS] VERIFIED Raw-Input full-window ClipCursor auto-lock (mode=2) and release (mode=0)"
 	@rm -rf $(CURDIR)/$(BUILD)/test_wine_pfx /tmp/bs_make_par.log /tmp/bs_make_drain_stats.txt /tmp/bs_make_gdi_trace.log /tmp/bs_make_raw_winedrv.log
@@ -1716,10 +1712,8 @@ test-wine-32: wine | $(TBIN)
 	@bash -o pipefail -c 'BLACKSMITH_PATRONS_DIR="$(BLACKSMITH_PATRONS_DIR)" MTL_DEBUG_LAYER=1 DXVK_LOG_PATH=none DXVK_LOG_LEVEL=info ./scripts/run_c2.sh --headless --dxvk --use-build --prefix $(CURDIR)/$(BUILD)/test_vk32_pfx $(TBIN)/test_bs_wine_dxvk_d3d11_x86.exe 2>&1 | grep -v "wineusb:"'
 	@rm -rf $(CURDIR)/$(BUILD)/test_vk32_pfx
 
-build-lsteamclient: | $(BUILD)
-	./scripts/build_lsteamclient.sh
-
-test-lsteamclient-32: build-lsteamclient | $(TBIN)
+test-lsteamclient-32: | $(TBIN)
+	@"$(VINEYARD_DIR)/scripts/build_lsteamclient.sh"
 	$(MINGW32) $(CFLAGS_PE) wine/tests/test_bs_wine_lsteamclient32.c -o $(TBIN)/test_bs_wine_lsteamclient32.exe
 	@rm -rf $(CURDIR)/$(BUILD)/test_lsc32_run
 	@mkdir -p $(CURDIR)/$(BUILD)/test_lsc32_run/dlls/i386-windows $(CURDIR)/$(BUILD)/test_lsc32_run/dlls/aarch64-unix
