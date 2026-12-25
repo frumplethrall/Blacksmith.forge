@@ -122,36 +122,32 @@ static void cmd_draw_apply_pending_pso(bs_core_cmd_enc_t *e) {
     }
 
     bs_pso_id sid = e->pending_standin_id;
-    int standin_has_info = 0;
-    id<MTLRenderPipelineState> standin = nil;
+    int used_standin = 0;
+    id<MTLRenderPipelineState> resolved = nil;
     if (BS_PSO_ID_IS_VALID(sid)) {
-        standin = core_shader_copy_pso_info(cmd->shader, sid, &info, mf_ptr);
-        standin_has_info = (standin != nil) ? 1 : 0;
+        resolved = core_shader_copy_pso_info(cmd->shader, sid, &info, mf_ptr);
+        used_standin = (resolved != nil) ? 1 : 0;
     }
-    if (standin == nil && !BS_PSO_ID_IS_VALID(pid) && BS_PSO_ID_IS_VALID(sid)) {
-        standin = core_shader_wait_pso(cmd->shader, sid);
+    if (resolved == nil) {
+        resolved = core_shader_wait_pso_or_standin(cmd->shader, pid, sid, &info, mf_ptr, &used_standin);
     }
-    if (standin != nil) {
-        if (cmd->cfg.stat_standin_fallbacks) {
-            __atomic_fetch_add(cmd->cfg.stat_standin_fallbacks, 1ull, __ATOMIC_RELAXED);
-        }
-        if (e->bound_pso_id.raw != sid.raw) {
-            if (__builtin_expect(cap_on, 0)) {
-                bs_nibbler_fault(cmd->nibbler, "core.contract", BS_NIB_LEVEL_INFO, "standin_pso_used",
-                                 __func__, dslot, CORE_CMD_ID_SLOT(sid.raw), BS_NIB_FMT_U32, "pid_gen", dgen);
+    if (resolved != nil) {
+        if (used_standin) {
+            if (cmd->cfg.stat_standin_fallbacks) {
+                __atomic_fetch_add(cmd->cfg.stat_standin_fallbacks, 1ull, __ATOMIC_RELAXED);
             }
-            cmd_draw_bind_pso_obj(e, standin, sid, CORE_CMD_ID_SLOT(sid.raw), CORE_CMD_ID_PSO_GEN(sid.raw),
-                                  standin_has_info ? &info : NULL, standin_has_info ? mf_ptr : NULL);
+            if (e->bound_pso_id.raw != sid.raw) {
+                if (__builtin_expect(cap_on, 0)) {
+                    bs_nibbler_fault(cmd->nibbler, "core.contract", BS_NIB_LEVEL_INFO, "standin_pso_used",
+                                     __func__, dslot, CORE_CMD_ID_SLOT(sid.raw), BS_NIB_FMT_U32, "pid_gen", dgen);
+                }
+                cmd_draw_bind_pso_obj(e, resolved, sid, CORE_CMD_ID_SLOT(sid.raw), CORE_CMD_ID_PSO_GEN(sid.raw),
+                                      &info, mf_ptr);
+            }
+        } else {
+            cmd_draw_bind_pso_obj(e, resolved, pid, dslot, dgen, &info, mf_ptr);
         }
-        [standin release];
-        return;
-    }
-
-    id<MTLRenderPipelineState> waited = BS_PSO_ID_IS_VALID(pid)
-                                            ? core_shader_wait_pso(cmd->shader, pid) : nil;
-    if (waited != nil) {
-        cmd_draw_bind_pso_obj(e, waited, pid, dslot, dgen, NULL, NULL);
-        [waited release];
+        [resolved release];
     } else {
         e->bound_pso_id.raw         = 0ull;
         e->bound_pso_diag_slot      = 0u;
