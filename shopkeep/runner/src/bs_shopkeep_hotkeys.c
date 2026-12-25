@@ -497,19 +497,56 @@ int bs_shopkeep_hotkeys_load_patron_file(const char *conf_path,
     return BS_HOTKEYS_OK;
 }
 
-static int hk_has_conflict(const bs_window_hotkey_table_t *table) {
-    for (uint32_t i = 0u; i < BS_WINDOW_HOTKEY_COUNT; i++) {
-        const bs_window_hotkey_bind_t *a = &table->bindings[i];
-        if (a->keycode == BS_WINDOW_KEYCODE_UNBOUND) continue;
-        uint16_t am = (uint16_t)(a->modifiers & BS_HOTKEYS_MOD_MASK);
-        for (uint32_t j = i + 1u; j < BS_WINDOW_HOTKEY_COUNT; j++) {
-            const bs_window_hotkey_bind_t *b = &table->bindings[j];
-            if (b->keycode == BS_WINDOW_KEYCODE_UNBOUND) continue;
-            uint16_t bm = (uint16_t)(b->modifiers & BS_HOTKEYS_MOD_MASK);
-            if (a->keycode == b->keycode && am == bm) return 1;
+static int hk_binds_match(const bs_window_hotkey_bind_t *a, const bs_window_hotkey_bind_t *b) {
+    if (!a || !b || a->keycode == BS_WINDOW_KEYCODE_UNBOUND || b->keycode == BS_WINDOW_KEYCODE_UNBOUND) return 0;
+    return (a->keycode == b->keycode &&
+            (uint16_t)(a->modifiers & BS_HOTKEYS_MOD_MASK) ==
+                (uint16_t)(b->modifiers & BS_HOTKEYS_MOD_MASK)) ? 1 : 0;
+}
+
+void bs_shopkeep_hotkeys_merge_patron_overrides(bs_window_patron_hotkey_table_t *base,
+                                                const bs_window_patron_hotkey_table_t *overrides) {
+    if (!base || !overrides || overrides->size != (uint32_t)sizeof(*overrides)) return;
+    uint32_t nb = (base->count <= BS_PATRON_HOTKEY_TABLE_MAX) ? base->count : BS_PATRON_HOTKEY_TABLE_MAX;
+    uint32_t no = (overrides->count <= BS_PATRON_HOTKEY_TABLE_MAX) ? overrides->count : BS_PATRON_HOTKEY_TABLE_MAX;
+    for (uint32_t i = 0u; i < nb; i++) {
+        for (uint32_t j = 0u; j < no; j++) {
+            if (strcmp(base->entries[i].patron_stem, overrides->entries[j].patron_stem) == 0 &&
+                strcmp(base->entries[i].action_id, overrides->entries[j].action_id) == 0) {
+                base->entries[i].bind = overrides->entries[j].bind;
+                break;
+            }
         }
     }
-    return 0;
+}
+
+int bs_shopkeep_hotkeys_check_conflicts(const bs_window_hotkey_table_t *core,
+                                        const bs_window_patron_hotkey_table_t *patrons) {
+    if (core && core->size != (uint32_t)sizeof(*core)) return BS_HOTKEYS_ERR_INVALID;
+    if (patrons && (patrons->size != (uint32_t)sizeof(*patrons) ||
+                    patrons->count > BS_PATRON_HOTKEY_TABLE_MAX)) {
+        return BS_HOTKEYS_ERR_INVALID;
+    }
+    if (core) {
+        for (uint32_t i = 0u; i < BS_WINDOW_HOTKEY_COUNT; i++) {
+            for (uint32_t j = i + 1u; j < BS_WINDOW_HOTKEY_COUNT; j++) {
+                if (hk_binds_match(&core->bindings[i], &core->bindings[j])) return BS_HOTKEYS_ERR_CONFLICT;
+            }
+        }
+    }
+    if (patrons) {
+        for (uint32_t i = 0u; i < patrons->count; i++) {
+            if (core) {
+                for (uint32_t c = 0u; c < BS_WINDOW_HOTKEY_COUNT; c++) {
+                    if (hk_binds_match(&patrons->entries[i].bind, &core->bindings[c])) return BS_HOTKEYS_ERR_CONFLICT;
+                }
+            }
+            for (uint32_t j = i + 1u; j < patrons->count; j++) {
+                if (hk_binds_match(&patrons->entries[i].bind, &patrons->entries[j].bind)) return BS_HOTKEYS_ERR_CONFLICT;
+            }
+        }
+    }
+    return BS_HOTKEYS_OK;
 }
 
 static void hk_ensure_parent_dir(const char *file_path) {
@@ -529,7 +566,9 @@ int bs_shopkeep_hotkeys_save_file(const char *conf_path,
         table->size != (uint32_t)sizeof(*table)) {
         return BS_HOTKEYS_ERR_INVALID;
     }
-    if (hk_has_conflict(table)) return BS_HOTKEYS_ERR_CONFLICT;
+    if (bs_shopkeep_hotkeys_check_conflicts(table, NULL) != BS_HOTKEYS_OK) {
+        return BS_HOTKEYS_ERR_CONFLICT;
+    }
 
     char out[2048];
     size_t pos = 0u;
