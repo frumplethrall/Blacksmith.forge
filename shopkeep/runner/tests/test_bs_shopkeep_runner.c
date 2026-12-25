@@ -206,6 +206,56 @@ static void write_synth_pe_delay(const char *path, uint16_t machine, int is_pe64
     (void)bs_os_file_close(f);
 }
 
+static void write_synth_pe_icon(const char *path) {
+    bs_os_file_t *f = bs_os_file_open(path, BS_OS_FILE_WRITE_TRUNC);
+    CHECK(f != NULL, "create synth icon PE %s", path);
+    uint8_t hdr[0x400], rsrc[0x400];
+    (void)bs_mem_zero(NULL, hdr, sizeof(hdr));
+    (void)bs_mem_zero(NULL, rsrc, sizeof(rsrc));
+    hdr[0] = 'M'; hdr[1] = 'Z'; wr32(hdr + 0x3Cu, 0x80u);
+    uint8_t *pe = hdr + 0x80u;
+    pe[0] = 'P'; pe[1] = 'E'; wr16(pe + 4u, 0x014Cu); wr16(pe + 6u, 1u); wr16(pe + 20u, 0xE0u);
+    uint8_t *opt = pe + 24u;
+    wr16(opt, 0x10Bu); wr32(opt + 92u, 16u);
+    wr32(opt + 96u + 2u * 8u, 0x2000u); wr32(opt + 96u + 2u * 8u + 4u, sizeof(rsrc));
+    uint8_t *sec0 = opt + 0xE0u;
+    (void)bs_mem_copy(NULL, sec0, 8u, ".rsrc\0\0\0", 8u);
+    wr32(sec0 + 12u, 0x2000u); wr32(sec0 + 16u, sizeof(rsrc)); wr32(sec0 + 20u, 0x400u);
+    /* Root dir @0x000 -> RT_ICON(3) @0x020, RT_GROUP_ICON(14) @0x050 */
+    wr16(rsrc + 0x00Cu + 2u, 2u);
+    wr32(rsrc + 0x010u, 3u);  wr32(rsrc + 0x014u, 0x80000020u);
+    wr32(rsrc + 0x018u, 14u); wr32(rsrc + 0x01Cu, 0x80000050u);
+    /* RT_ICON dir @0x020 -> id=1 @0x080, id=2 @0x0A0 */
+    wr16(rsrc + 0x02Eu, 2u);
+    wr32(rsrc + 0x030u, 1u); wr32(rsrc + 0x034u, 0x80000080u);
+    wr32(rsrc + 0x038u, 2u); wr32(rsrc + 0x03Cu, 0x800000A0u);
+    /* RT_GROUP_ICON dir @0x050 -> id=101 @0x0C0 */
+    wr16(rsrc + 0x05Eu, 1u); wr32(rsrc + 0x060u, 101u); wr32(rsrc + 0x064u, 0x800000C0u);
+    /* Lang dirs -> data entries @0x0E0, @0x0F0, @0x100 */
+    wr16(rsrc + 0x08Eu, 1u); wr32(rsrc + 0x090u, 0x0409u); wr32(rsrc + 0x094u, 0x0E0u);
+    wr16(rsrc + 0x0AEu, 1u); wr32(rsrc + 0x0B0u, 0x0409u); wr32(rsrc + 0x0B4u, 0x0F0u);
+    wr16(rsrc + 0x0CEu, 1u); wr32(rsrc + 0x0D0u, 0x0409u); wr32(rsrc + 0x0D4u, 0x100u);
+    /* Data entries: icon#1 (64B @0x200), icon#2 (120B @0x260), group (34B @0x120) */
+    wr32(rsrc + 0x0E0u, 0x2200u); wr32(rsrc + 0x0E4u, 64u);
+    wr32(rsrc + 0x0F0u, 0x2260u); wr32(rsrc + 0x0F4u, 120u);
+    wr32(rsrc + 0x100u, 0x2120u); wr32(rsrc + 0x104u, 34u);
+    /* GRPICONDIR @0x120: entry 0 = 2x2 8bpp (id 1), entry 1 = 4x4 32bpp (id 2) */
+    wr16(rsrc + 0x122u, 1u); wr16(rsrc + 0x124u, 2u);
+    rsrc[0x126u] = 2u; rsrc[0x127u] = 2u; wr16(rsrc + 0x12Au, 1u); wr16(rsrc + 0x12Cu, 8u);
+    wr32(rsrc + 0x12Eu, 64u);  wr16(rsrc + 0x132u, 1u);
+    rsrc[0x134u] = 4u; rsrc[0x135u] = 4u; wr16(rsrc + 0x138u, 1u); wr16(rsrc + 0x13Au, 32u);
+    wr32(rsrc + 0x13Cu, 120u); wr16(rsrc + 0x140u, 2u);
+    /* Valid 2x2 DIB @0x200 and valid 4x4 32bpp DIB @0x260 */
+    wr32(rsrc + 0x200u, 40u); wr32(rsrc + 0x204u, 2u); wr32(rsrc + 0x208u, 4u);
+    wr16(rsrc + 0x20Cu, 1u);  wr16(rsrc + 0x20Eu, 8u); rsrc[0x228u] = 0x11u;
+    wr32(rsrc + 0x260u, 40u); wr32(rsrc + 0x264u, 4u); wr32(rsrc + 0x268u, 8u);
+    wr16(rsrc + 0x26Cu, 1u);  wr16(rsrc + 0x26Eu, 32u);
+    (void)bs_mem_fill(NULL, rsrc + 0x288u, 0xFFu, 64u);
+    (void)bs_os_file_write(f, hdr, sizeof(hdr));
+    (void)bs_os_file_write(f, rsrc, sizeof(rsrc));
+    (void)bs_os_file_close(f);
+}
+
 static int plan_has_stage(const bs_shelf_plan_t *p, const char *dll, int is_wow64) {
     for (uint32_t i = 0u; i < p->stage_count; i++) {
         if (p->stage_ops[i].is_wow64 == is_wow64 &&
@@ -362,7 +412,26 @@ static void test_t2_pe_probe(const char *tmp_dir) {
           info.import_count == 0u && info.delay_import_count == 1u,
           "delay32 VA mask=0x%x imp=%u dly=%u", info.api_mask, info.import_count, info.delay_import_count);
 
-    printf("[PASS] T2: bs_shopkeep_pe_probe x86, >5 MiB x64+DLSS, ARM64, ARM64EC CHPE, D3D12 & delay-load\n");
+    /* 6. PE RT_GROUP_ICON extraction, resolution/bpp sorting, and idempotent caching */
+    char p_ico_pe[1024], ico_none[1024], ico_out[1024];
+    snprintf(p_ico_pe, sizeof(p_ico_pe), "%s/with_icon.exe", pe_dir);
+    snprintf(ico_none, sizeof(ico_none), "%s/none.ico", pe_dir);
+    snprintf(ico_out, sizeof(ico_out), "%s/extracted.ico", pe_dir);
+    write_synth_pe_icon(p_ico_pe);
+    CHECK(bs_shopkeep_pe_extract_icon_ico(p_x86, ico_none) == -1, "iconless PE returns -1");
+    CHECK(bs_shopkeep_pe_extract_icon_ico(p_ico_pe, ico_out) == 1, "extract icon first write == 1");
+    CHECK(bs_shopkeep_pe_extract_icon_ico(p_ico_pe, ico_out) == 0, "extract icon unchanged == 0");
+    size_t ico_sz = 0u;
+    uint8_t *ico_buf = (uint8_t *)bs_os_read_file_alloc(NULL, ico_out, 4096u, &ico_sz);
+    CHECK(ico_buf != NULL && ico_sz == 6u + 32u + 120u + 64u, "ico size=%zu", ico_sz);
+    CHECK(ico_buf[2] == 1u && ico_buf[4] == 2u, "ico header count=%u", ico_buf[4]);
+    CHECK(ico_buf[6] == 4u && ico_buf[7] == 4u && ico_buf[12] == 32u,
+          "largest 4x4 32bpp sorted first: %ux%u %ubpp", ico_buf[6], ico_buf[7], ico_buf[12]);
+    CHECK(ico_buf[22] == 2u && ico_buf[23] == 2u && ico_buf[28] == 8u,
+          "smaller 2x2 8bpp sorted second: %ux%u %ubpp", ico_buf[22], ico_buf[23], ico_buf[28]);
+    bs_mem_host_free(NULL, ico_buf);
+
+    printf("[PASS] T2: bs_shopkeep_pe_probe x86, >5 MiB x64+DLSS, ARM64, ARM64EC CHPE, D3D12, delay-load & icon\n");
 }
 
 static void mk_wine_patron_raw(const char *pdir, const char *stem, const char *conf_extra) {
