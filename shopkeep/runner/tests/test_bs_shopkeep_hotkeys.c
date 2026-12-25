@@ -8,6 +8,7 @@
 #include "bs_bellows_os.h"
 #include "bs_shopkeep_host.h"
 #include "bs_shopkeep_hotkeys.h"
+#include "bs_shopkeep_patron_manifest.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -155,10 +156,90 @@ static void test_save_load_conflict_and_resolve(void) {
     (void)bs_os_remove_tree(tmp_dir);
 }
 
+static void test_patron_manifest_and_combined_hotkeys(void) {
+    char tmp_dir[256], res_dir[320], man_path[384], conf_path[320];
+    (void)snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/bs_patron_hk_test_%u", (unsigned)bs_os_pid());
+    (void)snprintf(res_dir, sizeof(res_dir), "%s/demo.patron/Contents/Resources", tmp_dir);
+    (void)snprintf(man_path, sizeof(man_path), "%s/manifest.conf", res_dir);
+    (void)snprintf(conf_path, sizeof(conf_path), "%s/hotkeys.conf", tmp_dir);
+    (void)bs_os_remove_tree(tmp_dir);
+    CHECK(bs_os_mkdir_p(res_dir) == 0, "mkdir synthetic patron bundle");
+
+    static const char kManifest[] =
+        "schema = 1\nstem = demo\ntitle = Demo Patron\n"
+        "hotkey = toggle_panel | Toggle Panel | Ctrl+Opt+M\n"
+        "hotkey = play_pause | Play / Pause | Ctrl+Opt+Space\n"
+        "hotkey = mute_alt | Mute | None\n"
+        "hotkey = ../bad | Bad Action | Ctrl+Opt+A\n"
+        "hotkey = bad_spec | Bad Spec | BogusKey\n"
+        "hotkey = toggle_panel | Toggle Demo Panel | Ctrl+Opt+N\n";
+    CHECK(bs_os_write_file_atomic(man_path, kManifest, sizeof(kManifest) - 1u) == 0, "write manifest");
+
+    char bundle_dir[320];
+    (void)snprintf(bundle_dir, sizeof(bundle_dir), "%s/demo.patron", tmp_dir);
+    bs_patron_hotkey_spec_t spec;
+    CHECK(bs_shopkeep_patron_inspect_hotkeys(bundle_dir, &spec) == BS_PATRON_MANIFEST_OK,
+          "inspect patron hotkeys");
+    CHECK(spec.count == 3u, "valid+dedup patron hotkey count == 3");
+    CHECK(strcmp(spec.items[0].action_id, "toggle_panel") == 0 &&
+          strcmp(spec.items[0].label, "Toggle Demo Panel") == 0 &&
+          spec.items[0].default_bind.keycode == 0x2Du, "dedup updated toggle_panel to Ctrl+Opt+N");
+    CHECK(strcmp(spec.items[1].action_id, "play_pause") == 0 &&
+          spec.items[1].default_bind.keycode == 0x31u, "play_pause Ctrl+Opt+Space");
+    CHECK(spec.items[2].default_bind.keycode == BS_WINDOW_KEYCODE_UNBOUND, "mute_alt None");
+
+    bs_window_hotkey_table_t core;
+    bs_shopkeep_hotkeys_defaults(&core);
+    bs_window_patron_hotkey_table_t pat;
+    bs_shopkeep_hotkeys_patron_table_init(&pat);
+    pat.count = 2u;
+    (void)snprintf(pat.entries[0].patron_stem, sizeof(pat.entries[0].patron_stem), "demo");
+    (void)snprintf(pat.entries[0].action_id, sizeof(pat.entries[0].action_id), "toggle_panel");
+    pat.entries[0].bind = spec.items[0].default_bind;
+    (void)snprintf(pat.entries[1].patron_stem, sizeof(pat.entries[1].patron_stem), "demo");
+    (void)snprintf(pat.entries[1].action_id, sizeof(pat.entries[1].action_id), "play_pause");
+    pat.entries[1].bind = spec.items[1].default_bind;
+    CHECK(bs_shopkeep_hotkeys_check_conflicts(&core, &pat) == BS_HOTKEYS_OK, "no conflict");
+
+    /* Core-vs-Patron conflict must fail */
+    bs_window_patron_hotkey_table_t bad = pat;
+    bad.entries[0].bind = core.bindings[0];
+    CHECK(bs_shopkeep_hotkeys_save_all_file(conf_path, &core, &bad) == BS_HOTKEYS_ERR_CONFLICT,
+          "reject core-vs-patron conflict");
+
+    /* Patron-vs-Patron conflict must fail */
+    bad = pat;
+    bad.entries[1].bind = bad.entries[0].bind;
+    CHECK(bs_shopkeep_hotkeys_check_conflicts(&core, &bad) == BS_HOTKEYS_ERR_CONFLICT,
+          "reject patron-vs-patron conflict");
+
+    /* Save combined, then update core via legacy save_file and verify Patron lines survive */
+    CHECK(bs_shopkeep_hotkeys_save_all_file(conf_path, &core, &pat) == BS_HOTKEYS_OK,
+          "save combined hotkeys");
+    core.bindings[0].keycode = 0x6Du; /* F10 */
+    core.bindings[0].modifiers = BS_WINDOW_MOD_NONE;
+    CHECK(bs_shopkeep_hotkeys_save_file(conf_path, &core) == BS_HOTKEYS_OK,
+          "legacy save_file succeeds");
+
+    bs_window_patron_hotkey_table_t loaded_pat;
+    CHECK(bs_shopkeep_hotkeys_load_patron_file(conf_path, &loaded_pat) == BS_HOTKEYS_OK,
+          "load preserved patron overrides");
+    CHECK(loaded_pat.count == 2u && loaded_pat.entries[0].bind.keycode == 0x2Du &&
+          loaded_pat.entries[1].bind.keycode == 0x31u, "legacy save_file preserved patron lines");
+
+    /* Merge overrides onto defaults */
+    bs_window_patron_hotkey_table_t base = pat;
+    base.entries[0].bind.keycode = BS_WINDOW_KEYCODE_UNBOUND;
+    bs_shopkeep_hotkeys_merge_patron_overrides(&base, &loaded_pat);
+    CHECK(base.entries[0].bind.keycode == 0x2Du, "merge restored override binding");
+    (void)bs_os_remove_tree(tmp_dir);
+}
+
 int main(void) {
     test_defaults_and_metadata();
     test_parse_and_format_roundtrip();
     test_save_load_conflict_and_resolve();
+    test_patron_manifest_and_combined_hotkeys();
     if (g_fail != 0) {
         fprintf(stderr, "test_bs_shopkeep_hotkeys: %d failures\n", g_fail);
         return 1;
