@@ -1133,37 +1133,25 @@ static int wait_all_park_multi(darwin_msync_t *ctx, uint32_t tid, uint32_t blk_s
     return src;
 }
 
-/* Atomic, deadlock-free WaitAll (locks all unique slots in strictly ascending slot-index order!). */
-static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
-                           uint32_t count, const uint32_t *slots, uint32_t alert_slot,
-                           uint64_t timeout_ns, uint32_t *out_index) {
+static int wait_all_prepare_slots(darwin_msync_t *ctx, uint32_t caller_tid, uint32_t count,
+                                  const uint32_t *slots, uint32_t alert_slot,
+                                  uint32_t *sorted, uint32_t *start_pgen, uint32_t *start_gen,
+                                  uint32_t *alert_gen, uint32_t *alert_pgen) {
     darwin_msync_shm_t *shm = ctx->shm;
-    uint32_t sorted[DMSYNC_MAX_WAIT_OBJS];
-    uint32_t start_pgen[DMSYNC_MAX_WAIT_OBJS];
-    uint32_t start_gen[DMSYNC_MAX_WAIT_OBJS];
-    uint32_t alert_gen = 0u;
-    uint32_t alert_pgen = 0u;
-
     for (uint32_t i = 0u; i < count; i++) {
         if (!get_slot(ctx, slots[i])) return DMSYNC_INVALID;
         sorted[i] = slots[i];
     }
     if (alert_slot && !get_slot(ctx, alert_slot)) return DMSYNC_INVALID;
-
     /* Insertion sort ascending + reject duplicates (matches NT WaitAll spec) */
     for (uint32_t i = 1u; i < count; i++) {
-        uint32_t key = sorted[i];
-        uint32_t j = i;
-        while (j > 0u && sorted[j - 1u] > key) {
-            sorted[j] = sorted[j - 1u];
-            j--;
-        }
+        uint32_t key = sorted[i], j = i;
+        while (j > 0u && sorted[j - 1u] > key) { sorted[j] = sorted[j - 1u]; j--; }
         sorted[j] = key;
     }
     for (uint32_t i = 1u; i < count; i++) {
         if (sorted[i] == sorted[i - 1u]) return DMSYNC_INVALID;
     }
-
     for (uint32_t i = 0u; i < count; i++) {
         darwin_msync_slot_t *s = &shm->slots[sorted[i]];
         mlock_acquire(&s->lock);
@@ -1178,14 +1166,28 @@ static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
     if (alert_slot) {
         darwin_msync_slot_t *as = &shm->slots[alert_slot];
         mlock_acquire(&as->lock);
-        if (as->type == DMSYNC_TYPE_NONE) {
-            mlock_release(&as->lock);
-            return DMSYNC_INVALID;
-        }
-        alert_gen  = as->gen;
-        alert_pgen = as->pulse_gen;
+        if (as->type == DMSYNC_TYPE_NONE) { mlock_release(&as->lock); return DMSYNC_INVALID; }
+        *alert_gen  = as->gen;
+        *alert_pgen = as->pulse_gen;
         mlock_release(&as->lock);
     }
+    return DMSYNC_OK;
+}
+
+/* Atomic, deadlock-free WaitAll (locks all unique slots in strictly ascending slot-index order!). */
+static int wait_all_atomic(darwin_msync_t *ctx, uint32_t caller_tid,
+                           uint32_t count, const uint32_t *slots, uint32_t alert_slot,
+                           uint64_t timeout_ns, uint32_t *out_index) {
+    darwin_msync_shm_t *shm = ctx->shm;
+    uint32_t sorted[DMSYNC_MAX_WAIT_OBJS];
+    uint32_t start_pgen[DMSYNC_MAX_WAIT_OBJS];
+    uint32_t start_gen[DMSYNC_MAX_WAIT_OBJS];
+    uint32_t alert_gen = 0u;
+    uint32_t alert_pgen = 0u;
+
+    int prep_rc = wait_all_prepare_slots(ctx, caller_tid, count, slots, alert_slot,
+                                         sorted, start_pgen, start_gen, &alert_gen, &alert_pgen);
+    if (prep_rc != DMSYNC_OK) return prep_rc;
 
     int has_deadline = 0;
     uint64_t deadline = compute_deadline_ns(timeout_ns, &has_deadline);
