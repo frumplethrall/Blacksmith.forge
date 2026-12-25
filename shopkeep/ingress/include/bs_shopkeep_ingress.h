@@ -69,39 +69,6 @@ typedef struct bs_ingress_frame_arg {
     uint32_t reserved; /* out: BS_INGRESS_WAIT_FLAG_* on BS_INGRESS_OP_CORE_WAIT_FRAME */
 } bs_ingress_frame_arg_t;
 
-typedef struct bs_ingress_gdi_create {
-    uint32_t hwnd;
-    uint32_t width;
-    uint32_t height;
-    int32_t  x;
-    int32_t  y;
-    uint32_t visible;        /* 1 = show native window immediately, 0 = start hidden */
-    uint32_t native_window;  /* 1 = attach native macOS surface window (when windowed=1) */
-    uint32_t out_surface_id;
-    char     title[256];
-} bs_ingress_gdi_create_t;
-
-typedef struct bs_ingress_gdi_resize {
-    uint32_t surface_id;
-    uint32_t width;
-    uint32_t height;
-    uint32_t reserved;
-} bs_ingress_gdi_resize_t;
-
-typedef struct bs_ingress_gdi_flush {
-    uint32_t surface_id;
-    int32_t  dirty_left;
-    int32_t  dirty_top;
-    int32_t  dirty_right;
-    int32_t  dirty_bottom;
-    uint32_t src_width;
-    uint32_t src_height;
-    uint32_t src_pitch;
-    uint32_t flags;          /* P_GDI_FLUSH_* */
-    uint32_t byte_len;
-    uint64_t pixels_ptr;     /* Pointer to BGRA8 source pixels */
-} bs_ingress_gdi_flush_t;
-
 typedef struct bs_ingress_gdi_blit {
     uint32_t dst_surface_id;
     uint32_t src_surface_id;
