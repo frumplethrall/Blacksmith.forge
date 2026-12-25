@@ -401,6 +401,102 @@ int bs_shopkeep_hotkeys_load_file(const char *conf_path, bs_window_hotkey_table_
     return BS_HOTKEYS_OK;
 }
 
+void bs_shopkeep_hotkeys_patron_table_init(bs_window_patron_hotkey_table_t *out) {
+    if (!out) return;
+    (void)bs_mem_zero(NULL, out, sizeof(*out));
+    out->size = (uint32_t)sizeof(*out);
+}
+
+static int hk_copy_lower_ident(const char *src, size_t len, int allow_dash,
+                               char *dst, size_t cap) {
+    if (!src || len == 0u || len >= cap) return 0;
+    for (size_t i = 0u; i < len; i++) {
+        char c = hk_lower(src[i]);
+        int ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+                 (allow_dash && c == '-');
+        if (!ok) return 0;
+        dst[i] = c;
+    }
+    dst[len] = '\0';
+    return 1;
+}
+
+static void hk_upsert_patron_entry(bs_window_patron_hotkey_table_t *out,
+                                   const char *stem, const char *action_id,
+                                   const bs_window_hotkey_bind_t *bind) {
+    for (uint32_t i = 0u; i < out->count; i++) {
+        if (strcmp(out->entries[i].patron_stem, stem) == 0 &&
+            strcmp(out->entries[i].action_id, action_id) == 0) {
+            out->entries[i].bind = *bind;
+            return;
+        }
+    }
+    if (out->count >= BS_PATRON_HOTKEY_TABLE_MAX) return;
+    bs_patron_hotkey_entry_t *e = &out->entries[out->count++];
+    hk_copy_str(e->patron_stem, sizeof(e->patron_stem), stem);
+    hk_copy_str(e->action_id, sizeof(e->action_id), action_id);
+    e->bind = *bind;
+}
+
+static void hk_parse_patron_line(const char *line, size_t llen,
+                                 bs_window_patron_hotkey_table_t *out) {
+    for (size_t i = 0u; i < llen; i++) {
+        if (line[i] == '#') { llen = i; break; }
+    }
+    while (llen > 0u && hk_is_space(*line)) { line++; llen--; }
+    while (llen > 0u && hk_is_space(line[llen - 1u])) llen--;
+    if (llen == 0u) return;
+
+    static const char kEq = '=';
+    const char *eq = (const char *)bs_mem_find(line, (uint64_t)llen, &kEq, 1u);
+    if (!eq) return;
+
+    size_t klen = (size_t)(eq - line);
+    while (klen > 0u && hk_is_space(line[klen - 1u])) klen--;
+    static const char kDot = '.';
+    const char *dot = (const char *)bs_mem_find(line, (uint64_t)klen, &kDot, 1u);
+    if (!dot) return;
+
+    char stem[BS_PATRON_HOTKEY_STEM_MAX];
+    char action_id[BS_PATRON_HOTKEY_ACTION_MAX];
+    size_t slen = (size_t)(dot - line);
+    size_t alen = klen - slen - 1u;
+    if (!hk_copy_lower_ident(line, slen, 1, stem, sizeof(stem))) return;
+    if (!hk_copy_lower_ident(dot + 1, alen, 0, action_id, sizeof(action_id))) return;
+
+    const char *val = eq + 1;
+    size_t vlen = (size_t)((line + llen) - val);
+    char vbuf[128];
+    if (vlen >= sizeof(vbuf)) vlen = sizeof(vbuf) - 1u;
+    if (vlen > 0u) (void)bs_mem_copy(NULL, vbuf, sizeof(vbuf), val, vlen);
+    vbuf[vlen] = '\0';
+
+    bs_window_hotkey_bind_t parsed;
+    if (bs_shopkeep_hotkeys_parse_spec(vbuf, &parsed) == BS_HOTKEYS_OK) {
+        hk_upsert_patron_entry(out, stem, action_id, &parsed);
+    }
+}
+
+int bs_shopkeep_hotkeys_load_patron_file(const char *conf_path,
+                                         bs_window_patron_hotkey_table_t *out) {
+    if (!out) return BS_HOTKEYS_ERR_INVALID;
+    bs_shopkeep_hotkeys_patron_table_init(out);
+    if (!conf_path || !conf_path[0]) return BS_HOTKEYS_ERR_NOENT;
+
+    size_t len = 0u;
+    char *buf = (char *)bs_os_read_file_alloc(NULL, conf_path, BS_HOTKEYS_FILE_MAX, &len);
+    if (!buf) return BS_HOTKEYS_ERR_NOENT;
+
+    for (size_t pos = 0u; pos < len;) {
+        size_t start = pos;
+        while (pos < len && buf[pos] != '\n') pos++;
+        hk_parse_patron_line(buf + start, pos - start, out);
+        if (pos < len && buf[pos] == '\n') pos++;
+    }
+    bs_mem_host_free(NULL, buf);
+    return BS_HOTKEYS_OK;
+}
+
 static int hk_has_conflict(const bs_window_hotkey_table_t *table) {
     for (uint32_t i = 0u; i < BS_WINDOW_HOTKEY_COUNT; i++) {
         const bs_window_hotkey_bind_t *a = &table->bindings[i];
