@@ -98,6 +98,7 @@ _bs_hash_sha256_final
 _bs_hash_sha256_init
 _bs_hash_sha256_u64
 _bs_hash_sha256_update
+_bs_host_attach_external_layer
 _bs_host_create
 _bs_host_destroy
 _bs_host_enable_window
@@ -113,6 +114,7 @@ _bs_host_get_nibbler
 _bs_host_get_temper_profile
 _bs_host_get_uma_pool
 _bs_host_get_version
+_bs_host_query_layer_extent
 _bs_host_set_active_patron
 _bs_host_set_external_uma_pool
 _bs_host_set_window_title

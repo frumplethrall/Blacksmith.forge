@@ -149,6 +149,10 @@ void                         *bs_host_get_uma_pool(const bs_host_t *host, uint32
 int                           bs_host_ensure_uma_pool(bs_host_t *host, uint32_t byte_len);
 int                           bs_host_set_external_uma_pool(bs_host_t *host, void *base, uint32_t byte_len);
 int                           bs_host_enable_window(bs_host_t *host, const bs_host_create_info_t *info);
+int                           bs_host_attach_external_layer(bs_host_t *host, void *metal_layer,
+                                                            uint32_t disable_vsync);
+int                           bs_host_query_layer_extent(bs_host_t *host, uint32_t *out_w,
+                                                         uint32_t *out_h);
 
 int  bs_host_inject_input(bs_host_t *host, const bs_input_event_t *ev);
 int  bs_host_inject_gamepad(bs_host_t *host, const bs_gamepad_event_t *ev);

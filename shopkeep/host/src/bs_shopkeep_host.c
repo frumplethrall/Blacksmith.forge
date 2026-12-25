@@ -1492,6 +1492,46 @@ int bs_host_enable_window(bs_host_t *h, const bs_host_create_info_t *info) {
     return BS_FORGE_OK;
 }
 
+int bs_host_attach_external_layer(bs_host_t *h, void *metal_layer, uint32_t disable_vsync) {
+    if (!h || !h->core) return BS_FORGE_ERR_INVALID;
+    bs_lock_lock(&h->win_promote_lock);
+    if (host_load_win(h) != NULL) {
+        bs_lock_unlock(&h->win_promote_lock);
+        return BS_FORGE_ERR_INVALID;
+    }
+    if (!metal_layer) {
+        int rc = bs_core_detach_display(h->core);
+        if (rc == BS_CORE_OK) {
+            __atomic_store_n(&h->disp_metrics.headless, 1u, __ATOMIC_RELEASE);
+        }
+        bs_lock_unlock(&h->win_promote_lock);
+        return (rc == BS_CORE_OK) ? BS_FORGE_OK : BS_FORGE_ERR_INVALID;
+    }
+    bs_core_display_attach_t da;
+    (void)bs_mem_zero(NULL, &da, sizeof(da));
+    da.metal_layer   = metal_layer;
+    da.disable_vsync = disable_vsync ? 1u : 0u;
+    int rc = bs_core_attach_display(h->core, &da);
+    if (rc == BS_CORE_OK) {
+        uint32_t lw = 0u, lh = 0u;
+        if (bs_core_query_layer_extent(h->core, &lw, &lh)) {
+            h->disp_metrics.display_w = lw;
+            h->disp_metrics.display_h = lh;
+            h->disp_metrics.window_w  = lw;
+            h->disp_metrics.window_h  = lh;
+        }
+        __atomic_store_n(&h->disp_metrics.vsync_disabled, disable_vsync ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&h->disp_metrics.headless, 0u, __ATOMIC_RELEASE);
+    }
+    bs_lock_unlock(&h->win_promote_lock);
+    return (rc == BS_CORE_OK) ? BS_FORGE_OK : BS_FORGE_ERR_INVALID;
+}
+
+int bs_host_query_layer_extent(bs_host_t *h, uint32_t *out_w, uint32_t *out_h) {
+    if (!h || !h->core || !out_w || !out_h) return 0;
+    return bs_core_query_layer_extent(h->core, out_w, out_h);
+}
+
 int bs_host_inject_input(bs_host_t *h, const bs_input_event_t *ev) {
     if (!h || !ev) return BS_FORGE_ERR_INVALID;
     if (host_cb_enter(h)) {
