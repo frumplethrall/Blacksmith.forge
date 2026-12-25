@@ -1523,7 +1523,7 @@ static void test_t14_native_darwin_launch_direct_and_loader(const char *tmp_dir)
     char script[1024];
     snprintf(script, sizeof(script),
              "#!/bin/sh\n"
-             "printf 'WINE=%s|LDR=%s|UX=%s|VK=%s|PAT=%s|TAG=%s|ARGS=%s\\n' "
+             "printf 'WINE=%%s|LDR=%%s|UX=%%s|VK=%%s|PAT=%%s|TAG=%%s|ARGS=%%s\\n' "
              "\"$WINEPREFIX\" \"$WINELOADER\" \"$BS_UNIXLIB_PATH\" \"$VK_DRIVER_FILES\" "
              "\"$BLACKSMITH_PATRONS_DIR\" \"$BS_NATIVE_TAG\" \"$*\" > \"%s\"\n",
              probe);
