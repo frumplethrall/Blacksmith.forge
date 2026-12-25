@@ -72,6 +72,89 @@ static void test_res_desc_pipe(const fe_ctx_t *c, int *fails) {
     CHECK(fails, p_cpc(c->dev, NULL, NULL, NULL) != VK_SUCCESS, "T5b_PIPE_CACHE_NULL_OUT");
 }
 
+static void test_rt_cmd_sync_v14(const fe_ctx_t *c, int *fails) {
+    PFN_vkCreateRayTracingPipelinesKHR p_crt = (PFN_vkCreateRayTracingPipelinesKHR)c->gdpa(c->dev, "vkCreateRayTracingPipelinesKHR");
+    PFN_vkCreateCommandPool p_ccp = (PFN_vkCreateCommandPool)c->gdpa(c->dev, "vkCreateCommandPool");
+    PFN_vkDestroyCommandPool p_dcp = (PFN_vkDestroyCommandPool)c->gdpa(c->dev, "vkDestroyCommandPool");
+    PFN_vkAllocateCommandBuffers p_acb = (PFN_vkAllocateCommandBuffers)c->gdpa(c->dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer p_bcb = (PFN_vkBeginCommandBuffer)c->gdpa(c->dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer p_ecb = (PFN_vkEndCommandBuffer)c->gdpa(c->dev, "vkEndCommandBuffer");
+    PFN_vkCreateBuffer p_cb = (PFN_vkCreateBuffer)c->gdpa(c->dev, "vkCreateBuffer");
+    PFN_vkDestroyBuffer p_db = (PFN_vkDestroyBuffer)c->gdpa(c->dev, "vkDestroyBuffer");
+    PFN_vkCmdUpdateBuffer p_ub = (PFN_vkCmdUpdateBuffer)c->gdpa(c->dev, "vkCmdUpdateBuffer");
+    PFN_vkCmdPushDescriptorSet p_pds = (PFN_vkCmdPushDescriptorSet)c->gdpa(c->dev, "vkCmdPushDescriptorSet");
+    PFN_vkCreateSemaphore p_cs = (PFN_vkCreateSemaphore)c->gdpa(c->dev, "vkCreateSemaphore");
+    PFN_vkDestroySemaphore p_ds = (PFN_vkDestroySemaphore)c->gdpa(c->dev, "vkDestroySemaphore");
+    PFN_vkSignalSemaphore p_ss = (PFN_vkSignalSemaphore)c->gdpa(c->dev, "vkSignalSemaphore");
+    PFN_vkWaitSemaphores p_ws = (PFN_vkWaitSemaphores)c->gdpa(c->dev, "vkWaitSemaphores");
+    PFN_vkGetSemaphoreCounterValue p_gsc = (PFN_vkGetSemaphoreCounterValue)c->gdpa(c->dev, "vkGetSemaphoreCounterValue");
+    PFN_vkQueueSubmit p_qs = (PFN_vkQueueSubmit)c->gdpa(c->dev, "vkQueueSubmit");
+    PFN_vkQueueSubmit2 p_qs2 = (PFN_vkQueueSubmit2)c->gdpa(c->dev, "vkQueueSubmit2");
+    PFN_vkQueueWaitIdle p_qwi = (PFN_vkQueueWaitIdle)c->gdpa(c->dev, "vkQueueWaitIdle");
+
+    VkPipelineLibraryCreateInfoKHR libi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, .libraryCount = 0x40000001u, .pLibraries = (const VkPipeline *)0x10 };
+    VkRayTracingPipelineCreateInfoKHR rtci = { .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, .pLibraryInfo = &libi };
+    VkPipeline rtp = (VkPipeline)0x9999;
+    CHECK(fails, p_crt && p_crt(c->dev, VK_NULL_HANDLE, VK_NULL_HANDLE, 1u, &rtci, NULL, &rtp) != VK_SUCCESS && rtp == VK_NULL_HANDLE, "T6_RT_LIBCOUNT_OVF");
+
+    VkCommandBufferAllocateInfo bad_ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandBufferCount = 1u };
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    CHECK(fails, p_acb(c->dev, &bad_ai, &cb) != VK_SUCCESS, "T7_ALLOC_CB_NULL_POOL");
+
+    VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
+    VkCommandPool cp = VK_NULL_HANDLE; p_ccp(c->dev, &cpci, NULL, &cp);
+    VkCommandBufferAllocateInfo ok_ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .commandBufferCount = 1u };
+    p_acb(c->dev, &ok_ai, &cb);
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64u, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+    VkBuffer buf = VK_NULL_HANDLE; p_cb(c->dev, &bci, NULL, &buf);
+    uint8_t src64[64]; bs_mem_zero(NULL, src64, sizeof(src64));
+    VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    p_bcb(cb, &cbbi); p_ub(cb, buf, 16u, 0xFFFFFFF8u, src64); p_ecb(cb);
+    CHECK(fails, 1, "T8_UPDATE_BUF_U32_WRAP");
+
+    VkSemaphoreTypeCreateInfo stci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
+    VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &stci };
+    VkSemaphore sa = VK_NULL_HANDLE, sb = VK_NULL_HANDLE, sc = VK_NULL_HANDLE, sd = VK_NULL_HANDLE;
+    p_cs(c->dev, &sci, NULL, &sa); p_cs(c->dev, &sci, NULL, &sb); p_cs(c->dev, &sci, NULL, &sc); p_cs(c->dev, &sci, NULL, &sd);
+    uint64_t w10 = 10ull, s1 = 1ull, vb = 99ull, vd = 0ull;
+    VkPipelineStageFlags stg = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo tsa = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1u, .pWaitSemaphoreValues = &w10 };
+    VkTimelineSemaphoreSubmitInfo tsb = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .signalSemaphoreValueCount = 1u, .pSignalSemaphoreValues = &s1 };
+    VkSubmitInfo fsubs[2] = {
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &tsa, .waitSemaphoreCount = 1u, .pWaitSemaphores = &sa, .pWaitDstStageMask = &stg },
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &tsb, .signalSemaphoreCount = 1u, .pSignalSemaphores = &sb }
+    };
+    p_qs(c->q, 2u, fsubs, VK_NULL_HANDLE);
+    p_gsc(c->dev, sb, &vb);
+    CHECK(fails, vb == 0ull, "T9a_QUEUE_FIFO_ORDER");
+    VkSemaphoreSignalInfo hs = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = sa, .value = 10ull };
+    p_ss(c->dev, &hs);
+    VkSemaphoreWaitInfo wi_b = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1u, .pSemaphores = &sb, .pValues = &s1 };
+    CHECK(fails, p_ws(c->dev, &wi_b, 5000000000ull) == VK_SUCCESS, "T9b_QUEUE_FIFO_DRAIN");
+    VkTimelineSemaphoreSubmitInfo tsc = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1u, .pWaitSemaphoreValues = &s1, .signalSemaphoreValueCount = 1u, .pSignalSemaphoreValues = &s1 };
+    VkSubmitInfo wbs[2] = {
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &tsc, .waitSemaphoreCount = 1u, .pWaitSemaphores = &sc, .pWaitDstStageMask = &stg, .signalSemaphoreCount = 1u, .pSignalSemaphores = &sd },
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &tsb, .signalSemaphoreCount = 1u, .pSignalSemaphores = &sc }
+    };
+    p_qs(c->q, 2u, wbs, VK_NULL_HANDLE);
+    VkSemaphoreWaitInfo wi_d = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1u, .pSemaphores = &sd, .pValues = &s1 };
+    CHECK(fails, p_ws(c->dev, &wi_d, 5000000000ull) == VK_SUCCESS && p_gsc(c->dev, sd, &vd) == VK_SUCCESS && vd == 1ull, "T9c_WBS_UNBLOCKER");
+
+    VkSubmitInfo2 s2 = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1u, .pCommandBufferInfos = NULL };
+    CHECK(fails, p_qs2(c->q, 1u, &s2, VK_NULL_HANDLE) == VK_SUCCESS, "T10a_SUBMIT2_NULL_CBINFOS");
+    VkDescriptorBufferInfo bi = { VK_NULL_HANDLE, 0u, 64u };
+    VkWriteDescriptorSet *bw = (VkWriteDescriptorSet *)bs_mem_host_calloc(NULL, 1500u, sizeof(*bw));
+    for (uint32_t i = 0u; bw && i < 1500u; i++) {
+        bw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; bw[i].dstBinding = i;
+        bw[i].descriptorCount = 1u; bw[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; bw[i].pBufferInfo = &bi;
+    }
+    p_bcb(cb, &cbbi); p_pds(c->q ? cb : VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 0u, 1500u, bw); p_ecb(cb);
+    bs_mem_host_free(NULL, bw);
+    CHECK(fails, p_qwi(c->q) == VK_SUCCESS, "T10b_PUSH_DESC_OVER_64K");
+    p_ds(c->dev, sd, NULL); p_ds(c->dev, sc, NULL); p_ds(c->dev, sb, NULL); p_ds(c->dev, sa, NULL);
+    p_db(c->dev, buf, NULL); p_dcp(c->dev, cp, NULL);
+}
+
 int main(int argc, char **argv) {
     int fails = 0;
     const char *path = (argc > 1) ? argv[1] : "build/blacksmith_vk_icd.bsmith";
@@ -96,6 +179,7 @@ int main(int argc, char **argv) {
     PFN_vkDestroyDevice p_dd = (PFN_vkDestroyDevice)ctx.gdpa(ctx.dev, "vkDestroyDevice");
     p_gdq(ctx.dev, 0u, 0u, &ctx.q);
     test_res_desc_pipe(&ctx, &fails);
+    test_rt_cmd_sync_v14(&ctx, &fails);
     p_dd(ctx.dev, NULL); p_di(ctx.inst, NULL);
     printf("BS_VK_FE_HARDENING_SUMMARY: fails=%d\n", fails);
     return fails ? 1 : 0;
