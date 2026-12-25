@@ -970,6 +970,28 @@ static int wait_any_register_nodes(darwin_msync_shm_t *shm, const wait_any_view_
     return won;
 }
 
+static int wait_any_scan_slots(darwin_msync_shm_t *shm, const wait_any_view_t *v,
+                               int *out_rc, uint32_t *out_idx) {
+    for (uint32_t i = 0u; i < v->total; i++) {
+        darwin_msync_slot_t *s = &shm->slots[v->slots[i]];
+        mlock_acquire(&s->lock);
+        if (s->type == DMSYNC_TYPE_NONE || s->gen != v->gen[i]) {
+            mlock_release(&s->lock);
+            *out_rc = DMSYNC_INVALID;
+            return 1;
+        }
+        if (slot_is_signaled_locked(s, v->tid, v->pgen[i])) {
+            int is_alert = (v->alert_slot && i == v->count);
+            *out_rc = is_alert ? DMSYNC_ALERTED : slot_acquire_locked(s, v->tid);
+            if (!is_alert) *out_idx = i;
+            mlock_release(&s->lock);
+            return 1;
+        }
+        mlock_release(&s->lock);
+    }
+    return 0;
+}
+
 /* Multi-object / alertable WaitAny using zero-spin shared waiter registration. */
 static int wait_any_multi(darwin_msync_t *ctx, uint32_t caller_tid,
                           uint32_t count, const uint32_t *slots, uint32_t alert_slot,
@@ -1054,31 +1076,7 @@ static int wait_any_multi(darwin_msync_t *ctx, uint32_t caller_tid,
         }
 
         /* Check if anything was freed or is now signaled before declaring timeout */
-        for (uint32_t i = 0u; i < total; i++) {
-            darwin_msync_slot_t *s = &shm->slots[all_slots[i]];
-            mlock_acquire(&s->lock);
-            if (s->type == DMSYNC_TYPE_NONE || s->gen != start_gen[i]) {
-                mlock_release(&s->lock);
-                final_rc = DMSYNC_INVALID;
-                won = 1;
-                break;
-            }
-            if (slot_is_signaled_locked(s, caller_tid, start_pgen[i])) {
-                if (alert_slot && i == count) {
-                    mlock_release(&s->lock);
-                    final_rc = DMSYNC_ALERTED;
-                    won = 1;
-                    break;
-                }
-                final_rc = slot_acquire_locked(s, caller_tid);
-                final_idx = i;
-                mlock_release(&s->lock);
-                won = 1;
-                break;
-            }
-            mlock_release(&s->lock);
-        }
-        if (won) break;
+        if (wait_any_scan_slots(shm, &view, &final_rc, &final_idx)) break;
 
         if (src == DMSYNC_ERR_IO || src == DMSYNC_TIMEOUT || (has_deadline && now_ns() >= deadline)) {
             final_rc = (src == DMSYNC_ERR_IO) ? DMSYNC_ERR_IO : DMSYNC_TIMEOUT;
