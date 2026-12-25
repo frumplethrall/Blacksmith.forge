@@ -224,6 +224,9 @@ id<MTLRenderPipelineState> NS_RETURNS_RETAINED core_shader_copy_pso_info(
     core_shader_pso_info_t *out_info, bs_core_pso_manifest_t *opt_manifest);
 id<MTLComputePipelineState> NS_RETURNS_RETAINED core_shader_copy_cpso(const bs_core_shader_t *sh, bs_cpso_id cid);
 id<MTLRenderPipelineState> NS_RETURNS_RETAINED core_shader_wait_pso(bs_core_shader_t *sh, bs_pso_id pid);
+id<MTLRenderPipelineState> NS_RETURNS_RETAINED core_shader_wait_pso_or_standin(
+    bs_core_shader_t *sh, bs_pso_id pid, bs_pso_id sid,
+    core_shader_pso_info_t *out_info, bs_core_pso_manifest_t *opt_manifest, int *out_used_standin);
 id<MTLComputePipelineState> NS_RETURNS_RETAINED core_shader_wait_cpso(bs_core_shader_t *sh, bs_cpso_id cid);
 int      core_shader_pso_supports_icb(const bs_core_shader_t *sh, bs_pso_id pid);
 uint32_t core_shader_pso_draw_id_slot(const bs_core_shader_t *sh, bs_pso_id pid);

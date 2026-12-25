@@ -860,6 +860,26 @@ id<MTLRenderPipelineState> NS_RETURNS_RETAINED core_shader_wait_pso(bs_core_shad
     return core_shader_copy_pso(sh, pid);
 }
 
+id<MTLRenderPipelineState> NS_RETURNS_RETAINED core_shader_wait_pso_or_standin(
+    bs_core_shader_t *sh, bs_pso_id pid, bs_pso_id sid,
+    core_shader_pso_info_t *out_info, bs_core_pso_manifest_t *opt_manifest, int *out_used_standin) {
+    if (out_used_standin) *out_used_standin = 0;
+    if (!sh || !sh->slots) return nil;
+    int p_ok = (BS_PSO_ID_IS_VALID(pid) && !core_shader_slots_is_pso_failed(sh->slots, pid)) ? 1 : 0;
+    int s_ok = (BS_PSO_ID_IS_VALID(sid) && !core_shader_slots_is_pso_failed(sh->slots, sid)) ? 1 : 0;
+    if (!p_ok && !s_ok) return nil;
+    sh_boost_render_pso(sh->pool, s_ok ? sid : pid);
+    uint64_t primary = p_ok ? pid.raw : sid.raw;
+    uint64_t alt     = (p_ok && s_ok) ? sid.raw : 0ull;
+    sh_wait_compiled_handles(sh, __func__, primary, CORE_SH_ID_PSO_GEN(primary), alt,
+                             sh_wait_pso_ready, sh_wait_pso_failed);
+    id<MTLRenderPipelineState> pso = p_ok ? core_shader_copy_pso_info(sh, pid, out_info, opt_manifest) : nil;
+    if (pso || !s_ok) return pso;
+    pso = core_shader_copy_pso_info(sh, sid, out_info, opt_manifest);
+    if (pso && out_used_standin) *out_used_standin = 1;
+    return pso;
+}
+
 id<MTLComputePipelineState> NS_RETURNS_RETAINED core_shader_wait_cpso(bs_core_shader_t *sh, bs_cpso_id cid) {
     if (!sh || !sh->slots || !BS_CPSO_ID_IS_VALID(cid) || core_shader_slots_is_cpso_failed(sh->slots, cid)) {
         return nil;
