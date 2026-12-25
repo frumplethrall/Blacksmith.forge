@@ -1,11 +1,12 @@
 /*
  * Blacksmith/wine/vk_icd/tests/test_bs_vk_fe_hardening.c
- * Public Khronos ICD ABI regression suite for Kind 6B-1 Vulkan frontend hardening.
+ * Public Khronos ICD ABI regression suite for Kind 6B-1 & 6B-2 Vulkan frontend hardening.
  */
 #include <vulkan/vk_icd.h>
 #include "bs_bellows_mem_ops.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -15,11 +16,12 @@
 } while (0)
 
 typedef struct fe_ctx {
-    PFN_vkGetDeviceProcAddr gdpa;
-    VkInstance              inst;
-    VkPhysicalDevice        pd;
-    VkDevice                dev;
-    VkQueue                 q;
+    PFN_vk_icdGetInstanceProcAddr gipa;
+    PFN_vkGetDeviceProcAddr       gdpa;
+    VkInstance                    inst;
+    VkPhysicalDevice              pd;
+    VkDevice                      dev;
+    VkQueue                       q;
 } fe_ctx_t;
 
 static void test_res_desc_pipe(const fe_ctx_t *c, int *fails) {
@@ -155,6 +157,50 @@ static void test_rt_cmd_sync_v14(const fe_ctx_t *c, int *fails) {
     p_db(c->dev, buf, NULL); p_dcp(c->dev, cp, NULL);
 }
 
+static void test_sync_submit2_sparse(const fe_ctx_t *c, int *fails) {
+    PFN_vkCreateSemaphore p_cs = (PFN_vkCreateSemaphore)c->gdpa(c->dev, "vkCreateSemaphore");
+    PFN_vkDestroySemaphore p_ds = (PFN_vkDestroySemaphore)c->gdpa(c->dev, "vkDestroySemaphore");
+    PFN_vkSignalSemaphore p_ss = (PFN_vkSignalSemaphore)c->gdpa(c->dev, "vkSignalSemaphore");
+    PFN_vkGetSemaphoreCounterValue p_gsc = (PFN_vkGetSemaphoreCounterValue)c->gdpa(c->dev, "vkGetSemaphoreCounterValue");
+    PFN_vkCreateFence p_cf = (PFN_vkCreateFence)c->gdpa(c->dev, "vkCreateFence");
+    PFN_vkDestroyFence p_df = (PFN_vkDestroyFence)c->gdpa(c->dev, "vkDestroyFence");
+    PFN_vkGetFenceStatus p_gfs = (PFN_vkGetFenceStatus)c->gdpa(c->dev, "vkGetFenceStatus");
+    PFN_vkWaitForFences p_wf = (PFN_vkWaitForFences)c->gdpa(c->dev, "vkWaitForFences");
+    PFN_vkQueueSubmit2 p_qs2 = (PFN_vkQueueSubmit2)c->gdpa(c->dev, "vkQueueSubmit2");
+    PFN_vkQueueBindSparse p_qbs = (PFN_vkQueueBindSparse)c->gdpa(c->dev, "vkQueueBindSparse");
+
+    VkSemaphoreTypeCreateInfo stci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
+    VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &stci };
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkSemaphore s2 = VK_NULL_HANDLE, s3 = VK_NULL_HANDLE, sp = VK_NULL_HANDLE;
+    VkFence f1 = VK_NULL_HANDLE, f2 = VK_NULL_HANDLE;
+    p_cs(c->dev, &sci, NULL, &s2); p_cs(c->dev, &sci, NULL, &s3); p_cs(c->dev, &sci, NULL, &sp);
+    p_cf(c->dev, &fci, NULL, &f1); p_cf(c->dev, &fci, NULL, &f2);
+
+    VkSemaphoreSubmitInfo w0[2] = {
+        { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = s2, .value = 1ull, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT },
+        { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = s3, .value = 1ull, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT }
+    };
+    VkSemaphoreSubmitInfo sig1 = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = s2, .value = 1ull, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
+    VkSubmitInfo2 subs2[2] = {
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 2u, .pWaitSemaphoreInfos = w0 },
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .signalSemaphoreInfoCount = 1u, .pSignalSemaphoreInfos = &sig1 }
+    };
+    CHECK(fails, p_qs2(c->q, 2u, subs2, f1) == VK_SUCCESS && p_gfs(c->dev, f1) == VK_NOT_READY, "T11a_SUBMIT2_BATCH_FENCE_NO_OVERTAKE");
+    VkSemaphoreSignalInfo hs3 = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = s3, .value = 1ull };
+    p_ss(c->dev, &hs3);
+    CHECK(fails, p_wf(c->dev, 1u, &f1, VK_TRUE, 5000000000ull) == VK_SUCCESS, "T11b_SUBMIT2_BATCH_FENCE_UNBLOCKS");
+
+    uint64_t sv = 5ull, got = 0ull;
+    VkTimelineSemaphoreSubmitInfo sptl = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .signalSemaphoreValueCount = 1u, .pSignalSemaphoreValues = &sv };
+    VkBindSparseInfo bsi = { .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .pNext = &sptl, .signalSemaphoreCount = 1u, .pSignalSemaphores = &sp };
+    VkResult bsr = p_qbs(c->q, 1u, &bsi, f2);
+    CHECK(fails, bsr == VK_SUCCESS && p_wf(c->dev, 1u, &f2, VK_TRUE, 5000000000ull) == VK_SUCCESS &&
+          p_gsc(c->dev, sp, &got) == VK_SUCCESS && got == 5ull, "T12_BIND_SPARSE_SIGNALS_SYNC");
+    p_df(c->dev, f2, NULL); p_df(c->dev, f1, NULL);
+    p_ds(c->dev, sp, NULL); p_ds(c->dev, s3, NULL); p_ds(c->dev, s2, NULL);
+}
+
 int main(int argc, char **argv) {
     int fails = 0;
     const char *path = (argc > 1) ? argv[1] : "build/blacksmith_vk_icd.bsmith";
@@ -169,6 +215,7 @@ int main(int argc, char **argv) {
     PFN_vkEnumeratePhysicalDevices p_epd = (PFN_vkEnumeratePhysicalDevices)gipa(ctx.inst, "vkEnumeratePhysicalDevices");
     PFN_vkCreateDevice p_cd = (PFN_vkCreateDevice)gipa(ctx.inst, "vkCreateDevice");
     PFN_vkDestroyInstance p_di = (PFN_vkDestroyInstance)gipa(ctx.inst, "vkDestroyInstance");
+    ctx.gipa = gipa;
     ctx.gdpa = (PFN_vkGetDeviceProcAddr)gipa(ctx.inst, "vkGetDeviceProcAddr");
     uint32_t pdn = 1u; p_epd(ctx.inst, &pdn, &ctx.pd);
     float qp = 1.0f;
@@ -190,6 +237,7 @@ int main(int argc, char **argv) {
     p_gdq(ctx.dev, 0u, 0u, &ctx.q);
     test_res_desc_pipe(&ctx, &fails);
     test_rt_cmd_sync_v14(&ctx, &fails);
+    test_sync_submit2_sparse(&ctx, &fails);
     p_dd(ctx.dev, NULL); p_di(ctx.inst, NULL);
     printf("BS_VK_FE_HARDENING_SUMMARY: fails=%d\n", fails);
     return fails ? 1 : 0;
