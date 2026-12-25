@@ -80,7 +80,7 @@ uint32_t core_slot_pool_alloc(core_slot_pool_t *p) {
 void core_slot_pool_free(core_slot_pool_t *p, uint32_t slot) {
     if (!p || slot == 0u) return;
     bs_lock_lock(&p->alloc_lock);
-    if (slot < p->cap) {
+    if (slot < p->next_fresh) {
         if (p->free_top >= p->free_cap) {
             uint32_t ncap = (p->free_cap == 0u) ? (1u << p->base_shift) : (p->free_cap * 2u);
             if (ncap > CORE_SLOT_POOL_MAX_SLOTS) ncap = CORE_SLOT_POOL_MAX_SLOTS;

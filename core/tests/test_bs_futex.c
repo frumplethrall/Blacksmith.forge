@@ -138,6 +138,62 @@ static void *dekker_consumer(void *arg) {
     return NULL;
 }
 
+/* ---- T8: pre-park wake storm (parked_once == 0 lost-wakeup regression) ---- */
+typedef struct prepark_ctx {
+    bs_waitword_t    ww;
+    _Atomic uint32_t phase; /* 0=idle, 1=early wake storm, 2=stop storm + final wake, 3=exit */
+    _Atomic uint32_t done;
+    uint32_t         pred_calls;
+} prepark_ctx_t;
+
+static int pred_prepark_done(void *arg) {
+    prepark_ctx_t *c = (prepark_ctx_t *)arg;
+    if (atomic_load_explicit(&c->done, memory_order_acquire) != 0u) return 1;
+    c->pred_calls++;
+    if (c->pred_calls == 2u) {
+        /* Waiter has finished registration + initial epoch load; stop early wakes. */
+        atomic_store_explicit(&c->phase, 2u, memory_order_release);
+    }
+    return 0;
+}
+
+static void *prepark_storm_thread(void *arg) {
+    prepark_ctx_t *c = (prepark_ctx_t *)arg;
+    for (;;) {
+        uint32_t ph = atomic_load_explicit(&c->phase, memory_order_acquire);
+        if (ph == 3u) break;
+        if (ph == 1u) bs_waitword_wake_one(&c->ww);
+    }
+    return NULL;
+}
+
+static void *prepark_finisher_thread(void *arg) {
+    prepark_ctx_t *c = (prepark_ctx_t *)arg;
+    for (;;) {
+        uint32_t ph = atomic_load_explicit(&c->phase, memory_order_acquire);
+        if (ph == 3u) break;
+        if (ph == 2u) {
+            uint64_t t0 = mono_us();
+            while (mono_us() - t0 < 8ull) {}
+            if (atomic_load_explicit(&c->phase, memory_order_acquire) == 2u) {
+                atomic_store_explicit(&c->done, 1u, memory_order_release);
+                atomic_store_explicit(&c->phase, 0u, memory_order_release);
+                bs_waitword_wake_one(&c->ww);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void *prepark_load_thread(void *arg) {
+    _Atomic uint32_t *stop = (_Atomic uint32_t *)arg;
+    volatile uint64_t x = 1ull;
+    while (!atomic_load_explicit(stop, memory_order_relaxed)) {
+        x = x * 6364136223846793005ull + 1ull;
+    }
+    return NULL;
+}
+
 int main(void) {
     int fails = 0;
 
@@ -328,6 +384,40 @@ int main(void) {
         } else {
             printf("[PASS] T7_BURST_WAKE_COALESCING: 4000 burst wake_one on 4 waiters in %lluus (0 lost wakes)\n",
                    (unsigned long long)burst_us);
+        }
+    }
+
+    /* T8: Pre-park wake race under core oversubscription (0 lost wakes across 5,000 storms) */
+    {
+        prepark_ctx_t pc;
+        bs_mem_zero(NULL, &pc, sizeof(pc));
+        _Atomic uint32_t stop_load = 0u;
+        pthread_t sth[3], lth[20], fth;
+        for (int i = 0; i < 20; i++) pthread_create(&lth[i], NULL, prepark_load_thread, &stop_load);
+        for (int i = 0; i < 3; i++) pthread_create(&sth[i], NULL, prepark_storm_thread, &pc);
+        pthread_create(&fth, NULL, prepark_finisher_thread, &pc);
+        int lost_round = -1;
+        for (int r = 0; r < 5000; r++) {
+            pc.pred_calls = 0u;
+            atomic_store_explicit(&pc.done, 0u, memory_order_release);
+            atomic_store_explicit(&pc.phase, 1u, memory_order_release);
+            int rc = bs_waitword_wait(&pc.ww, pred_prepark_done, &pc, 40u);
+            atomic_store_explicit(&pc.phase, 0u, memory_order_release);
+            if (rc != BS_FUTEX_OK) {
+                lost_round = r;
+                break;
+            }
+        }
+        atomic_store_explicit(&pc.phase, 3u, memory_order_release);
+        atomic_store_explicit(&stop_load, 1u, memory_order_relaxed);
+        for (int i = 0; i < 3; i++) pthread_join(sth[i], NULL);
+        pthread_join(fth, NULL);
+        for (int i = 0; i < 20; i++) pthread_join(lth[i], NULL);
+        if (lost_round >= 0) {
+            fprintf(stderr, "[FAIL] T8_PRE_PARK_WAKE_NO_LOST_WAKE: lost wakeup at round %d\n", lost_round);
+            fails++;
+        } else {
+            printf("[PASS] T8_PRE_PARK_WAKE_NO_LOST_WAKE: 5000 oversubscribed pre-park wake storms, 0 lost wakes\n");
         }
     }
 

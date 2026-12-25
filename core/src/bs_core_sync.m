@@ -29,6 +29,7 @@ typedef struct core_sync_event_slot {
 typedef struct core_sync_retire_entry {
     id<MTLEvent> obj;
     uint64_t     retire_serial;
+    uint64_t     retire_compute_serial;
 } core_sync_retire_entry_t;
 
 struct bs_core_sync {
@@ -123,15 +124,28 @@ static int sync_rel_push(id<MTLEvent> **buf, uint32_t *cnt, uint32_t *cap,
     return 1;
 }
 
-static void sync_reap_drain_locked(bs_core_sync_t *s, uint64_t done_n,
+static uint64_t sync_live_compute_done(const bs_core_sync_t *s) {
+    if (!s || __atomic_load_n(&s->compute_event_ready, __ATOMIC_ACQUIRE) == 0u ||
+        !s->compute_event) {
+        return 0ull;
+    }
+    return s->compute_event.signaledValue;
+}
+
+static void sync_reap_drain_locked(bs_core_sync_t *s, uint64_t done_n, uint64_t comp_done,
                                    id<MTLEvent> **rel_buf, uint32_t *rel_cnt, uint32_t *rel_cap,
                                    id<MTLEvent> *rel_stack) {
     uint32_t mask = CORE_SYNC_RETIRE_CAP - 1u;
     uint32_t r = s->retire_head;
-    while (r != s->retire_tail && s->retire_ring[r & mask].retire_serial <= done_n) {
-        id<MTLEvent> ev = s->retire_ring[r & mask].obj;
-        s->retire_ring[r & mask].obj = nil;
-        if (ev && !sync_rel_push(rel_buf, rel_cnt, rel_cap, rel_stack, ev)) [ev release];
+    int oom = 0;
+    while (r != s->retire_tail) {
+        core_sync_retire_entry_t *ep = &s->retire_ring[r & mask];
+        if (ep->retire_serial > done_n || ep->retire_compute_serial > comp_done) break;
+        if (ep->obj && !sync_rel_push(rel_buf, rel_cnt, rel_cap, rel_stack, ep->obj)) {
+            oom = 1;
+            break;
+        }
+        ep->obj = nil;
         r++;
     }
     s->retire_head = r;
@@ -139,12 +153,12 @@ static void sync_reap_drain_locked(bs_core_sync_t *s, uint64_t done_n,
     while (r != s->retire_tail) {
         core_sync_retire_entry_t e = s->retire_ring[r & mask];
         r++;
-        if (e.retire_serial <= done_n) {
-            if (e.obj && !sync_rel_push(rel_buf, rel_cnt, rel_cap, rel_stack, e.obj)) [e.obj release];
-        } else {
-            if (w != r - 1u) s->retire_ring[w & mask] = e;
-            w++;
+        if (!oom && e.retire_serial <= done_n && e.retire_compute_serial <= comp_done) {
+            if (!e.obj || sync_rel_push(rel_buf, rel_cnt, rel_cap, rel_stack, e.obj)) continue;
+            oom = 1;
         }
+        if (w != r - 1u) s->retire_ring[w & mask] = e;
+        w++;
     }
     s->retire_tail = w;
 
@@ -152,12 +166,12 @@ static void sync_reap_drain_locked(bs_core_sync_t *s, uint64_t done_n,
         uint32_t ow = 0u;
         for (uint32_t i = 0u; i < s->retire_ovf_cnt; i++) {
             core_sync_retire_entry_t e = s->retire_ovf[i];
-            if (e.retire_serial <= done_n) {
-                if (e.obj && !sync_rel_push(rel_buf, rel_cnt, rel_cap, rel_stack, e.obj)) [e.obj release];
-            } else {
-                if (ow != i) s->retire_ovf[ow] = e;
-                ow++;
+            if (!oom && e.retire_serial <= done_n && e.retire_compute_serial <= comp_done) {
+                if (!e.obj || sync_rel_push(rel_buf, rel_cnt, rel_cap, rel_stack, e.obj)) continue;
+                oom = 1;
             }
+            if (ow != i) s->retire_ovf[ow] = e;
+            ow++;
         }
         s->retire_ovf_cnt = ow;
     }
@@ -167,20 +181,23 @@ static void sync_reap_drain_locked(bs_core_sync_t *s, uint64_t done_n,
 
 static void sync_reap_retired_events(bs_core_sync_t *s, uint64_t done_n) {
     if (!s || __atomic_load_n(&s->retire_pending_cnt, __ATOMIC_ACQUIRE) == 0u) return;
+    uint64_t comp_done = (done_n == UINT64_MAX) ? UINT64_MAX : sync_live_compute_done(s);
     id<MTLEvent>  rel_stack[CORE_SYNC_REAP_STACK];
     id<MTLEvent> *rel_buf = rel_stack;
     uint32_t      rel_cnt = 0u, rel_cap = CORE_SYNC_REAP_STACK;
     bs_lock_lock(&s->retire_lock);
-    sync_reap_drain_locked(s, done_n, &rel_buf, &rel_cnt, &rel_cap, rel_stack);
+    sync_reap_drain_locked(s, done_n, comp_done, &rel_buf, &rel_cnt, &rel_cap, rel_stack);
     bs_lock_unlock(&s->retire_lock);
     for (uint32_t i = 0u; i < rel_cnt; i++) [rel_buf[i] release];
     if (rel_buf != rel_stack) bs_mem_host_free(NULL, rel_buf);
 }
 
-static void sync_enqueue_retire(bs_core_sync_t *s, id<MTLEvent> ev, uint64_t retire_serial) {
+static void sync_enqueue_retire(bs_core_sync_t *s, id<MTLEvent> ev,
+                                uint64_t retire_serial, uint64_t retire_comp_serial) {
     if (!s || !ev) return;
     uint64_t cur_done = core_sync_live_done_serial(s);
-    if (cur_done >= retire_serial) {
+    uint64_t cur_comp = sync_live_compute_done(s);
+    if (cur_done >= retire_serial && cur_comp >= retire_comp_serial) {
         [ev release];
         return;
     }
@@ -191,12 +208,13 @@ static void sync_enqueue_retire(bs_core_sync_t *s, id<MTLEvent> ev, uint64_t ret
 
     bs_lock_lock(&s->retire_lock);
     if ((s->retire_tail - s->retire_head) >= CORE_SYNC_RETIRE_CAP) {
-        sync_reap_drain_locked(s, cur_done, &rel_buf, &rel_cnt, &rel_cap, rel_stack);
+        sync_reap_drain_locked(s, cur_done, cur_comp, &rel_buf, &rel_cnt, &rel_cap, rel_stack);
     }
     if ((s->retire_tail - s->retire_head) < CORE_SYNC_RETIRE_CAP) {
         uint32_t mask = CORE_SYNC_RETIRE_CAP - 1u;
-        s->retire_ring[s->retire_tail & mask].obj           = ev;
-        s->retire_ring[s->retire_tail & mask].retire_serial = retire_serial;
+        s->retire_ring[s->retire_tail & mask].obj                   = ev;
+        s->retire_ring[s->retire_tail & mask].retire_serial         = retire_serial;
+        s->retire_ring[s->retire_tail & mask].retire_compute_serial = retire_comp_serial;
         s->retire_tail++;
         queued = 1;
     } else {
@@ -210,8 +228,9 @@ static void sync_enqueue_retire(bs_core_sync_t *s, id<MTLEvent> ev, uint64_t ret
             }
         }
         if (s->retire_ovf && s->retire_ovf_cnt < s->retire_ovf_cap) {
-            s->retire_ovf[s->retire_ovf_cnt].obj           = ev;
-            s->retire_ovf[s->retire_ovf_cnt].retire_serial = retire_serial;
+            s->retire_ovf[s->retire_ovf_cnt].obj                   = ev;
+            s->retire_ovf[s->retire_ovf_cnt].retire_serial         = retire_serial;
+            s->retire_ovf[s->retire_ovf_cnt].retire_compute_serial = retire_comp_serial;
             s->retire_ovf_cnt++;
             queued = 1;
         }
@@ -367,10 +386,12 @@ int core_sync_wait_shared_event(id<MTLSharedEvent> ev,
     if (!listener) return BS_CORE_ERR_INVALID;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     if (!sem) return BS_CORE_ERR_DEVICE;
+    dispatch_retain(sem);
     [ev notifyListener:listener atValue:target block:^(id<MTLSharedEvent> e, uint64_t v) {
         (void)e;
         (void)v;
         dispatch_semaphore_signal(sem);
+        dispatch_release(sem);
     }];
     dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000ll);
     long wres = dispatch_semaphore_wait(sem, dl);
@@ -450,14 +471,15 @@ uint64_t core_sync_compute_submitted(const bs_core_sync_t *s) {
     return s ? __atomic_load_n(&s->compute_submitted_n, __ATOMIC_ACQUIRE) : 0ull;
 }
 
-void core_sync_mark_done(bs_core_sync_t *s, uint64_t frame_n) {
-    if (!s || frame_n == 0ull) return;
+int core_sync_mark_done(bs_core_sync_t *s, uint64_t frame_n) {
+    if (!s || frame_n == 0ull) return 0;
     uint64_t prev = __atomic_load_n(&s->local_done_n, __ATOMIC_ACQUIRE);
     while (prev < frame_n &&
            !__atomic_compare_exchange_n(&s->local_done_n, &prev, frame_n, 1,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    if (prev >= frame_n) return;
+    if (prev >= frame_n) return 0;
     bs_waitword_wake_all(&s->done_ww);
+    return 1;
 }
 
 uint64_t core_sync_live_done_serial(const bs_core_sync_t *s) {
@@ -489,8 +511,9 @@ static uint64_t sync_v1_poll_done(bs_core_sync_t *s) {
     if (s->shared_event) {
         uint64_t sig = s->shared_event.signaledValue;
         if (sig > __atomic_load_n(&s->local_done_n, __ATOMIC_RELAXED)) {
-            core_sync_mark_done(s, sig);
-            if (s->done_cb) s->done_cb(s->done_ctx, sig);
+            if (core_sync_mark_done(s, sig) && s->done_cb) {
+                s->done_cb(s->done_ctx, sig);
+            }
         }
     }
     uint64_t done = __atomic_load_n(&s->local_done_n, __ATOMIC_ACQUIRE);
@@ -562,10 +585,16 @@ static int sync_v1_wait_frame(bs_core_sync_t *s, uint64_t target_frame_n, uint32
     return sync_wait_target(s, target_frame_n, timeout_ms, 1);
 }
 
-static int sync_v1_wait_compute(bs_core_sync_t *s, uint64_t target_compute_n, uint32_t timeout_ms) {
+static int sync_wait_compute_impl(bs_core_sync_t *s, uint64_t target_compute_n,
+                                  uint32_t timeout_ms, int abort_on_stop) {
     if (!s) return BS_CORE_ERR_INVALID;
     if (target_compute_n == 0ull) return BS_CORE_OK;
-    if (__atomic_load_n(&s->compute_submitted_n, __ATOMIC_ACQUIRE) == 0ull) return BS_CORE_OK;
+    if (abort_on_stop && __atomic_load_n(&s->stop_requested, __ATOMIC_ACQUIRE)) {
+        return BS_CORE_ERR_DEVICE;
+    }
+    if (__atomic_load_n(&s->compute_submitted_n, __ATOMIC_ACQUIRE) == 0ull) {
+        return BS_CORE_ERR_INVALID;
+    }
     id<MTLSharedEvent> cev = (__atomic_load_n(&s->compute_event_ready, __ATOMIC_ACQUIRE) != 0u)
                                  ? s->compute_event
                                  : nil;
@@ -576,17 +605,26 @@ static int sync_v1_wait_compute(bs_core_sync_t *s, uint64_t target_compute_n, ui
         return BS_CORE_ERR_DEVICE;
     }
     uint64_t t0 = bs_nibbler_station_begin(s->nibbler);
-    int rc = core_sync_wait_shared_event(cev, s->event_listener, target_compute_n, timeout_ms, NULL);
+    int rc = core_sync_wait_shared_event(cev, s->event_listener, target_compute_n, timeout_ms,
+                                         abort_on_stop ? &s->stop_requested : NULL);
     if (__builtin_expect(t0 != 0ull, 0)) {
         bs_nibbler_station_end(s->nibbler, "core.contract", "gpu_wait_stall", 8000u, t0,
                                (uint32_t)target_compute_n, 0u, __func__);
     }
-    if (rc != BS_CORE_OK) {
+    if (rc != BS_CORE_OK &&
+        !(abort_on_stop && __atomic_load_n(&s->stop_requested, __ATOMIC_ACQUIRE))) {
         bs_nibbler_fault(s->nibbler, "core.sync", BS_NIB_LEVEL_ERROR,
                          "compute_wait_timeout", __func__, (uint32_t)target_compute_n,
                          (uint32_t)cev.signaledValue, BS_NIB_FMT_I32, "rc", (uint32_t)rc);
     }
+    if (rc == BS_CORE_OK) {
+        sync_reap_retired_events(s, __atomic_load_n(&s->local_done_n, __ATOMIC_ACQUIRE));
+    }
     return rc;
+}
+
+static int sync_v1_wait_compute(bs_core_sync_t *s, uint64_t target_compute_n, uint32_t timeout_ms) {
+    return sync_wait_compute_impl(s, target_compute_n, timeout_ms, 1);
 }
 
 static uint64_t sync_v1_wait_idle(bs_core_sync_t *s, uint32_t timeout_ms) {
@@ -601,7 +639,7 @@ static uint64_t sync_v1_wait_idle(bs_core_sync_t *s, uint32_t timeout_ms) {
     }
     uint64_t comp_target = __atomic_load_n(&s->compute_submitted_n, __ATOMIC_ACQUIRE);
     if (comp_target > 0ull) {
-        int crc = sync_v1_wait_compute(s, comp_target, timeout_ms);
+        int crc = sync_wait_compute_impl(s, comp_target, timeout_ms, 0);
         if (crc != BS_CORE_OK) {
             bs_nibbler_fault(s->nibbler, "core.sync", BS_NIB_LEVEL_ERROR,
                              "wait_idle_comp_timeout", __func__, (uint32_t)comp_target, 0u,
@@ -696,10 +734,13 @@ static void sync_v1_destroy_event(bs_core_sync_t *s, bs_event_id event_id, uint6
     }
 
     if (!ev) return;
-    uint64_t serial = (retire_after > 0ull)
-                          ? retire_after
-                          : (__atomic_load_n(&s->last_submitted_n, __ATOMIC_ACQUIRE) + 1ull);
-    sync_enqueue_retire(s, ev, serial);
+    if (retire_after > 0ull) {
+        sync_enqueue_retire(s, ev, retire_after, 0ull);
+    } else {
+        uint64_t g_ser = __atomic_load_n(&s->last_submitted_n, __ATOMIC_ACQUIRE);
+        uint64_t c_ser = __atomic_load_n(&s->compute_submitted_n, __ATOMIC_ACQUIRE);
+        sync_enqueue_retire(s, ev, g_ser, c_ser);
+    }
 }
 
 static int sync_v1_event_signal_cpu(bs_core_sync_t *s, bs_event_id event_id, uint64_t value) {
@@ -723,7 +764,8 @@ static int sync_v1_event_wait_cpu(bs_core_sync_t *s, bs_event_id event_id, uint6
         [ev release];
         return BS_CORE_ERR_INVALID;
     }
-    int rc = core_sync_wait_shared_event((id<MTLSharedEvent>)ev, s->event_listener, value, timeout_ms, NULL);
+    int rc = core_sync_wait_shared_event((id<MTLSharedEvent>)ev, s->event_listener,
+                                         value, timeout_ms, &s->stop_requested);
     [ev release];
     return rc;
 }

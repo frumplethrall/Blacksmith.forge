@@ -166,6 +166,49 @@ static void noop_fault_cb(void *ctx, uint32_t code) {
     if (ctx) __atomic_fetch_add((uint32_t *)ctx, 1u, __ATOMIC_RELAXED);
 }
 
+typedef struct done_cb_rec {
+    uint32_t calls;
+    uint64_t last_serial;
+} done_cb_rec_t;
+
+static void count_done_cb(void *ctx, uint64_t serial) {
+    done_cb_rec_t *r = (done_cb_rec_t *)ctx;
+    if (!r) return;
+    __atomic_fetch_add(&r->calls, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->last_serial, serial, __ATOMIC_RELEASE);
+}
+
+typedef struct ev_stop_wait_arg {
+    core_test_ctx_t *tc;
+    bs_event_id      ev_id;
+    volatile int     started;
+    int              rc;
+    uint64_t         elapsed_us;
+} ev_stop_wait_arg_t;
+
+static void *ev_stop_wait_thread(void *p) {
+    ev_stop_wait_arg_t *a = (ev_stop_wait_arg_t *)p;
+    __atomic_store_n(&a->started, 1, __ATOMIC_RELEASE);
+    uint64_t t0 = mono_us();
+    a->rc = a->tc->yv->event_wait_cpu(a->tc->sync, a->ev_id, 999ull, 5000u);
+    a->elapsed_us = mono_us() - t0;
+    return NULL;
+}
+
+typedef struct poll_race_arg {
+    core_test_ctx_t *tc;
+    volatile int    *go;
+    volatile int    *ready;
+} poll_race_arg_t;
+
+static void *poll_race_thread(void *p) {
+    poll_race_arg_t *a = (poll_race_arg_t *)p;
+    __atomic_fetch_add(a->ready, 1, __ATOMIC_ACQ_REL);
+    while (!__atomic_load_n(a->go, __ATOMIC_ACQUIRE)) {}
+    (void)a->tc->yv->poll_done(a->tc->sync);
+    return NULL;
+}
+
 int main(void) {
     int fails = 0;
 
@@ -789,6 +832,92 @@ int main(void) {
         } else {
             printf("[PASS] T15_READBACK_SIGNAL_PREEMPT_RACE: %d/%d preempted readbacks clean\n",
                    kRbIters, kRbIters);
+        }
+    }
+
+    /* T16: Kind 3A — idle wait_compute rejects, idle destroy_event(0) reclaims,
+     * event_wait_cpu wakes on stop, and concurrent poll_done fires done_cb once */
+    {
+        done_cb_rec_t drec;
+        bs_mem_zero(NULL, &drec, sizeof(drec));
+        bs_core_create_info_t kci;
+        bs_mem_zero(NULL, &kci, sizeof(kci));
+        kci.done_cb  = count_done_cb;
+        kci.done_ctx = &drec;
+        core_test_ctx_t ktc;
+        int ok16 = core_test_init(&ktc, &kci);
+        int idle_comp_rc = BS_CORE_OK;
+        uint32_t idle_ret_pend = 99u;
+        int ev_wait_rc = BS_CORE_OK;
+        uint64_t ev_wake_us = 0ull;
+        uint32_t cb_calls = 0u;
+        if (ok16) {
+            idle_comp_rc = ktc.yv->wait_compute(ktc.sync, 5ull, 20u);
+            bs_event_id ev0 = ktc.yv->create_event(ktc.sync, BS_CORE_EVENT_SHARED, 0ull);
+            ktc.yv->destroy_event(ktc.sync, ev0, 0ull);
+            (void)ktc.yv->poll_done(ktc.sync);
+            bs_core_sync_stats_t sst;
+            ktc.yv->get_stats(ktc.sync, &sst);
+            idle_ret_pend = sst.retired_events_pending;
+
+            /* Commit a real work frame on a fresh core, wait on GPU, race 2 poll_done threads */
+            bs_core_cmd_enc_t *kenc = ktc.cv->enc_primary(ktc.cmd);
+            uint32_t seed[4] = { 1u, 2u, 3u, 4u };
+            core_test_buf_t b0, b1;
+            (void)core_test_buf_create(&ktc, 64u, seed, sizeof(seed), &b0);
+            (void)core_test_buf_create(&ktc, 64u, NULL, 0u, &b1);
+            ktc.cv->enc_begin(kenc);
+            bs_core_cmd_blit_ids_t bi;
+            bs_mem_zero(NULL, &bi, sizeof(bi));
+            bi.src_buf = b0.buf_id; bi.dst_buf = b1.buf_id;
+            bs_core_blit_copy_t bc;
+            bs_mem_zero(NULL, &bc, sizeof(bc));
+            bc.copy_kind = 0u; bc.byte_size = 16u;
+            ktc.cv->enc_blit_copy(kenc, &bi, &bc);
+            ktc.cv->enc_end(kenc);
+            bs_core_cmd_enc_t *kencs[1] = { kenc };
+            ktc.dv->commit_encoders(ktc.disp, kencs, 1u, 1ull);
+            (void)ktc.yv->wait_frame(ktc.sync, 1ull, 3000u);
+            /* Race two extra poll_done calls after completion: done_cb must never double-fire */
+            volatile int pr_ready = 0, pr_go = 0;
+            poll_race_arg_t pra = { &ktc, &pr_go, &pr_ready };
+            pthread_t pth[2];
+            pthread_create(&pth[0], NULL, poll_race_thread, &pra);
+            pthread_create(&pth[1], NULL, poll_race_thread, &pra);
+            while (__atomic_load_n(&pr_ready, __ATOMIC_ACQUIRE) < 2) {}
+            __atomic_store_n(&pr_go, 1, __ATOMIC_RELEASE);
+            pthread_join(pth[0], NULL);
+            pthread_join(pth[1], NULL);
+            cb_calls = __atomic_load_n(&drec.calls, __ATOMIC_ACQUIRE);
+
+            /* event_wait_cpu must wake promptly when bs_core_request_stop fires */
+            bs_event_id ev_wait = ktc.yv->create_event(ktc.sync, BS_CORE_EVENT_SHARED, 0ull);
+            ev_stop_wait_arg_t ewa;
+            bs_mem_zero(NULL, &ewa, sizeof(ewa));
+            ewa.tc = &ktc;
+            ewa.ev_id = ev_wait;
+            pthread_t eth;
+            pthread_create(&eth, NULL, ev_stop_wait_thread, &ewa);
+            while (!__atomic_load_n(&ewa.started, __ATOMIC_ACQUIRE)) {}
+            struct timespec rq = { 0, 15000000L };
+            nanosleep(&rq, NULL);
+            uint64_t t_st = mono_us();
+            bs_core_request_stop(ktc.core);
+            pthread_join(eth, NULL);
+            ev_wake_us = mono_us() - t_st;
+            ev_wait_rc = ewa.rc;
+            ktc.yv->destroy_event(ktc.sync, ev_wait, 0ull);
+            core_test_destroy(&ktc);
+        }
+        ok16 = ok16 && (idle_comp_rc == BS_CORE_ERR_INVALID) && (idle_ret_pend == 0u) &&
+               (cb_calls == 1u) && (ev_wait_rc != BS_CORE_OK) && (ev_wake_us < 200000ull);
+        if (!ok16) {
+            fprintf(stderr, "[FAIL] T16_KIND3A_SYNC_HARDENING: comp_rc=%d ret=%u cb=%u ev_rc=%d wake=%lluus\n",
+                    idle_comp_rc, idle_ret_pend, cb_calls, ev_wait_rc, (unsigned long long)ev_wake_us);
+            fails++;
+        } else {
+            printf("[PASS] T16_KIND3A_SYNC_HARDENING: idle_comp=%d idle_ret=0 cb_calls=%u ev_stop_wake=%lluus\n",
+                   idle_comp_rc, cb_calls, (unsigned long long)ev_wake_us);
         }
     }
 

@@ -54,7 +54,7 @@ id<MTLEvent> NS_RETURNS_RETAINED core_sync_copy_event(const bs_core_sync_t *sync
 void     core_sync_note_graphics_submitted(bs_core_sync_t *sync, uint64_t frame_n);
 uint64_t core_sync_next_compute_serial(bs_core_sync_t *sync);
 uint64_t core_sync_compute_submitted(const bs_core_sync_t *sync);
-void     core_sync_mark_done(bs_core_sync_t *sync, uint64_t frame_n);
+int      core_sync_mark_done(bs_core_sync_t *sync, uint64_t frame_n);
 uint64_t core_sync_live_done_serial(const bs_core_sync_t *sync);
 int      core_sync_is_stopped(const bs_core_sync_t *sync);
 void     core_sync_flush_event_queue(bs_core_sync_t *sync);

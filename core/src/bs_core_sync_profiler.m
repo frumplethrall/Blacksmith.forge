@@ -181,6 +181,9 @@ void bs_core_profiler_destroy(bs_core_profiler_t *p, uint64_t done_n,
         (void)bs_os_file_close(p->ts_out_fp);
         p->ts_out_fp = NULL;
     }
+    if (p->ts_async_q) {
+        dispatch_sync(p->ts_async_q, ^{});
+    }
     @autoreleasepool {
         if (p->ts_async_listener) {
             [p->ts_async_listener release];
@@ -530,6 +533,7 @@ static void profiler_dump_precise_timeline(const bs_core_profiler_t *p,
 
 static void profiler_dump_top_dispatches(const bs_core_profiler_t *p,
                                          const MTL4TimestampHeapEntry *entries,
+                                         uint32_t copied,
                                          double ns_per_tick,
                                          bs_os_file_t *out) {
     if (p->ts_disp_cnt == 0u || !p->ts_disps) return;
@@ -541,7 +545,7 @@ static void profiler_dump_top_dispatches(const bs_core_profiler_t *p,
     uint32_t n_disps = (p->ts_disp_cnt <= BS_CORE_TS_MAX_DISPS) ? p->ts_disp_cnt : BS_CORE_TS_MAX_DISPS;
     for (uint32_t di = 0u; di < n_disps; di++) {
         const bs_ts_disp_rec_t *dr = &p->ts_disps[di];
-        if (dr->ts_end >= p->ts_idx || dr->ts_start >= p->ts_idx) continue;
+        if (dr->ts_end >= copied || dr->ts_start >= copied) continue;
         uint64_t t0 = entries[dr->ts_start].timestamp;
         uint64_t t1 = entries[dr->ts_end].timestamp;
         uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ull;
@@ -702,7 +706,7 @@ static void profiler_emit_report(bs_core_profiler_t *p, const MTL4TimestampHeapE
                 p->ts_recs_dropped, p->ts_disps_dropped,
                 BS_CORE_PASS_TIMING_MAX, BS_CORE_TS_MAX_DISPS);
     }
-    profiler_dump_top_dispatches(p, entries, ns_per_tick, out);
+    profiler_dump_top_dispatches(p, entries, copied, ns_per_tick, out);
     profiler_dump_precise_timeline(p, entries, copied, first_ts, span_ticks, ns_per_tick, out);
     bs_os_file_flush(out);
 }
