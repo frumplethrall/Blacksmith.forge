@@ -560,36 +560,79 @@ static void hk_ensure_parent_dir(const char *file_path) {
     (void)bs_os_mkdir_p(dir);
 }
 
+static int hk_write_combined_conf(const char *conf_path,
+                                  const bs_window_hotkey_table_t *core,
+                                  const bs_window_patron_hotkey_table_t *patrons) {
+    enum { kOutCap = 8192u };
+    char *out = (char *)bs_mem_host_calloc(NULL, 1u, kOutCap);
+    if (!out) return BS_HOTKEYS_ERR_IO;
+
+    size_t pos = 0u;
+    int hdr = snprintf(out, kOutCap,
+                       "# Blacksmith Hotkeys (HUD, Nibbler & Installed Patrons)\n"
+                       "# Format: <action> = <Modifiers+Key> | None\n");
+    if (hdr <= 0 || (size_t)hdr >= kOutCap) { bs_mem_host_free(NULL, out); return BS_HOTKEYS_ERR_IO; }
+    pos = (size_t)hdr;
+
+    for (uint32_t i = 0u; i < BS_WINDOW_HOTKEY_COUNT; i++) {
+        char spec[64];
+        if (bs_shopkeep_hotkeys_format_spec(&core->bindings[i], spec, sizeof(spec)) != BS_HOTKEYS_OK) {
+            bs_mem_host_free(NULL, out);
+            return BS_HOTKEYS_ERR_INVALID;
+        }
+        int n = snprintf(out + pos, kOutCap - pos, "%s = %s\n", kActionSpecs[i].key, spec);
+        if (n <= 0 || (size_t)n >= kOutCap - pos) { bs_mem_host_free(NULL, out); return BS_HOTKEYS_ERR_IO; }
+        pos += (size_t)n;
+    }
+    if (patrons && patrons->count > 0u) {
+        int sec = snprintf(out + pos, kOutCap - pos, "\n# Patron Hotkeys\n");
+        if (sec <= 0 || (size_t)sec >= kOutCap - pos) { bs_mem_host_free(NULL, out); return BS_HOTKEYS_ERR_IO; }
+        pos += (size_t)sec;
+        uint32_t cnt = (patrons->count <= BS_PATRON_HOTKEY_TABLE_MAX) ? patrons->count : BS_PATRON_HOTKEY_TABLE_MAX;
+        for (uint32_t i = 0u; i < cnt; i++) {
+            const bs_patron_hotkey_entry_t *e = &patrons->entries[i];
+            if (!e->patron_stem[0] || !e->action_id[0]) continue;
+            char spec[64];
+            if (bs_shopkeep_hotkeys_format_spec(&e->bind, spec, sizeof(spec)) != BS_HOTKEYS_OK) {
+                bs_mem_host_free(NULL, out);
+                return BS_HOTKEYS_ERR_INVALID;
+            }
+            int n = snprintf(out + pos, kOutCap - pos, "%s.%s = %s\n", e->patron_stem, e->action_id, spec);
+            if (n <= 0 || (size_t)n >= kOutCap - pos) { bs_mem_host_free(NULL, out); return BS_HOTKEYS_ERR_IO; }
+            pos += (size_t)n;
+        }
+    }
+    hk_ensure_parent_dir(conf_path);
+    int wrc = bs_os_write_file_atomic(conf_path, out, pos);
+    bs_mem_host_free(NULL, out);
+    return (wrc == 0) ? BS_HOTKEYS_OK : BS_HOTKEYS_ERR_IO;
+}
+
 int bs_shopkeep_hotkeys_save_file(const char *conf_path,
                                   const bs_window_hotkey_table_t *table) {
-    if (!conf_path || !conf_path[0] || !table ||
-        table->size != (uint32_t)sizeof(*table)) {
+    if (!conf_path || !conf_path[0] || !table || table->size != (uint32_t)sizeof(*table)) {
         return BS_HOTKEYS_ERR_INVALID;
     }
     if (bs_shopkeep_hotkeys_check_conflicts(table, NULL) != BS_HOTKEYS_OK) {
         return BS_HOTKEYS_ERR_CONFLICT;
     }
-
-    char out[2048];
-    size_t pos = 0u;
-    int hdr = snprintf(out, sizeof(out),
-                       "# Blacksmith Nibbler & Profiler HUD Hotkeys\n"
-                       "# Format: <action> = <Modifiers+Key> | None\n");
-    if (hdr <= 0 || (size_t)hdr >= sizeof(out)) return BS_HOTKEYS_ERR_IO;
-    pos = (size_t)hdr;
-
-    for (uint32_t i = 0u; i < BS_WINDOW_HOTKEY_COUNT; i++) {
-        char spec[64];
-        if (bs_shopkeep_hotkeys_format_spec(&table->bindings[i], spec, sizeof(spec)) != BS_HOTKEYS_OK) {
-            return BS_HOTKEYS_ERR_INVALID;
-        }
-        int n = snprintf(out + pos, sizeof(out) - pos, "%s = %s\n",
-                         kActionSpecs[i].key, spec);
-        if (n <= 0 || (size_t)n >= sizeof(out) - pos) return BS_HOTKEYS_ERR_IO;
-        pos += (size_t)n;
+    bs_window_patron_hotkey_table_t *existing =
+        (bs_window_patron_hotkey_table_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*existing));
+    if (existing && bs_shopkeep_hotkeys_load_patron_file(conf_path, existing) != BS_HOTKEYS_OK) {
+        bs_shopkeep_hotkeys_patron_table_init(existing);
     }
-    hk_ensure_parent_dir(conf_path);
-    return (bs_os_write_file_atomic(conf_path, out, pos) == 0)
-               ? BS_HOTKEYS_OK
-               : BS_HOTKEYS_ERR_IO;
+    int rc = hk_write_combined_conf(conf_path, table, existing);
+    if (existing) bs_mem_host_free(NULL, existing);
+    return rc;
+}
+
+int bs_shopkeep_hotkeys_save_all_file(const char *conf_path,
+                                      const bs_window_hotkey_table_t *core,
+                                      const bs_window_patron_hotkey_table_t *patrons) {
+    if (!conf_path || !conf_path[0] || !core || core->size != (uint32_t)sizeof(*core)) {
+        return BS_HOTKEYS_ERR_INVALID;
+    }
+    int crc = bs_shopkeep_hotkeys_check_conflicts(core, patrons);
+    if (crc != BS_HOTKEYS_OK) return crc;
+    return hk_write_combined_conf(conf_path, core, patrons);
 }
