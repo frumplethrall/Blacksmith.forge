@@ -493,7 +493,7 @@ $(OBJ)/bs_shopkeep_hotkeys.o: shopkeep/runner/src/bs_shopkeep_hotkeys.c shopkeep
 $(OBJ)/bs_shopkeep_version.o: shopkeep/runner/src/bs_shopkeep_version.c shopkeep/runner/include/bs_shopkeep_version.h abi/bs_abi_version.h bellows/contract/bs_bellows_mem_ops.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_SHOPKEEP_RUNNER) -c $< -o $@
 
-$(OBJ)/bs_shopkeep_patron_manifest.o: shopkeep/runner/src/bs_shopkeep_patron_manifest.c shopkeep/runner/include/bs_shopkeep_patron_manifest.h shopkeep/runner/include/bs_shopkeep_policy.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
+$(OBJ)/bs_shopkeep_patron_manifest.o: shopkeep/runner/src/bs_shopkeep_patron_manifest.c shopkeep/runner/include/bs_shopkeep_patron_manifest.h shopkeep/runner/include/bs_shopkeep_hotkeys.h shopkeep/runner/include/bs_shopkeep_policy.h abi/bs_abi_window_types.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) $(INC_SHOPKEEP_RUNNER) -c $< -o $@
 
 $(OBJ)/bs_shopkeep_pe_probe.o: shopkeep/runner/src/bs_shopkeep_pe_probe.c shopkeep/runner/include/bs_shopkeep_pe_probe.h bellows/contract/bs_bellows_mem_ops.h bellows/contract/bs_bellows_os.h | $(OBJ)
