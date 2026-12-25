@@ -207,7 +207,7 @@ static void vk_sem_enqueue_gpu_signal(VkDevice dev, vk_sem_obj_t *so, uint64_t v
         if (dev) vk_sync_sem_lock(dev);
         uint64_t cur = __atomic_load_n(&so->counter, __ATOMIC_ACQUIRE);
         if (val > cur) __atomic_store_n(&so->counter, val, __ATOMIC_RELEASE);
-        if (val > so->queued_val) __atomic_store_n(&so->queued_val, val, __ATOMIC_RELEASE);
+        if (val > __atomic_load_n(&so->queued_val, __ATOMIC_RELAXED)) __atomic_store_n(&so->queued_val, val, __ATOMIC_RELEASE);
         if (dev) { vk_sync_sem_unlock(dev); vk_sync_sem_broadcast(dev); }
         return;
     }
@@ -221,8 +221,8 @@ static void vk_sem_enqueue_gpu_signal(VkDevice dev, vk_sem_obj_t *so, uint64_t v
     for (uint32_t i = 0u; i < so->pend_cnt; i++) {
         if (so->pend[i].target_frame_n == target_fn) {
             if (val > so->pend[i].value) so->pend[i].value = val;
-            if (val > so->queued_val) __atomic_store_n(&so->queued_val, val, __ATOMIC_RELEASE);
-            if (target_fn > so->max_pend_fn) __atomic_store_n(&so->max_pend_fn, target_fn, __ATOMIC_RELEASE);
+            if (val > __atomic_load_n(&so->queued_val, __ATOMIC_RELAXED)) __atomic_store_n(&so->queued_val, val, __ATOMIC_RELEASE);
+            if (target_fn > __atomic_load_n(&so->max_pend_fn, __ATOMIC_RELAXED)) __atomic_store_n(&so->max_pend_fn, target_fn, __ATOMIC_RELEASE);
             if (dev) { vk_sync_sem_unlock(dev); vk_sync_sem_broadcast(dev); }
             return;
         }
@@ -231,11 +231,11 @@ static void vk_sem_enqueue_gpu_signal(VkDevice dev, vk_sem_obj_t *so, uint64_t v
         so->pend[so->pend_cnt].value          = val;
         so->pend[so->pend_cnt].target_frame_n = target_fn;
         so->pend_cnt++;
-        if (val > so->queued_val) __atomic_store_n(&so->queued_val, val, __ATOMIC_RELEASE);
-        if (target_fn > so->max_pend_fn) __atomic_store_n(&so->max_pend_fn, target_fn, __ATOMIC_RELEASE);
-    } else if (val > so->counter) {
+        if (val > __atomic_load_n(&so->queued_val, __ATOMIC_RELAXED)) __atomic_store_n(&so->queued_val, val, __ATOMIC_RELEASE);
+        if (target_fn > __atomic_load_n(&so->max_pend_fn, __ATOMIC_RELAXED)) __atomic_store_n(&so->max_pend_fn, target_fn, __ATOMIC_RELEASE);
+    } else if (val > cur) {
         __atomic_store_n(&so->counter, val, __ATOMIC_RELEASE);
-        if (val > so->queued_val) __atomic_store_n(&so->queued_val, val, __ATOMIC_RELEASE);
+        if (val > __atomic_load_n(&so->queued_val, __ATOMIC_RELAXED)) __atomic_store_n(&so->queued_val, val, __ATOMIC_RELEASE);
     }
     if (dev) { vk_sync_sem_unlock(dev); vk_sync_sem_broadcast(dev); }
 }
@@ -689,8 +689,12 @@ static void vk_sync_pump_pending_submits(VkDevice dev) {
         int got = vk_sync_pop_ready_locked(st, dw, &item);
         bs_vk_mutex_unlock(&st->sem_lock);
         if (!got) break;
-        (void)vk_sync_dispatch_submit_now(dev, item.sn, item.cb_cnt, item.cbs,
-                                          item.sigs, item.sig_cnt, item.fence);
+        VkResult dr = vk_sync_dispatch_submit_now(dev, item.sn, item.cb_cnt, item.cbs,
+                                                  item.sigs, item.sig_cnt, item.fence);
+        if (dr != VK_SUCCESS) {
+            bs_vk_fe_nibbler_emit_dev(dev, VK_FE_NIB_VK_ERROR, VK_FE_OP_WAIT_SEMAPHORES,
+                                      (uint32_t)item.sn, item.cb_cnt, (uint32_t)dr);
+        }
         if (item.fence) {
             bs_vk_mutex_lock(&st->sem_lock);
             __atomic_sub_fetch(&item.fence->pending_submits, 1u, __ATOMIC_RELEASE);
@@ -895,10 +899,30 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t submitCoun
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue q, uint32_t c, const VkBindSparseInfo *b, VkFence f) {
-    (void)b; (void)f;
-    bs_vk_fe_nibbler_emit_dev(bs_vk_fe_queue_dev(q), VK_FE_NIB_STUB_CALLED,
-                              VK_FE_OP_QUEUE_BIND_SPARSE, c, 0u, c);
-    return VK_SUCCESS;
+    uint32_t has_binds = 0u;
+    for (uint32_t i = 0u; b && i < c; i++) {
+        if (b[i].bufferBindCount || b[i].imageOpaqueBindCount || b[i].imageBindCount) has_binds++;
+    }
+    if (has_binds > 0u) {
+        bs_vk_fe_nibbler_emit_dev(bs_vk_fe_queue_dev(q), VK_FE_NIB_STUB_CALLED,
+                                  VK_FE_OP_QUEUE_BIND_SPARSE, c, has_binds, c);
+    }
+    if (c == 0u || !b) return (f != VK_NULL_HANDLE) ? vkQueueSubmit(q, 0u, NULL, f) : VK_SUCCESS;
+    if (c > 65536u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkSubmitInfo si_s[8];
+    VkSubmitInfo *sis = (c <= 8u) ? si_s : (VkSubmitInfo *)bs_mem_host_alloc(NULL, (size_t)c * sizeof(*sis), 16u);
+    if (!sis) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0u; i < c; i++) {
+        sis[i] = (VkSubmitInfo){
+            VK_STRUCTURE_TYPE_SUBMIT_INFO, b[i].pNext,
+            b[i].pWaitSemaphores ? b[i].waitSemaphoreCount : 0u, b[i].pWaitSemaphores, NULL,
+            0u, NULL,
+            b[i].pSignalSemaphores ? b[i].signalSemaphoreCount : 0u, b[i].pSignalSemaphores
+        };
+    }
+    VkResult res = vkQueueSubmit(q, c, sis, f);
+    if (sis != si_s) bs_mem_host_free(NULL, sis);
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
