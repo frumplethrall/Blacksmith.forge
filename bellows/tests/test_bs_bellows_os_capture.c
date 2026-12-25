@@ -69,11 +69,63 @@ static int test_timeout_kill(void) {
     return 0;
 }
 
+static int test_stdout_close_before_exit_and_timeout(void) {
+    char buf[32];
+    size_t len = 0u;
+    const char *early_eof_argv[] = {
+        "/bin/sh", "-c", "exec >/dev/null; /bin/sleep 0.08; exit 9", NULL
+    };
+    uint64_t t0 = bs_os_uptime_ns();
+    int rc = bs_os_run_capture(early_eof_argv, 70000u, buf, sizeof(buf), &len);
+    uint64_t dt_ms = (bs_os_uptime_ns() - t0) / 1000000ull;
+    if (rc != 9 || dt_ms > 1500ull) {
+        fprintf(stderr, "[FAIL] T4: early-EOF reap rc=%d dt_ms=%llu\n", rc, (unsigned long long)dt_ms);
+        return 1;
+    }
+
+    const char *early_eof_hang[] = {
+        "/bin/sh", "-c", "exec >/dev/null; /bin/sleep 5", NULL
+    };
+    t0 = bs_os_uptime_ns();
+    rc = bs_os_run_capture(early_eof_hang, 120u, buf, sizeof(buf), &len);
+    dt_ms = (bs_os_uptime_ns() - t0) / 1000000ull;
+    if (rc != -2 || dt_ms > 1500ull) {
+        fprintf(stderr, "[FAIL] T4: early-EOF timeout rc=%d dt_ms=%llu\n", rc, (unsigned long long)dt_ms);
+        return 1;
+    }
+    printf("[PASS] T4_CAPTURE_KQUEUE_REAP (dt_ms=%llu)\n", (unsigned long long)dt_ms);
+    return 0;
+}
+
+static int test_fast_exit_no_kevent_stall(void) {
+    char buf[32];
+    size_t len = 0u;
+    const char *true_argv[] = { "/usr/bin/true", NULL };
+    uint64_t t0 = bs_os_uptime_ns();
+    for (int i = 0; i < 40; i++) {
+        int rc = bs_os_run_capture(true_argv, 15000u, buf, sizeof(buf), &len);
+        if (rc != 0) {
+            fprintf(stderr, "[FAIL] T5: iter %d rc=%d\n", i, rc);
+            return 1;
+        }
+    }
+    uint64_t dt_ms = (bs_os_uptime_ns() - t0) / 1000000ull;
+    if (dt_ms > 5000ull) {
+        fprintf(stderr, "[FAIL] T5: 40 fast exits stalled dt_ms=%llu (XNU EVFILT_PROC ESRCH race)\n",
+                (unsigned long long)dt_ms);
+        return 1;
+    }
+    printf("[PASS] T5_FAST_EXIT_NO_KEVENT_STALL (40 runs in %llu ms)\n", (unsigned long long)dt_ms);
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_invalid_args();
     fails += test_stdout_and_exit_codes();
     fails += test_timeout_kill();
+    fails += test_stdout_close_before_exit_and_timeout();
+    fails += test_fast_exit_no_kevent_stall();
     printf("BS_BELLOWS_OS_CAPTURE: fails=%d\n", fails);
     return fails ? 1 : 0;
 }

@@ -1134,6 +1134,10 @@ test: audit $(TBIN)/core_test_harness.o $(TEST_AIR_OBJS) | $(TBIN)
 	$(TBIN)/test_bs_bellows_os_capture
 	$(CC) $(CFLAGS_STRICT) $(INC_BELLOWS) bellows/tests/test_bs_bellows_os_proc.c $(LIB_BELLOWS) -lpthread -o $(TBIN)/test_bs_bellows_os_proc
 	$(TBIN)/test_bs_bellows_os_proc
+	$(CC) $(CFLAGS_STRICT) $(INC_BELLOWS) bellows/tests/test_bs_bellows_ipc.c $(LIB_BELLOWS) -lpthread -o $(TBIN)/test_bs_bellows_ipc
+	$(TBIN)/test_bs_bellows_ipc
+	$(CC) $(CFLAGS_STRICT) $(INC_BELLOWS) bellows/tests/test_bs_bellows_scratch.c $(LIB_BELLOWS) -lpthread -o $(TBIN)/test_bs_bellows_scratch
+	$(TBIN)/test_bs_bellows_scratch
 	$(CC) $(CFLAGS_STRICT) $(INC_NIBBLER) nibbler/tests/test_bs_nibbler.c $(LIB_NIBBLER) $(LIB_BELLOWS) -lpthread -lz -o $(TBIN)/test_bs_nibbler
 	$(TBIN)/test_bs_nibbler
 	$(CXX) $(OBJCXXFLAGS) $(INC_CORE) -Icore/tests core/tests/test_bs_nibbler_gpu.mm $(TBIN)/core_test_harness.o $(TBIN)/test_core_nibbler_air.o $(LIB_CORE) $(LIB_NIBBLER) $(LIB_BELLOWS) $(FW_CORE) -o $(TBIN)/test_bs_nibbler_gpu

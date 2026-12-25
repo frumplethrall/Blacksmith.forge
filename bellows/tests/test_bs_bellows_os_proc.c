@@ -6,9 +6,11 @@
 #include "bs_bellows_os.h"
 #include "bs_bellows_mem_ops.h"
 
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int make_scratch_dir(char *out, size_t cap) {
@@ -319,6 +321,115 @@ static int test_file_open_locked(const char *dir) {
     return 0;
 }
 
+static int test_pid_alive_bounds_and_destroy_reap(void) {
+    /* Negative pid_t cast guard: UINT32_MAX / >INT32_MAX must never probe kill(-1, 0) */
+    if (bs_os_pid_alive(0u) != 0 || bs_os_pid_alive(UINT32_MAX) != 0 ||
+        bs_os_pid_alive(0x80000000u) != 0 || bs_os_pid_alive(bs_os_pid()) != 1) {
+        fprintf(stderr, "[FAIL] T8: bs_os_pid_alive bounds check failed\n");
+        return 1;
+    }
+
+    /* Destroying an unreaped already-exited proc must reap its zombie cleanly */
+    const char *true_argv[] = { "/usr/bin/true", NULL };
+    bs_os_proc_desc_t desc = { .argv = true_argv, .flags = BS_OS_PROC_QUIET };
+    bs_os_proc_t *p = bs_os_proc_spawn(&desc);
+    if (!p) return 1;
+    uint32_t cpid = bs_os_proc_pid(p);
+    (void)usleep(50000);
+    bs_os_proc_destroy(p);
+    int st = 0;
+    pid_t wr = waitpid((pid_t)cpid, &st, WNOHANG);
+    if (wr != -1 || errno != ECHILD) {
+        fprintf(stderr, "[FAIL] T8: unreaped child leaked zombie (wr=%d errno=%d)\n", (int)wr, errno);
+        return 1;
+    }
+
+    /* Overlapping WATCH_TERMSIG handles must not leave SIGTERM permanently SIG_IGN */
+    const char *sleep_argv[] = { "/bin/sleep", "5", NULL };
+    bs_os_proc_desc_t wdesc = {
+        .argv  = sleep_argv,
+        .flags = BS_OS_PROC_QUIET | BS_OS_PROC_NEW_PGROUP | BS_OS_PROC_WATCH_TERMSIG
+    };
+    bs_os_proc_t *p1 = bs_os_proc_spawn(&wdesc);
+    bs_os_proc_t *p2 = bs_os_proc_spawn(&wdesc);
+    if (!p1 || !p2) {
+        if (p1) { (void)bs_os_proc_terminate(p1, 1); (void)bs_os_proc_wait(p1, 2000u, NULL, NULL); bs_os_proc_destroy(p1); }
+        if (p2) { (void)bs_os_proc_terminate(p2, 1); (void)bs_os_proc_wait(p2, 2000u, NULL, NULL); bs_os_proc_destroy(p2); }
+        return 1;
+    }
+    (void)bs_os_proc_terminate(p1, 1);
+    (void)bs_os_proc_wait(p1, 2000u, NULL, NULL);
+    bs_os_proc_destroy(p1);
+    (void)bs_os_proc_terminate(p2, 1);
+    (void)bs_os_proc_wait(p2, 2000u, NULL, NULL);
+    bs_os_proc_destroy(p2);
+    struct sigaction cur;
+    if (sigaction(SIGTERM, NULL, &cur) != 0 || cur.sa_handler == SIG_IGN) {
+        fprintf(stderr, "[FAIL] T8: SIGTERM left permanently SIG_IGN after overlapping destroy\n");
+        return 1;
+    }
+    printf("[PASS] T8_PID_ALIVE_DESTROY_REAP_SIGWATCH\n");
+    return 0;
+}
+
+static int test_env_build_merged(const char *dir) {
+    char log_p[640];
+    (void)snprintf(log_p, sizeof(log_p), "%s/env_merged.log", dir);
+    (void)bs_os_setenv("BS_TEST_M_KEEP", "orig", 1);
+    (void)bs_os_setenv("BS_TEST_M_DROP", "dropme", 1);
+    (void)bs_os_unsetenv("BS_TEST_M_NEW");
+
+    const char *ovs[4] = {
+        "BS_TEST_M_KEEP=v1",
+        "BS_TEST_M_KEEP=v2",
+        "!BS_TEST_M_DROP",
+        "BS_TEST_M_NEW=added_ok",
+    };
+    char **envp = bs_os_env_build_merged(ovs, 4u);
+    if (!envp) {
+        fprintf(stderr, "[FAIL] T9: bs_os_env_build_merged returned NULL\n");
+        return 1;
+    }
+    int parent_ok = (strcmp(bs_os_getenv("BS_TEST_M_KEEP"), "orig") == 0 &&
+                     strcmp(bs_os_getenv("BS_TEST_M_DROP"), "dropme") == 0 &&
+                     bs_os_getenv("BS_TEST_M_NEW") == NULL);
+
+    const char *argv[] = {
+        "/bin/sh", "-c",
+        "echo KEEP=${BS_TEST_M_KEEP:-NONE}; echo DROP=${BS_TEST_M_DROP:-NONE}; echo NEW=${BS_TEST_M_NEW:-NONE}",
+        NULL
+    };
+    bs_os_proc_desc_t desc = {
+        .argv     = argv,
+        .envp     = (const char *const *)envp,
+        .log_path = log_p,
+        .flags    = BS_OS_PROC_NONE
+    };
+    bs_os_proc_t *p = bs_os_proc_spawn(&desc);
+    bs_os_env_free(envp);
+    (void)bs_os_unsetenv("BS_TEST_M_KEEP");
+    (void)bs_os_unsetenv("BS_TEST_M_DROP");
+    if (!p) return 1;
+
+    int ec = -1;
+    bs_os_proc_wait_rc_t wr = bs_os_proc_wait(p, 5000u, &ec, NULL);
+    bs_os_proc_destroy(p);
+
+    size_t len = 0u;
+    char *out = (char *)bs_os_read_file_alloc(NULL, log_p, 4096u, &len);
+    int child_ok = (wr == BS_OS_PROC_EXITED && ec == 0 && out &&
+                    strstr(out, "KEEP=v2\n") != NULL &&
+                    strstr(out, "DROP=NONE\n") != NULL &&
+                    strstr(out, "NEW=added_ok\n") != NULL);
+    bs_mem_host_free(NULL, out);
+    if (!parent_ok || !child_ok) {
+        fprintf(stderr, "[FAIL] T9: parent_ok=%d child_ok=%d\n", parent_ok, child_ok);
+        return 1;
+    }
+    printf("[PASS] T9_ENV_BUILD_MERGED_NON_MUTATING\n");
+    return 0;
+}
+
 int main(void) {
     char dir[512];
     if (make_scratch_dir(dir, sizeof(dir)) != 0) {
@@ -333,6 +444,8 @@ int main(void) {
     fails += test_proc_timeout_and_terminate();
     fails += test_proc_watch_termsig();
     fails += test_file_open_locked(dir);
+    fails += test_pid_alive_bounds_and_destroy_reap();
+    fails += test_env_build_merged(dir);
     (void)bs_os_remove_tree(dir);
     printf("BS_BELLOWS_OS_PROC: fails=%d\n", fails);
     return fails ? 1 : 0;
