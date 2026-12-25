@@ -98,9 +98,12 @@ struct bs_host {
     bs_forge_config_service_v1_t  config_svc;
 
     /* Dynamic Nibbler / HUD hotkeys with live mtime hot-reload */
-    bs_lock_t                hotkeys_lock;
-    bs_window_hotkey_table_t hotkeys;
-    char                     hotkeys_path[512];
+    bs_lock_t                       hotkeys_lock;
+    bs_window_hotkey_table_t        hotkeys;
+    bs_window_patron_hotkey_table_t patron_hk_defaults;
+    bs_window_patron_hotkey_table_t patron_hk_overrides;
+    bs_window_patron_hotkey_table_t patron_hotkeys;
+    char                            hotkeys_path[512];
     int64_t                  hotkeys_mtime;
     uint64_t                 hotkeys_size;
     uint64_t                 hotkeys_last_poll_ns;
@@ -244,6 +247,11 @@ static void host_on_core_present(void *user_ctx, uint64_t flip_count) {
     host_cb_leave(h);
 }
 
+static void host_rebuild_patron_hotkeys_locked(bs_host_t *h) {
+    h->patron_hotkeys = h->patron_hk_defaults;
+    bs_shopkeep_hotkeys_merge_patron_overrides(&h->patron_hotkeys, &h->patron_hk_overrides);
+}
+
 static void host_on_win_hotkey(void *user_ctx, uint32_t hotkey_id) {
     bs_host_t *h = (bs_host_t *)user_ctx;
     if (!host_cb_enter(h)) return;
@@ -252,6 +260,12 @@ static void host_on_win_hotkey(void *user_ctx, uint32_t hotkey_id) {
     if (h->on_hotkey) h->on_hotkey(h->event_user_ctx, hotkey_id);
     host_cb_leave(h);
     (void)host_dispatch_fenced(h, BS_FORGE_EVENT_HOTKEY, &hotkey_id, (uint32_t)sizeof(hotkey_id));
+}
+
+static void host_on_win_patron_hotkey(void *user_ctx, const bs_patron_hotkey_event_t *ev) {
+    bs_host_t *h = (bs_host_t *)user_ctx;
+    if (!h || !ev) return;
+    (void)host_dispatch_fenced(h, BS_FORGE_EVENT_PATRON_HOTKEY, ev, (uint32_t)sizeof(*ev));
 }
 
 static void host_on_present_surface(void *user_ctx, void *iosurface_ref,
@@ -404,9 +418,43 @@ static void host_sync_title_and_hud(bs_host_t *h) {
     if (hud && patron_buf[0]) bs_host_hud_set_tags(hud, patron_buf, NULL);
 }
 
-static void host_on_plugin_loaded(void *ctx, const bs_patron_manifest_t *m) {
+static void host_register_patron_hotkeys(bs_host_t *h, const char *stem,
+                                         const bs_patron_hotkey_spec_t *hk) {
+    if (!h || !stem || !stem[0] || !hk || hk->count == 0u) return;
+    uint32_t cnt = (hk->count <= BS_PATRON_HOTKEY_MAX_PER) ? hk->count : BS_PATRON_HOTKEY_MAX_PER;
+    bs_window_patron_hotkey_table_t snap;
+    bs_lock_lock(&h->hotkeys_lock);
+    for (uint32_t i = 0u; i < cnt; i++) {
+        const bs_patron_hotkey_decl_t *d = &hk->items[i];
+        if (!d->action_id[0]) continue;
+        int found = 0;
+        for (uint32_t j = 0u; j < h->patron_hk_defaults.count; j++) {
+            bs_patron_hotkey_entry_t *e = &h->patron_hk_defaults.entries[j];
+            if (strcmp(e->patron_stem, stem) == 0 && strcmp(e->action_id, d->action_id) == 0) {
+                e->bind = d->default_bind;
+                found = 1;
+                break;
+            }
+        }
+        if (!found && h->patron_hk_defaults.count < BS_PATRON_HOTKEY_TABLE_MAX) {
+            bs_patron_hotkey_entry_t *e = &h->patron_hk_defaults.entries[h->patron_hk_defaults.count++];
+            host_copy_cstr(e->patron_stem, sizeof(e->patron_stem), stem);
+            host_copy_cstr(e->action_id, sizeof(e->action_id), d->action_id);
+            e->bind = d->default_bind;
+        }
+    }
+    host_rebuild_patron_hotkeys_locked(h);
+    snap = h->patron_hotkeys;
+    bs_lock_unlock(&h->hotkeys_lock);
+    bs_window_t *win = host_load_win(h);
+    if (win) bs_window_set_patron_hotkeys(win, &snap);
+}
+
+static void host_on_plugin_loaded(void *ctx, const bs_patron_manifest_t *m,
+                                  const bs_patron_hotkey_spec_t *hk) {
     bs_host_t *h = (bs_host_t *)ctx;
     if (!h || !m || !m->stem[0]) return;
+    if (hk && hk->count > 0u) host_register_patron_hotkeys(h, m->stem, hk);
     uint8_t rank = 0u;
     for (uint32_t i = 0u; i < m->provides_count; i++) {
         const char *cap = m->provides[i];
@@ -692,6 +740,7 @@ static void host_attach_window_hud(bs_host_t *h, bs_window_t *win, const char *r
     __atomic_store_n(&h->hud, hud, __ATOMIC_RELEASE);
     host_init_hotkeys_for_window(h, win);
     bs_window_set_hotkey_cb(win, host_on_win_hotkey, h);
+    bs_window_set_patron_hotkey_cb(win, host_on_win_patron_hotkey, h);
 }
 
 static int host_init_core(bs_host_t *h, const bs_host_create_info_t *cfg,
@@ -967,6 +1016,9 @@ bs_host_t *bs_host_create(const bs_host_create_info_t *info) {
     h->title_lock     = (bs_lock_t)BS_LOCK_INIT;
     h->hotkeys_lock   = (bs_lock_t)BS_LOCK_INIT;
     bs_shopkeep_hotkeys_defaults(&h->hotkeys);
+    bs_shopkeep_hotkeys_patron_table_init(&h->patron_hk_defaults);
+    bs_shopkeep_hotkeys_patron_table_init(&h->patron_hk_overrides);
+    bs_shopkeep_hotkeys_patron_table_init(&h->patron_hotkeys);
     h->cb_ww          = (bs_waitword_t)BS_WAITWORD_INIT;
     h->on_post_event  = cfg.on_post_event;
     h->on_hotkey      = cfg.on_hotkey;
