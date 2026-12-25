@@ -1179,6 +1179,14 @@ static void sh_exec_lib_work(core_shader_pool_t *pool, uint32_t wid,
     sh_inflight_dec(pool);
 }
 
+static uint8_t sh_resolve_draw_id_slot(const bs_core_shader_t *sh, uint32_t pso_flags, uint32_t draw_id_slot) {
+    if ((pso_flags & BS_CORE_PSO_FLAG_USES_DRAW_ID) == 0u) return BS_CORE_SLOT_UNSET;
+    bs_core_hw_scope_t hs;
+    core_shader_copy_hw_scope(sh, &hs);
+    uint32_t max_bufs = hs.max_arg_buf_binds ? hs.max_arg_buf_binds : 31u;
+    return (draw_id_slot < max_bufs) ? (uint8_t)draw_id_slot : BS_CORE_SLOT_UNSET;
+}
+
 static void sh_exec_pso_work(core_shader_pool_t *pool, uint32_t wid, sh_pso_job_t *pj) {
     bs_core_shader_t *sh = pool->sh;
     uint64_t akey = core_shader_archive_key_gfx(&pj->pkt, pj->vlib, pj->flib,
@@ -1210,12 +1218,7 @@ static void sh_exec_pso_work(core_shader_pool_t *pool, uint32_t wid, sh_pso_job_
                          "pso_xpc_recovered", __func__, pj->pkt.slot, pj->pkt.gen,
                          BS_NIB_FMT_U32, "worker", wid);
     }
-    bs_core_hw_scope_t hs;
-    core_shader_copy_hw_scope(sh, &hs);
-    uint32_t max_bufs = hs.max_arg_buf_binds ? hs.max_arg_buf_binds : 31u;
-    uint8_t did_slot = ((pj->pkt.pso_flags & BS_CORE_PSO_FLAG_USES_DRAW_ID) != 0u &&
-                        pj->pkt.draw_id_buf_slot < max_bufs)
-                           ? (uint8_t)pj->pkt.draw_id_buf_slot : BS_CORE_SLOT_UNSET;
+    uint8_t did_slot = sh_resolve_draw_id_slot(sh, pj->pkt.pso_flags, pj->pkt.draw_id_buf_slot);
     core_shader_slots_set_pso_meta(sh->slots, pj->pid, icb_ok, did_slot, pj->uses_disc_ts, pso ? &mf : NULL);
     if (pso) sh_push_compiled(pool, 1u, pj->pid.raw, pso);
     else     core_shader_pool_vt_fail_pso(sh, pj->pid);
@@ -1263,12 +1266,7 @@ static void sh_exec_mesh_work(core_shader_pool_t *pool, uint32_t wid, sh_mesh_ps
                          "mesh_pso_xpc_recovered", __func__, mj->pkt.slot, mj->pkt.gen,
                          BS_NIB_FMT_U32, "worker", wid);
     }
-    bs_core_hw_scope_t hs;
-    core_shader_copy_hw_scope(sh, &hs);
-    uint32_t max_bufs = hs.max_arg_buf_binds ? hs.max_arg_buf_binds : 31u;
-    uint8_t did_slot = ((mj->pkt.pso_flags & BS_CORE_PSO_FLAG_USES_DRAW_ID) != 0u &&
-                        mj->pkt.draw_id_buf_slot < max_bufs)
-                           ? (uint8_t)mj->pkt.draw_id_buf_slot : BS_CORE_SLOT_UNSET;
+    uint8_t did_slot = sh_resolve_draw_id_slot(sh, mj->pkt.pso_flags, mj->pkt.draw_id_buf_slot);
     core_shader_slots_set_pso_meta(sh->slots, mj->pid, 0u, did_slot, 1u, pso ? &mf : NULL);
     if (pso) sh_push_compiled(pool, 1u, mj->pid.raw, pso);
     else     core_shader_pool_vt_fail_pso(sh, mj->pid);
@@ -1715,6 +1713,20 @@ void core_shader_pool_apply_temper(core_shader_pool_t *pool,
     bs_waitword_wake_all(&pool->work_ww);
 }
 
+static void sh_pool_release_queues(core_shader_pool_t *pool, int destroy) {
+    void (*qfn)(sh_ptr_q_t *, sh_item_free_fn_t)   = destroy ? sh_ptr_q_destroy : sh_ptr_q_clear;
+    void (*vfn)(sh_ptr_vec_t *, sh_item_free_fn_t) = destroy ? sh_ptr_vec_destroy : sh_ptr_vec_clear;
+    qfn(&pool->small_lib_q, sh_lib_job_free);
+    for (uint32_t qi = 0u; qi < CORE_LARGE_LIB_QUEUES; qi++) qfn(&pool->large_lib_q[qi], sh_lib_job_free);
+    qfn(&pool->pso_q,  sh_pso_job_free);
+    qfn(&pool->mpso_q, sh_mesh_pso_job_free);
+    qfn(&pool->cpso_q, sh_cpso_job_free);
+    qfn(&pool->xpc_retry_q, sh_xpc_retry_item_free);
+    vfn(&pool->wait_psos,  sh_pso_job_free);
+    vfn(&pool->wait_mpsos, sh_mesh_pso_job_free);
+    vfn(&pool->wait_cpsos, sh_cpso_job_free);
+}
+
 void core_shader_pool_shutdown(bs_core_shader_t *sh) {
     if (!sh || !sh->pool) return;
     core_shader_pool_t *pool = sh->pool;
@@ -1724,17 +1736,7 @@ void core_shader_pool_shutdown(bs_core_shader_t *sh) {
         core_shader_pool_vt_flush_compiles(sh);
         bs_lock_lock(&pool->lock);
         pool->stop = 1;
-        sh_ptr_q_clear(&pool->small_lib_q, sh_lib_job_free);
-        for (uint32_t qi = 0u; qi < CORE_LARGE_LIB_QUEUES; qi++) {
-            sh_ptr_q_clear(&pool->large_lib_q[qi], sh_lib_job_free);
-        }
-        sh_ptr_q_clear(&pool->pso_q,  sh_pso_job_free);
-        sh_ptr_q_clear(&pool->mpso_q, sh_mesh_pso_job_free);
-        sh_ptr_q_clear(&pool->cpso_q, sh_cpso_job_free);
-        sh_ptr_q_clear(&pool->xpc_retry_q, sh_xpc_retry_item_free);
-        sh_ptr_vec_clear(&pool->wait_psos,  sh_pso_job_free);
-        sh_ptr_vec_clear(&pool->wait_mpsos, sh_mesh_pso_job_free);
-        sh_ptr_vec_clear(&pool->wait_cpsos, sh_cpso_job_free);
+        sh_pool_release_queues(pool, 0);
         bs_lock_unlock(&pool->lock);
         bs_waitword_wake_all(&pool->work_ww);
         core_shader_jobs_stop(sh);
@@ -1768,17 +1770,7 @@ void core_shader_pool_destroy(core_shader_pool_t *pool) {
         }
         core_shader_flusher_destroy(pool->flusher);
         pool->flusher = NULL;
-        sh_ptr_q_destroy(&pool->small_lib_q, sh_lib_job_free);
-        for (uint32_t qi = 0u; qi < CORE_LARGE_LIB_QUEUES; qi++) {
-            sh_ptr_q_destroy(&pool->large_lib_q[qi], sh_lib_job_free);
-        }
-        sh_ptr_q_destroy(&pool->pso_q,  sh_pso_job_free);
-        sh_ptr_q_destroy(&pool->mpso_q, sh_mesh_pso_job_free);
-        sh_ptr_q_destroy(&pool->cpso_q, sh_cpso_job_free);
-        sh_ptr_q_destroy(&pool->xpc_retry_q, sh_xpc_retry_item_free);
-        sh_ptr_vec_destroy(&pool->wait_psos,  sh_pso_job_free);
-        sh_ptr_vec_destroy(&pool->wait_mpsos, sh_mesh_pso_job_free);
-        sh_ptr_vec_destroy(&pool->wait_cpsos, sh_cpso_job_free);
+        sh_pool_release_queues(pool, 1);
         if (pool->compiled_ring) {
             core_shader_ring_destroy(pool->compiled_ring);
             pool->compiled_ring = NULL;
