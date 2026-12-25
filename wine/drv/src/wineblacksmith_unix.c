@@ -13,18 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static BOOL bs_drv_unix_process_events(DWORD mask) {
-    bs_drv_sync_cursor_info();
-    return bs_drv_process_events(mask);
-}
-
 static const struct user_driver_funcs g_blacksmith_driver_funcs = {
     .pSetCursor             = bs_drv_set_cursor,
     .pClipCursor            = bs_drv_clip_cursor,
     .pChangeDisplaySettings = bs_drv_change_display_settings,
     .pUpdateDisplayDevices  = bs_drv_update_display_devices,
     .pDestroyWindow         = bs_drv_destroy_window,
-    .pProcessEvents        = bs_drv_unix_process_events,
+    .pProcessEvents        = bs_drv_process_events,
     .pSetWindowText        = bs_drv_set_window_text,
     .pCreateWindowSurface  = bs_drv_create_window_surface,
     .pWindowPosChanged     = bs_drv_window_pos_changed,
