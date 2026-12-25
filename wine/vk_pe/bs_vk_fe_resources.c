@@ -802,6 +802,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory mem, 
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
     }
+    uint64_t limit = m->aligned_size ? m->aligned_size : m->byte_size;
+    if ((uint64_t)offset >= limit ||
+        (size != VK_WHOLE_SIZE && (uint64_t)size > limit - (uint64_t)offset)) {
+        *ppData = NULL;
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
     m->map_off   = (uint64_t)offset;
     m->map_size  = (size == VK_WHOLE_SIZE || size == 0u)
                      ? ((m->byte_size > m->map_off) ? (m->byte_size - m->map_off) : 0ull)
@@ -1153,10 +1159,10 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySampler(VkDevice device, VkSampler smp, cons
 /* ============================================================================
  * QueryPools & Events
  * ============================================================================ */
-static void vk_send_query_ctrl(VkDevice device, uint32_t op, uint32_t qp_id,
-                               uint32_t query_type, uint32_t first, uint32_t count, uint32_t flags) {
+static int vk_send_query_ctrl(VkDevice device, uint32_t op, uint32_t qp_id,
+                              uint32_t query_type, uint32_t first, uint32_t count, uint32_t flags) {
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(device);
-    if (!cli || qp_id == 0u) return;
+    if (!cli || qp_id == 0u) return BS_VK_CLI_ERR_INVALID;
     vk_query_ctrl_pkt_t pkt;
     bs_mem_zero(NULL, &pkt, sizeof(pkt));
     pkt.op         = op;
@@ -1165,18 +1171,18 @@ static void vk_send_query_ctrl(VkDevice device, uint32_t op, uint32_t qp_id,
     pkt.first      = first;
     pkt.count      = count;
     pkt.flags      = flags;
-    (void)bs_vk_client_send_pkt(cli, VK_KIND_QUERY_CTRL, &pkt, (uint32_t)sizeof(pkt));
+    return bs_vk_client_send_pkt(cli, VK_KIND_QUERY_CTRL, &pkt, (uint32_t)sizeof(pkt));
 }
 
-static void vk_send_event_ctrl(VkDevice device, uint32_t op, uint32_t ev_id, uint32_t flags) {
+static int vk_send_event_ctrl(VkDevice device, uint32_t op, uint32_t ev_id, uint32_t flags) {
     bs_vk_client_t *cli = bs_vk_fe_dev_cli(device);
-    if (!cli || ev_id == 0u) return;
+    if (!cli || ev_id == 0u) return BS_VK_CLI_ERR_INVALID;
     vk_event_ctrl_pkt_t pkt;
     bs_mem_zero(NULL, &pkt, sizeof(pkt));
     pkt.op    = op;
     pkt.ev_id = ev_id;
     pkt.flags = flags;
-    (void)bs_vk_client_send_pkt(cli, VK_KIND_EVENT_CTRL, &pkt, (uint32_t)sizeof(pkt));
+    return bs_vk_client_send_pkt(cli, VK_KIND_EVENT_CTRL, &pkt, (uint32_t)sizeof(pkt));
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice d, const VkQueryPoolCreateInfo *ci,
@@ -1203,7 +1209,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice d, const VkQueryPoolCr
     } else {
         q->val_count = 1u;
     }
-    vk_send_query_ctrl(d, VK_QUERY_CTRL_CREATE, id, (uint32_t)ci->queryType, 0u, cnt, (uint32_t)ci->pipelineStatistics);
+    if (vk_send_query_ctrl(d, VK_QUERY_CTRL_CREATE, id, (uint32_t)ci->queryType, 0u, cnt,
+                           (uint32_t)ci->pipelineStatistics) != BS_VK_CLI_OK) {
+        (void)vk_send_query_ctrl(d, VK_QUERY_CTRL_DESTROY, id, 0u, 0u, 0u, 0u);
+        q->magic = 0u;
+        bs_mem_host_free(NULL, q);
+        *qp = VK_NULL_HANDLE;
+        return VK_ERROR_DEVICE_LOST;
+    }
     *qp = (VkQueryPool)(uintptr_t)q;
     return VK_SUCCESS;
 }
@@ -1226,7 +1239,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice d, VkQueryPool qp,
     vk_query_pool_obj_t *q = (vk_query_pool_obj_t *)bs_vk_fe_check_magic_handle((uint64_t)(uintptr_t)qp, VK_QPOOL_MAGIC);
     if (!q || !bs_vk_fe_dev_cli(d)) {
         bs_mem_zero(NULL, pData, dataSize);
-        return VK_SUCCESS;
+        return VK_ERROR_DEVICE_LOST;
     }
     const size_t kMaxOut = 2u * 1024u * 1024u - 64u;
     size_t out_sz = (dataSize <= kMaxOut) ? dataSize : kMaxOut;
@@ -1271,7 +1284,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateEvent(VkDevice d, const VkEventCreateInfo
     }
     ev->magic = VK_EVENT_MAGIC;
     ev->ev_id = id;
-    vk_send_event_ctrl(d, VK_EVENT_CTRL_CREATE, id, c ? (uint32_t)c->flags : 0u);
+    if (vk_send_event_ctrl(d, VK_EVENT_CTRL_CREATE, id, c ? (uint32_t)c->flags : 0u) != BS_VK_CLI_OK) {
+        (void)vk_send_event_ctrl(d, VK_EVENT_CTRL_DESTROY, id, 0u);
+        ev->magic = 0u;
+        bs_mem_host_free(NULL, ev);
+        *e = VK_NULL_HANDLE;
+        return VK_ERROR_DEVICE_LOST;
+    }
     *e = (VkEvent)(uintptr_t)ev;
     return VK_SUCCESS;
 }
