@@ -266,19 +266,22 @@ static void test_rp_pnext_debug_rt(const fe_ctx_t *c, int *fails) {
           ms.maxTaskWorkGroupTotalCount != 0xA5A5A5A5u, "T13b_PNEXT_POISON_CLEARED");
 
     uint32_t hits_u = 0u, hits_r = 0u;
-    VkDebugUtilsMessengerEXT dms[40]; VkDebugReportCallbackEXT drs[40];
-    VkDebugUtilsMessengerCreateInfoEXT duci = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, .pfnUserCallback = dbg_u_cb, .pUserData = &hits_u };
-    VkDebugReportCallbackCreateInfoEXT drci = { .sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT, .flags = VK_DEBUG_REPORT_INFORMATION_BIT_EXT, .pfnCallback = dbg_r_cb, .pUserData = &hits_r };
-    for (int i = 0; i < 40; i++) { p_cdu(c->inst, &duci, NULL, &dms[i]); p_cdr(c->inst, &drci, NULL, &drs[i]); }
-    VkDebugUtilsMessengerCallbackDataEXT dcd = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT, .pMessage = "ok" };
-    p_sdu(c->inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &dcd);
-    p_drm(c->inst, VK_DEBUG_REPORT_INFORMATION_BIT_EXT, VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT, 0ull, 0u, 0, "t", "ok");
-    dbg_spam_arg_t sa = { p_sdu, c->inst, 0u }; pthread_t tid;
-    int thr_ok = (pthread_create(&tid, NULL, dbg_spam_thread, &sa) == 0);
-    for (int i = 0; i < 40; i++) { p_ddu(c->inst, dms[i], NULL); p_ddr(c->inst, drs[i], NULL); }
-    __atomic_store_n(&sa.stop, 1u, __ATOMIC_RELEASE);
-    if (thr_ok) pthread_join(tid, NULL);
-    CHECK(fails, hits_u >= 40u && hits_r == 40u, "T13c_DEBUG_OVER_32_AND_RACE");
+    int dbg_ok = (p_cdu && p_ddu && p_sdu && p_cdr && p_ddr && p_drm);
+    if (dbg_ok) {
+        VkDebugUtilsMessengerEXT dms[40]; VkDebugReportCallbackEXT drs[40];
+        VkDebugUtilsMessengerCreateInfoEXT duci = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, .pfnUserCallback = dbg_u_cb, .pUserData = &hits_u };
+        VkDebugReportCallbackCreateInfoEXT drci = { .sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT, .flags = VK_DEBUG_REPORT_INFORMATION_BIT_EXT, .pfnCallback = dbg_r_cb, .pUserData = &hits_r };
+        for (int i = 0; i < 40; i++) { p_cdu(c->inst, &duci, NULL, &dms[i]); p_cdr(c->inst, &drci, NULL, &drs[i]); }
+        VkDebugUtilsMessengerCallbackDataEXT dcd = { .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT, .pMessage = "ok" };
+        p_sdu(c->inst, VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &dcd);
+        p_drm(c->inst, VK_DEBUG_REPORT_INFORMATION_BIT_EXT, VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT, 0ull, 0u, 0, "t", "ok");
+        dbg_spam_arg_t sa = { p_sdu, c->inst, 0u }; pthread_t tid;
+        int thr_ok = (pthread_create(&tid, NULL, dbg_spam_thread, &sa) == 0);
+        for (int i = 0; i < 40; i++) { p_ddu(c->inst, dms[i], NULL); p_ddr(c->inst, drs[i], NULL); }
+        __atomic_store_n(&sa.stop, 1u, __ATOMIC_RELEASE);
+        if (thr_ok) pthread_join(tid, NULL);
+    }
+    CHECK(fails, dbg_ok && hits_u >= 40u && hits_r == 40u, "T13c_DEBUG_OVER_32_AND_RACE");
 
     VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 65536u, .usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
     VkBuffer abuf = VK_NULL_HANDLE; p_cb(c->dev, &bci, NULL, &abuf);
@@ -307,7 +310,11 @@ int main(int argc, char **argv) {
     if (!h) return 1;
     PFN_vk_icdGetInstanceProcAddr gipa = (PFN_vk_icdGetInstanceProcAddr)(void *)dlsym(h, "vk_icdGetInstanceProcAddr");
     PFN_vkCreateInstance p_ci = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
-    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    static const char *const kInstExts[] = { "VK_EXT_debug_utils", "VK_EXT_debug_report" };
+    VkInstanceCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .enabledExtensionCount = 2u, .ppEnabledExtensionNames = kInstExts,
+    };
     fe_ctx_t ctx; bs_mem_zero(NULL, &ctx, sizeof(ctx));
     CHECK(&fails, p_ci(&ici, NULL, &ctx.inst) == VK_SUCCESS && ctx.inst != VK_NULL_HANDLE, "INIT_INSTANCE");
     PFN_vkEnumeratePhysicalDevices p_epd = (PFN_vkEnumeratePhysicalDevices)gipa(ctx.inst, "vkEnumeratePhysicalDevices");
