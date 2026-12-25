@@ -384,6 +384,10 @@ static int apply_selected_shelves(const bs_shelf_catalog_t *cat, const bs_shelf_
             const bs_shelf_entry_t *e = &cat->entries[i];
             int is_req = 0;
             if (!shelf_entry_selected(cat, req, e, &is_req)) continue;
+            if ((out_plan->runner_abi & BS_SHELF_ABI_DARWIN_ARM64) != 0u && !is_req &&
+                (e->meta.requires_abi & BS_SHELF_ABI_DARWIN_ARM64) == 0u) {
+                continue;
+            }
             char reason[160];
             if (shelf_check_abi(e, out_plan, reason, sizeof(reason)) != BS_SHELF_OK) {
                 plan_note_reject(out_plan, e->meta.id, reason);
@@ -408,6 +412,15 @@ static int apply_selected_shelves(const bs_shelf_catalog_t *cat, const bs_shelf_
     }
     if (patrons) bs_shelf_patrons_apply_fallback(patrons, req, out_plan, won_caps);
     return BS_SHELF_OK;
+}
+
+static void apply_runner_envs(const bs_shelf_entry_t *runner, bs_shelf_plan_t *plan) {
+    if (!runner || !plan) return;
+    for (uint32_t i = 0u; i < runner->env_count && plan->env_count < BS_SHELF_MAX_ENV_OPS; i++) {
+        (void)bs_mem_copy(NULL, &plan->env_ops[plan->env_count], sizeof(plan->env_ops[0]),
+                          &runner->envs[i], sizeof(runner->envs[0]));
+        plan->env_count++;
+    }
 }
 
 int bs_shopkeep_shelf_plan_launch(const bs_shelf_catalog_t *cat,
@@ -441,6 +454,7 @@ int bs_shopkeep_shelf_plan_launch(const bs_shelf_catalog_t *cat,
             (void)bs_shelf_join_path(out_plan->wineserver_path, sizeof(out_plan->wineserver_path),
                                      out_plan->runner_root, runner->wineserver_rel);
         }
+        apply_runner_envs(runner, out_plan);
     } else if (req->runner_id && req->runner_id[0]) {
         if (err_buf && err_cap > 0u) {
             (void)snprintf(err_buf, err_cap, "requested runner shelf '%s' not found", req->runner_id);
@@ -448,6 +462,12 @@ int bs_shopkeep_shelf_plan_launch(const bs_shelf_catalog_t *cat,
         return BS_SHELF_ERR_NOENT;
     } else {
         out_plan->runner_forbids_abi = BS_SHELF_ABI_ARM64_X18 | BS_SHELF_ABI_ARM64EC_X18;
+    }
+
+    if ((out_plan->runner_abi & BS_SHELF_ABI_DARWIN_ARM64) != 0u) {
+        bs_shelf_won_caps_t empty_caps;
+        (void)bs_mem_zero(NULL, &empty_caps, sizeof(empty_caps));
+        return apply_selected_shelves(cat, req, NULL, &empty_caps, out_plan, err_buf, err_cap);
     }
 
     out_plan->dlss_active = resolve_dlss_enabled(req);
