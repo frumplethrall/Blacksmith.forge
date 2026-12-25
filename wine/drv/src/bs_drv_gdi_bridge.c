@@ -262,6 +262,17 @@ static void utf16_to_utf8(LPCWSTR src, char *dst, size_t dst_cap) {
     size_t out = 0u;
     for (size_t i = 0u; src[i] != 0; i++) {
         uint32_t cp = (uint32_t)src[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            uint32_t lo = (uint32_t)src[i + 1u];
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                i++;
+            } else {
+                cp = 0xFFFDu;
+            }
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        }
         if (cp < 0x80u) {
             if (out + 1u >= dst_cap) break;
             dst[out++] = (char)cp;
@@ -269,9 +280,15 @@ static void utf16_to_utf8(LPCWSTR src, char *dst, size_t dst_cap) {
             if (out + 2u >= dst_cap) break;
             dst[out++] = (char)(0xC0u | (cp >> 6));
             dst[out++] = (char)(0x80u | (cp & 0x3Fu));
-        } else {
+        } else if (cp < 0x10000u) {
             if (out + 3u >= dst_cap) break;
             dst[out++] = (char)(0xE0u | (cp >> 12));
+            dst[out++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            dst[out++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            if (out + 4u >= dst_cap) break;
+            dst[out++] = (char)(0xF0u | (cp >> 18));
+            dst[out++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
             dst[out++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
             dst[out++] = (char)(0x80u | (cp & 0x3Fu));
         }
@@ -294,13 +311,31 @@ static BOOL bs_surface_flush(struct window_surface *window_surface, const RECT *
     int32_t raw_w = (int32_t)color_info->bmiHeader.biWidth;
     int32_t raw_h = (int32_t)color_info->bmiHeader.biHeight;
     uint32_t w = (raw_w > 0) ? (uint32_t)raw_w : 0u;
-    uint32_t h = (raw_h < 0) ? (uint32_t)(-raw_h) : (uint32_t)raw_h;
+    uint32_t h = (raw_h < 0) ? (uint32_t)(-(int64_t)raw_h) : (uint32_t)raw_h;
     if (w == 0u || h == 0u) return FALSE;
 
-    uint32_t pitch = w * 4u;
-    if (color_info->bmiHeader.biSizeImage >= pitch * h && h > 0u) {
+    uint64_t min_pitch = (uint64_t)w * 4ull;
+    uint64_t min_bytes = min_pitch * (uint64_t)h;
+    if (min_pitch > UINT32_MAX || min_bytes > UINT32_MAX) return FALSE;
+    uint32_t pitch = (uint32_t)min_pitch;
+    if ((uint64_t)color_info->bmiHeader.biSizeImage >= min_bytes) {
         pitch = color_info->bmiHeader.biSizeImage / h;
     }
+
+    uint32_t vis_w = w, vis_h = h;
+    int need_resize = 0, alive = 0;
+    pthread_mutex_lock(&g_bridge.lock);
+    bs_drv_hwnd_slot_t *s = find_hwnd_by_gen_locked(window_surface->hwnd, ws->slot_gen);
+    if (s && !s->destroyed && s->surface_id == ws->surface_id) {
+        alive = 1;
+        if (!ws->is_overlay) {
+            if (s->width > 0u && s->width < vis_w)   vis_w = s->width;
+            if (s->height > 0u && s->height < vis_h) vis_h = s->height;
+            if (s->surf_w != vis_w || s->surf_h != vis_h) need_resize = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_bridge.lock);
+    if (!alive) return FALSE;
 
     if (ws->is_overlay) {
         bs_ingress_overlay_upload_bgra_t up;
@@ -317,22 +352,12 @@ static BOOL bs_surface_flush(struct window_surface *window_surface, const RECT *
         return (rc == BS_INGRESS_OK) ? TRUE : FALSE;
     }
 
-    uint32_t vis_w = w, vis_h = h;
-    int need_resize = 0;
-    pthread_mutex_lock(&g_bridge.lock);
-    bs_drv_hwnd_slot_t *s = find_hwnd_locked(window_surface->hwnd);
-    if (s && s->surface_id == ws->surface_id) {
-        if (s->width > 0u && s->width < vis_w)   vis_w = s->width;
-        if (s->height > 0u && s->height < vis_h) vis_h = s->height;
-        if (s->surf_w != vis_w || s->surf_h != vis_h) need_resize = 1;
-    }
-    pthread_mutex_unlock(&g_bridge.lock);
     if (need_resize) {
         bs_ingress_gdi_resize_t rs = { ws->surface_id, vis_w, vis_h, 0u };
         if (ingress_call(BS_INGRESS_OP_GDI_RESIZE, &rs) == BS_INGRESS_OK) {
             pthread_mutex_lock(&g_bridge.lock);
-            s = find_hwnd_locked(window_surface->hwnd);
-            if (s && s->surface_id == ws->surface_id) { s->surf_w = vis_w; s->surf_h = vis_h; }
+            s = find_hwnd_by_gen_locked(window_surface->hwnd, ws->slot_gen);
+            if (s && !s->destroyed && s->surface_id == ws->surface_id) { s->surf_w = vis_w; s->surf_h = vis_h; }
             pthread_mutex_unlock(&g_bridge.lock);
         }
     }
@@ -356,7 +381,9 @@ static BOOL bs_surface_flush(struct window_surface *window_surface, const RECT *
     fl.flags      = P_GDI_FLUSH_PRESENT;
     if (raw_h > 0) fl.flags |= P_GDI_FLUSH_BOTTOM_UP;
     if (!window_surface->alpha_mask) fl.flags |= P_GDI_FLUSH_OPAQUE_ALPHA;
-    fl.byte_len   = pitch * vis_h;
+    uint64_t flush_bytes = (uint64_t)pitch * (uint64_t)vis_h;
+    if (flush_bytes > UINT32_MAX) return FALSE;
+    fl.byte_len   = (uint32_t)flush_bytes;
     fl.pixels_ptr = (uint64_t)(uintptr_t)src_ptr;
 
     int rc = ingress_call(BS_INGRESS_OP_GDI_FLUSH, &fl);
@@ -571,20 +598,22 @@ BOOL bs_drv_create_window_surface(HWND hwnd, BOOL layered, const RECT *surface_r
 }
 
 void bs_drv_set_window_text(HWND hwnd, LPCWSTR text) {
-    if (!hwnd) return;
+    if (!hwnd || hwnd == NtUserGetDesktopWindow()) return;
+    int is_child = ((NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) != 0) ? 1 : 0;
     char utf8[256];
     utf16_to_utf8(text, utf8, sizeof(utf8));
 
-    uint32_t sid = 0u;
+    uint32_t sid = 0u, is_ovl = 0u;
     pthread_mutex_lock(&g_bridge.lock);
-    bs_drv_hwnd_slot_t *s = find_or_alloc_hwnd_locked(hwnd);
+    bs_drv_hwnd_slot_t *s = is_child ? find_hwnd_locked(hwnd) : find_or_alloc_hwnd_locked(hwnd);
     if (s) {
         snprintf(s->title, sizeof(s->title), "%s", utf8);
-        sid = s->surface_id;
+        sid    = s->surface_id;
+        is_ovl = s->is_overlay;
     }
     pthread_mutex_unlock(&g_bridge.lock);
 
-    if (sid != 0u) {
+    if (sid != 0u && !is_ovl) {
         bs_ingress_gdi_title_t tl;
         (void)bs_mem_zero(NULL, &tl, sizeof(tl));
         tl.surface_id = sid;
@@ -597,23 +626,26 @@ void bs_drv_set_window_text(HWND hwnd, LPCWSTR text) {
 void bs_drv_window_pos_changed(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                const struct window_rects *rects, struct window_surface *surface) {
     (void)insert_after; (void)owner_hint; (void)surface;
-    if (!hwnd || !rects) return;
-    if (hwnd != NtUserGetDesktopWindow()) bs_drv_input_ensure_queue_fd();
+    if (!hwnd || !rects || hwnd == NtUserGetDesktopWindow()) return;
+    bs_drv_input_ensure_queue_fd();
 
+    LONG style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+    int is_child = ((style & WS_CHILD) != 0) ? 1 : 0;
     int32_t x = (int32_t)rects->visible.left;
     int32_t y = (int32_t)rects->visible.top;
     int32_t rw = (int32_t)(rects->visible.right - rects->visible.left);
     int32_t rh = (int32_t)(rects->visible.bottom - rects->visible.top);
     uint32_t w = (rw > 0) ? (uint32_t)rw : 1u;
     uint32_t h = (rh > 0) ? (uint32_t)rh : 1u;
-    uint32_t visible = ((NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0) ? 1u : 0u;
+    uint32_t visible = ((style & WS_VISIBLE) != 0) ? 1u : 0u;
     if (swp_flags & SWP_HIDEWINDOW) visible = 0u;
     else if (swp_flags & SWP_SHOWWINDOW) visible = 1u;
 
     uint32_t sid = 0u, is_ovl = 0u;
     pthread_mutex_lock(&g_bridge.lock);
-    bs_drv_hwnd_slot_t *s = find_or_alloc_hwnd_locked(hwnd);
+    bs_drv_hwnd_slot_t *s = is_child ? find_hwnd_locked(hwnd) : find_or_alloc_hwnd_locked(hwnd);
     if (s) {
+        s->has_pos = 1u;
         s->x       = x;
         s->y       = y;
         s->width   = w;
