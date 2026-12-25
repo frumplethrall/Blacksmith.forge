@@ -213,25 +213,38 @@ static void host_poll_hotkeys_reload(bs_host_t *h, bs_window_t *win) {
     if (!exists) {
         if (prev_mtime == 0 && prev_size == 0u) return;
         bs_window_hotkey_table_t defs;
+        bs_window_patron_hotkey_table_t ptbl;
         bs_shopkeep_hotkeys_defaults(&defs);
         bs_lock_lock(&h->hotkeys_lock);
         h->hotkeys       = defs;
         h->hotkeys_mtime = 0;
         h->hotkeys_size  = 0u;
+        bs_shopkeep_hotkeys_patron_table_init(&h->patron_hk_overrides);
+        host_rebuild_patron_hotkeys_locked(h);
+        ptbl = h->patron_hotkeys;
         bs_lock_unlock(&h->hotkeys_lock);
         bs_window_set_hotkeys(win, &defs);
+        bs_window_set_patron_hotkeys(win, &ptbl);
         return;
     }
     if (st.mtime_sec == prev_mtime && st.byte_size == prev_size) return;
 
     bs_window_hotkey_table_t tbl;
+    bs_window_patron_hotkey_table_t povr, ptbl;
     if (bs_shopkeep_hotkeys_load_file(path, &tbl) != BS_HOTKEYS_OK) return;
+    if (bs_shopkeep_hotkeys_load_patron_file(path, &povr) != BS_HOTKEYS_OK) {
+        bs_shopkeep_hotkeys_patron_table_init(&povr);
+    }
     bs_lock_lock(&h->hotkeys_lock);
-    h->hotkeys       = tbl;
-    h->hotkeys_mtime = st.mtime_sec;
-    h->hotkeys_size  = st.byte_size;
+    h->hotkeys             = tbl;
+    h->hotkeys_mtime       = st.mtime_sec;
+    h->hotkeys_size        = st.byte_size;
+    h->patron_hk_overrides = povr;
+    host_rebuild_patron_hotkeys_locked(h);
+    ptbl = h->patron_hotkeys;
     bs_lock_unlock(&h->hotkeys_lock);
     bs_window_set_hotkeys(win, &tbl);
+    bs_window_set_patron_hotkeys(win, &ptbl);
 }
 
 static void host_on_core_present(void *user_ctx, uint64_t flip_count) {
@@ -691,12 +704,15 @@ static void host_init_hotkeys_for_window(bs_host_t *h, bs_window_t *win) {
     char path[512];
     path[0] = '\0';
     bs_window_hotkey_table_t tbl;
+    bs_window_patron_hotkey_table_t povr, ptbl;
     bs_shopkeep_hotkeys_defaults(&tbl);
+    bs_shopkeep_hotkeys_patron_table_init(&povr);
     int64_t mtime = 0;
     uint64_t fsz  = 0u;
 
     if (bs_shopkeep_hotkeys_resolve_path(NULL, path, sizeof(path)) == BS_HOTKEYS_OK) {
         if (bs_shopkeep_hotkeys_load_file(path, &tbl) == BS_HOTKEYS_OK) {
+            (void)bs_shopkeep_hotkeys_load_patron_file(path, &povr);
             bs_os_stat_t st;
             if (bs_os_stat(path, &st) == 0 && !st.is_dir) {
                 mtime = st.mtime_sec;
@@ -709,9 +725,11 @@ static void host_init_hotkeys_for_window(bs_host_t *h, bs_window_t *win) {
 
     bs_lock_lock(&h->hotkeys_lock);
     if (!h->hotkeys_path[0]) {
-        h->hotkeys       = tbl;
-        h->hotkeys_mtime = mtime;
-        h->hotkeys_size  = fsz;
+        h->hotkeys             = tbl;
+        h->hotkeys_mtime       = mtime;
+        h->hotkeys_size        = fsz;
+        h->patron_hk_overrides = povr;
+        host_rebuild_patron_hotkeys_locked(h);
         size_t n = strlen(path);
         if (n >= sizeof(h->hotkeys_path)) n = sizeof(h->hotkeys_path) - 1u;
         if (n > 0u) (void)bs_mem_copy(NULL, h->hotkeys_path, sizeof(h->hotkeys_path), path, n);
@@ -719,9 +737,11 @@ static void host_init_hotkeys_for_window(bs_host_t *h, bs_window_t *win) {
     } else {
         tbl = h->hotkeys;
     }
+    ptbl = h->patron_hotkeys;
     bs_lock_unlock(&h->hotkeys_lock);
     __atomic_store_n(&h->hotkeys_last_poll_ns, bs_os_uptime_ns(), __ATOMIC_RELEASE);
     bs_window_set_hotkeys(win, &tbl);
+    bs_window_set_patron_hotkeys(win, &ptbl);
 }
 
 static void host_attach_window_hud(bs_host_t *h, bs_window_t *win, const char *renderer_tag) {
@@ -1536,9 +1556,13 @@ int bs_host_set_hotkeys(bs_host_t *h, const bs_window_hotkey_table_t *table) {
 int bs_host_load_hotkeys_file(bs_host_t *h, const char *conf_path) {
     if (!h || !conf_path || !conf_path[0]) return BS_FORGE_ERR_INVALID;
     bs_window_hotkey_table_t tbl;
+    bs_window_patron_hotkey_table_t povr, ptbl;
     int rc = bs_shopkeep_hotkeys_load_file(conf_path, &tbl);
     if (rc != BS_HOTKEYS_OK) {
         return (rc == BS_HOTKEYS_ERR_NOENT) ? BS_FORGE_ERR_NOENT : BS_FORGE_ERR_INVALID;
+    }
+    if (bs_shopkeep_hotkeys_load_patron_file(conf_path, &povr) != BS_HOTKEYS_OK) {
+        bs_shopkeep_hotkeys_patron_table_init(&povr);
     }
     bs_os_stat_t st;
     (void)bs_mem_zero(h->host_mem, &st, sizeof(st));
@@ -1549,9 +1573,12 @@ int bs_host_load_hotkeys_file(bs_host_t *h, const char *conf_path) {
         fsz   = st.byte_size;
     }
     bs_lock_lock(&h->hotkeys_lock);
-    h->hotkeys       = tbl;
-    h->hotkeys_mtime = mtime;
-    h->hotkeys_size  = fsz;
+    h->hotkeys             = tbl;
+    h->hotkeys_mtime       = mtime;
+    h->hotkeys_size        = fsz;
+    h->patron_hk_overrides = povr;
+    host_rebuild_patron_hotkeys_locked(h);
+    ptbl = h->patron_hotkeys;
     size_t n = strlen(conf_path);
     if (n >= sizeof(h->hotkeys_path)) n = sizeof(h->hotkeys_path) - 1u;
     if (n > 0u) (void)bs_mem_copy(NULL, h->hotkeys_path, sizeof(h->hotkeys_path), conf_path, n);
@@ -1559,6 +1586,9 @@ int bs_host_load_hotkeys_file(bs_host_t *h, const char *conf_path) {
     bs_lock_unlock(&h->hotkeys_lock);
     __atomic_store_n(&h->hotkeys_last_poll_ns, bs_os_uptime_ns(), __ATOMIC_RELEASE);
     bs_window_t *win = host_load_win(h);
-    if (win) bs_window_set_hotkeys(win, &tbl);
+    if (win) {
+        bs_window_set_hotkeys(win, &tbl);
+        bs_window_set_patron_hotkeys(win, &ptbl);
+    }
     return BS_FORGE_OK;
 }
