@@ -7,7 +7,7 @@ Forge is the contract-bearing foundation—completely guest-blind and self-conta
 - **Version:** `0.4.5.0` (`BS_ABI_GEN = 4`)
 - **Platform:** Apple Silicon macOS (`arm64`, Metal 4.0 / 4.1)
 - **Implementation Boundary:** Pure C23 runtime and contracts; manual-retain-count Objective-C sealed inside `core/`; Swift C-ABI window shell inside `window/`; C++20 binary compiler inside `smelter/`
-- **License:** [PolyForm Shield License 1.0.0](LICENSE) (source-available)
+- **License:** [PolyForm Strict License 1.0.0](LICENSE) (source-available, noncommercial)
 
 ---
 
@@ -119,4 +119,4 @@ Every GitHub Release publishes a SHA-256-verified [`blacksmith-source.json`](bla
 
 - **Developer Guides:** Architecture, API Reference, Native Recomp, Wine Bridge, Overlay, Versioning, and Masterlist specifications live in [frumplethrall/Blacksmith.sdk](https://github.com/frumplethrall/Blacksmith.sdk).
 - **Internal API Map:** Box-level symbol tables live in [api_index/](api_index/).
-- **License:** [PolyForm Shield License 1.0.0](LICENSE) (`PolyForm-Shield-1.0.0`, source-available). Individuals, projects, and studios may inspect, modify, and ship games or non-competing applications with Blacksmith Forge (retaining the required notice); building or distributing a competing engine or runtime from Forge is prohibited.
+- **License:** [PolyForm Strict License 1.0.0](LICENSE) (`PolyForm-Strict-1.0.0`, source-available). Open to inspect, build, and run for personal and noncommercial use; redistribution, competing apps, and commercial use require written permission from the author. Upstream pull requests to `Blacksmith.forge` are welcome; studios or commercial projects interested in shipping with Forge may contact `frumplethrall` directly.
