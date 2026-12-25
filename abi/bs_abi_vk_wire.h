@@ -659,7 +659,23 @@ enum vk_alloc_id_kind {
     VK_ALLOC_ID_CMDBUF = 3u,
     VK_ALLOC_ID_TEX    = 4u,
     VK_ALLOC_ID_RP     = 5u,
-    VK_ALLOC_ID_FB     = 6u
+    VK_ALLOC_ID_FB     = 6u,
+    VK_ALLOC_ID_PL     = 7u,
+    VK_ALLOC_ID_GPSO   = 8u,
+    VK_ALLOC_ID_CPSO   = 9u,
+    VK_ALLOC_ID_RT_PSO = 10u,
+    VK_ALLOC_ID_QPOOL  = 11u,
+    VK_ALLOC_ID_EVENT  = 12u,
+    VK_ALLOC_ID_BUF    = 13u,
+    VK_ALLOC_ID_MEM    = 14u,
+    VK_ALLOC_ID_SMP    = 15u,
+    VK_ALLOC_ID_RT_AS  = 16u
+};
+
+enum vk_alloc_id_mode {
+    VK_ALLOC_ID_MODE_NORMAL = 0u,
+    VK_ALLOC_ID_MODE_TOP    = 1u,
+    VK_ALLOC_ID_MODE_CLAIM  = 2u
 };
 
 /* Raw Vulkan descriptor payloads for Forge-computed memory requirements & subresource layouts */
@@ -722,18 +738,18 @@ typedef struct vk_ans_subres_layout_pkt {
 typedef struct vk_ask_pkt {
     uint32_t        qid;
     uint32_t        query_type; /* vk_ask_query_type */
-    uint32_t        arg0;       /* DATA: cap | CACHE_HAS: vs_mod_id or cs_mod_id */
-    uint32_t        arg1;       /* SIZE/DATA: empty_only | CACHE_HAS: fs_mod_id (or 0xFFFFFFFF for compute) */
+    uint32_t        arg0;       /* DATA: cap | CACHE_HAS: vs/cs_mod_id | ALLOC_ID: vk_alloc_id_kind */
+    uint32_t        arg1;       /* SIZE/DATA: empty_only | CACHE_HAS: fs_mod_id | ALLOC_ID: pool_id or vk_alloc_id_mode */
     bs_vk_bulk_ref_t bulk_ref;   /* Optional UMA buffer for bulk answers (e.g. VK_ASK_PIPE_CACHE_DATA) */
     char            proc_name[64]; /* Guest executable basename for host-side driver quirks */
-    uint64_t        aux_u64;    /* CACHE_HAS: specialization constants hash */
+    uint64_t        aux_u64;    /* CACHE_HAS: spec hash | ALLOC_ID (CLAIM): wanted slot ID */
 } vk_ask_pkt_t;
 
 typedef struct vk_ans_cache_pkt {
     uint32_t qid;
-    uint32_t status;      /* SIZE/DATA: 0=ok, 1=incomplete, 2=err | CACHE_HAS: 0=hit, 1=miss */
-    uint32_t byte_size;   /* Total size (for SIZE) or bytes written (for DATA) */
-    uint32_t entry_count; /* Number of compiled entries in pipeline archive cache */
+    uint32_t status;      /* SIZE/DATA: 0=ok, 1=incomplete, 2=err | CACHE_HAS: 0=hit, 1=miss | ALLOC_ID: 0=ok, 2=err */
+    uint32_t byte_size;   /* SIZE/DATA: bytes | ALLOC_ID: host-owned generation (>=1 for gen pools, 0 otherwise) */
+    uint32_t entry_count; /* CACHE: entry count | ALLOC_ID: allocated host slot ID */
 } vk_ans_cache_pkt_t;
 
 #define VK_DS_ALLOC_INLINE_MAX  64u
@@ -2555,6 +2571,13 @@ typedef struct bs_vk_khronos_factory_v1 {
                                     const void *vk_create_info_or_null,
                                     void **out_vk_instance);
     int (*create_host_surface)(void *vk_instance, void **out_vk_surface);
+    /* Shared per-host session hooks (guarded by size >= sizeof(*fac)) so
+     * simultaneous borrowed VkInstances share one UMA pool allocator. */
+    void *(*create_borrowed_session)(const bs_vk_borrowed_backend_v1_t *backend);
+    void  (*destroy_borrowed_session)(void *session);
+    int   (*create_session_instance)(void *session,
+                                     const void *vk_create_info_or_null,
+                                     void **out_vk_instance);
 } bs_vk_khronos_factory_v1_t;
 
 /* ============================================================================

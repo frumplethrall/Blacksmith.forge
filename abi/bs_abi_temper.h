@@ -61,7 +61,8 @@ typedef enum bs_temper_feature {
     BS_TEMPER_FEAT_RGB_TEXBUF          = 21u, /* RGB texture-buffer reads (Apple11+ / macOS 27+) */
     BS_TEMPER_FEAT_METAL4_1            = 22u, /* Metal 4.1 runtime availability */
     BS_TEMPER_FEAT_ALPHA0_BORDER_ERRATA = 23u,/* Apple7+ AGX A8/A1BGR5/ABGR4 opaque-black border errata */
-    BS_TEMPER_FEAT_COUNT               = 24u
+    BS_TEMPER_FEAT_LOSSY_COMPRESSION    = 24u,/* Hardware MTLTextureCompressionTypeLossy (Apple8+) */
+    BS_TEMPER_FEAT_COUNT                = 25u
 } bs_temper_feature_t;
 
 #define BS_TEMPER_FEAT_BIT(feat) (1ull << (uint32_t)(feat))
