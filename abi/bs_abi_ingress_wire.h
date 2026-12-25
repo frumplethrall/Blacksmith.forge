@@ -96,6 +96,7 @@ enum bs_ingress_op {
     BS_INGRESS_OP_CORE_DONE_FRAME           = 34u,
     BS_INGRESS_OP_CORE_WAIT_FRAME           = 35u,
     BS_INGRESS_OP_CORE_SET_UMA              = 36u,
+    BS_INGRESS_OP_DISP_ATTACH_LAYER         = 37u,
     BS_INGRESS_OP_GDI_CREATE                = 40u,
     BS_INGRESS_OP_GDI_RESIZE                = 41u,
     BS_INGRESS_OP_GDI_FLUSH                 = 42u,
@@ -155,11 +156,22 @@ typedef struct bs_ingress_disp_input {
     int32_t  y;
 } bs_ingress_disp_input_t;
 
+#define BS_INGRESS_DISP_LAYER_FLAG_DETACH (1u << 0)
+
+typedef struct bs_ingress_disp_attach_layer {
+    uint64_t metal_layer_ptr; /* CAMetalLayer* (0 = query live pixel extent) */
+    uint32_t disable_vsync;
+    uint32_t flags;           /* BS_INGRESS_DISP_LAYER_FLAG_* */
+    uint32_t out_width;
+    uint32_t out_height;
+} bs_ingress_disp_attach_layer_t;
+
 _Static_assert(sizeof(bs_ingress_disp_surface_t) == 8u, "bs_ingress_disp_surface_t ABI size");
 _Static_assert(sizeof(bs_ingress_disp_swapchain_t) == 8u, "bs_ingress_disp_swapchain_t ABI size");
 _Static_assert(sizeof(bs_ingress_disp_present_t) == 8u, "bs_ingress_disp_present_t ABI size");
 _Static_assert(sizeof(bs_ingress_disp_wait_t) == 24u, "bs_ingress_disp_wait_t ABI size");
 _Static_assert(sizeof(bs_ingress_disp_input_t) == 16u, "bs_ingress_disp_input_t ABI size");
+_Static_assert(sizeof(bs_ingress_disp_attach_layer_t) == 24u, "bs_ingress_disp_attach_layer_t ABI size");
 
 typedef struct bs_ingress_handle_arg {
     uint32_t handle;
