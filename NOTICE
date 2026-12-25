@@ -1,0 +1,24 @@
+Blacksmith Forge (frumplethrall/Blacksmith.forge) — Licensing & Third-Party Notices
+
+1. Blacksmith Forge Engine & Runtime (`blacksmith.bsmith`, `core/`, `smelter/`,
+   `tongs/`, `anvil/`, `casts/`, `bellows/`, `nibbler/`, `window/`, `forge/`,
+   `shopkeep/`, `abi/`, and standalone bridges):
+   Copyright (c) 2026 frumplethrall
+   Licensed under the PolyForm Strict License 1.0.0 (see LICENSE).
+
+2. Wine Graphics Driver Bridge (`wine/drv/`):
+   `wineblacksmith.so` and `wineblacksmith.drv` implement Wine's graphics driver
+   interface against Wine's LGPL-2.1 headers (`wine/gdi_driver.h`, `wine/unixlib.h`,
+   `ntgdi.h`, `ntuser.h`). Accordingly, `wine/drv/` is licensed under the
+   GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later):
+   https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+   Blacksmith Forge itself (`blacksmith.bsmith`) has zero dependency on Wine and
+   ships zero upstream Wine binaries.
+
+3. External / Out-of-Tree Build Scripts:
+   - Upstream Wine (LGPL-2.1-or-later) and Blacksmith's Wine patch series
+     (LGPL-2.1-or-later) live outside `Blacksmith.forge` (see `frumplethrall/Blacksmith`).
+   - `scripts/build_lsteamclient.sh` is an optional developer build script that
+     fetches Valve Proton (`lsteamclient`) and NotProton (GPL-3.0) out-of-tree at
+     build time; zero upstream Proton or NotProton sources or binaries are
+     committed into or distributed by this repository.
