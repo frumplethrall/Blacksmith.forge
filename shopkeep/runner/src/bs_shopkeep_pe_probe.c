@@ -265,6 +265,51 @@ static void pe_scan_delay_imports(bs_os_file_t *f, int64_t file_size, uint32_t d
     out->delay_import_count = scanned;
 }
 
+typedef struct pe_parsed_hdr {
+    int64_t file_size;
+    uint16_t machine, magic;
+    uint64_t image_base;
+    uint32_t imp_rva, rsrc_rva, rsrc_sz, lc_rva, lc_sz, dly_rva, nsec;
+    pe_sec_map_t secs[BS_PE_MAX_SECTIONS];
+} pe_parsed_hdr_t;
+
+static int pe_parse_headers(bs_os_file_t *f, pe_parsed_hdr_t *h) {
+    (void)bs_mem_zero(NULL, h, sizeof(*h));
+    if (bs_os_file_seek(f, 0, BS_OS_SEEK_END) != 0) return -1;
+    h->file_size = bs_os_file_tell(f);
+    if (h->file_size < 0x40) return -1;
+    uint8_t dos[0x40], pe_hdr[24];
+    if (pe_read_at(f, 0, dos, sizeof(dos)) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') return -1;
+    int64_t pe_off = (int64_t)pe_rd32(dos + 0x3Cu);
+    if (pe_read_at(f, pe_off, pe_hdr, sizeof(pe_hdr)) != sizeof(pe_hdr) ||
+        pe_hdr[0] != 'P' || pe_hdr[1] != 'E' || pe_hdr[2] != 0u || pe_hdr[3] != 0u) return -1;
+    h->machine = pe_rd16(pe_hdr + 4u);
+    uint16_t raw_nsec = pe_rd16(pe_hdr + 6u), opt_sz = pe_rd16(pe_hdr + 20u);
+    if (opt_sz < 2u) return 0;
+    uint8_t opt[256];
+    size_t got_opt = pe_read_at(f, pe_off + 24, opt, (opt_sz < sizeof(opt)) ? (size_t)opt_sz : sizeof(opt));
+    if (got_opt < 2u) return 0;
+    h->magic = pe_rd16(opt);
+    size_t num_dd_off = (h->magic == 0x20Bu) ? 108u : (h->magic == 0x10Bu ? 92u : 0u);
+    if (num_dd_off == 0u) return 0;
+    size_t dd_off = num_dd_off + 4u;
+    if (got_opt >= 32u) h->image_base = (h->magic == 0x20Bu) ? pe_rd64(opt + 24u) : (uint64_t)pe_rd32(opt + 28u);
+    if (dd_off + 16u > got_opt || raw_nsec == 0u) return 0;
+    uint32_t num_dd = pe_rd32(opt + num_dd_off);
+    if (num_dd >= 2u) h->imp_rva = pe_rd32(opt + dd_off + 8u);
+    if (num_dd >= 3u && dd_off + 24u <= got_opt) {
+        h->rsrc_rva = pe_rd32(opt + dd_off + 16u);
+        h->rsrc_sz  = pe_rd32(opt + dd_off + 20u);
+    }
+    if (h->magic == 0x20Bu && num_dd >= 11u && dd_off + 88u <= got_opt) {
+        h->lc_rva = pe_rd32(opt + dd_off + 80u);
+        h->lc_sz  = pe_rd32(opt + dd_off + 84u);
+    }
+    if (num_dd >= 14u && dd_off + 112u <= got_opt) h->dly_rva = pe_rd32(opt + dd_off + 104u);
+    h->nsec = pe_load_sections(f, pe_off + 24 + (int64_t)opt_sz, raw_nsec, h->secs);
+    return 0;
+}
+
 int bs_shopkeep_pe_probe(const char *exe_path, bs_pe_probe_info_t *out) {
     if (!out) return -1;
     (void)bs_mem_zero(NULL, out, sizeof(*out));
@@ -276,75 +321,22 @@ int bs_shopkeep_pe_probe(const char *exe_path, bs_pe_probe_info_t *out) {
     bs_os_file_t *f = bs_os_file_open(exe_path, BS_OS_FILE_READ);
     if (!f) return -1;
 
-    int rc = -1;
-    if (bs_os_file_seek(f, 0, BS_OS_SEEK_END) != 0) goto cleanup;
-    int64_t file_size = bs_os_file_tell(f);
-    if (file_size < 0x40) goto cleanup;
-
-    uint8_t dos[0x40];
-    if (pe_read_at(f, 0, dos, sizeof(dos)) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') {
-        goto cleanup;
-    }
-    int64_t pe_off = (int64_t)pe_rd32(dos + 0x3Cu);
-    uint8_t pe_hdr[24];
-    if (pe_read_at(f, pe_off, pe_hdr, sizeof(pe_hdr)) != sizeof(pe_hdr) ||
-        pe_hdr[0] != 'P' || pe_hdr[1] != 'E' || pe_hdr[2] != 0u || pe_hdr[3] != 0u) {
-        goto cleanup;
-    }
-
-    uint16_t machine = pe_rd16(pe_hdr + 4u);
-    uint16_t raw_nsec = pe_rd16(pe_hdr + 6u);
-    uint16_t opt_sz = pe_rd16(pe_hdr + 20u);
-    out->machine = machine;
-    out->arch    = pe_map_machine(machine);
-    rc = 0;
-
-    if (opt_sz < 2u) goto cleanup;
-    uint8_t opt[256];
-    size_t want_opt = (opt_sz < sizeof(opt)) ? (size_t)opt_sz : sizeof(opt);
-    size_t got_opt = pe_read_at(f, pe_off + 24, opt, want_opt);
-    if (got_opt < 2u) goto cleanup;
-
-    uint16_t magic = pe_rd16(opt);
-    size_t num_dd_off = 0u, dd_off = 0u;
-    uint64_t image_base = 0ull;
-    if (magic == 0x20Bu) {
-        num_dd_off = 108u;
-        dd_off     = 112u;
-        if (got_opt >= 32u) image_base = pe_rd64(opt + 24u);
-    } else if (magic == 0x10Bu) {
-        num_dd_off = 92u;
-        dd_off     = 96u;
-        if (got_opt >= 32u) image_base = (uint64_t)pe_rd32(opt + 28u);
-    } else {
-        goto cleanup;
+    pe_parsed_hdr_t h;
+    int rc = pe_parse_headers(f, &h);
+    if (rc == 0) {
+        out->machine = h.machine;
+        out->arch    = pe_map_machine(h.machine);
+        if (h.nsec > 0u) {
+            if (h.magic == 0x20Bu &&
+                pe_probe_chpe_hybrid(f, h.file_size, h.lc_rva, h.lc_sz, h.secs, h.nsec)) {
+                out->is_hybrid = 1;
+                if (h.machine == 0x8664u) out->arch = BS_PE_ARCH_ARM64EC;
+            }
+            pe_scan_imports(f, h.file_size, h.imp_rva, h.secs, h.nsec, out);
+            pe_scan_delay_imports(f, h.file_size, h.dly_rva, h.image_base, h.secs, h.nsec, out);
+        }
     }
 
-    if (dd_off + 16u > got_opt || raw_nsec == 0u) goto cleanup;
-    uint32_t num_dd = pe_rd32(opt + num_dd_off);
-    uint32_t imp_rva = (num_dd >= 2u) ? pe_rd32(opt + dd_off + 8u) : 0u;
-    uint32_t lc_rva = 0u, lc_sz = 0u;
-    if (magic == 0x20Bu && num_dd >= 11u && dd_off + 11u * 8u <= got_opt) {
-        lc_rva = pe_rd32(opt + dd_off + 10u * 8u);
-        lc_sz  = pe_rd32(opt + dd_off + 10u * 8u + 4u);
-    }
-    uint32_t dly_rva = 0u;
-    if (num_dd >= 14u && dd_off + 14u * 8u <= got_opt) {
-        dly_rva = pe_rd32(opt + dd_off + 13u * 8u);
-    }
-
-    pe_sec_map_t secs[BS_PE_MAX_SECTIONS];
-    uint32_t nsec = pe_load_sections(f, pe_off + 24 + (int64_t)opt_sz, raw_nsec, secs);
-    if (nsec == 0u) goto cleanup;
-
-    if (magic == 0x20Bu && pe_probe_chpe_hybrid(f, file_size, lc_rva, lc_sz, secs, nsec)) {
-        out->is_hybrid = 1;
-        if (machine == 0x8664u) out->arch = BS_PE_ARCH_ARM64EC;
-    }
-    pe_scan_imports(f, file_size, imp_rva, secs, nsec, out);
-    pe_scan_delay_imports(f, file_size, dly_rva, image_base, secs, nsec, out);
-
-cleanup:
     (void)bs_os_file_close(f);
     return rc;
 }
