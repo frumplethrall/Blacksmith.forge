@@ -14,8 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define BS_DRV_CURSOR_MAX_PIXELS (BS_INGRESS_CURSOR_MAX_DIM * BS_INGRESS_CURSOR_MAX_DIM)
-
 typedef struct bs_drv_cursor_track {
     pthread_mutex_t lock;
     int             last_showing;        /* -1 unknown, 0 hidden, 1 showing */
@@ -351,6 +349,28 @@ static int drv_decode_color_cursor(HDC hdc, const ICONINFO *ii, uint32_t w, uint
     return 1;
 }
 
+static int drv_decode_mono_cursor(HDC hdc, HBITMAP hbm_mask, uint32_t w, uint32_t h,
+                                  uint8_t *rgba_out, uint8_t *mask_bits, size_t mask_cap) {
+    uint32_t mstride = 0u;
+    if (!read_1bpp_mask(hdc, hbm_mask, w, h * 2u, mask_bits, mask_cap, &mstride)) return 0;
+    const uint8_t *xor_base = mask_bits + (size_t)h * (size_t)mstride;
+    for (uint32_t y = 0u; y < h; y++) {
+        const uint8_t *arow = mask_bits + (size_t)y * (size_t)mstride;
+        const uint8_t *xrow = xor_base  + (size_t)y * (size_t)mstride;
+        for (uint32_t x = 0u; x < w; x++) {
+            uint32_t bit = 0x80u >> (x & 7u);
+            uint32_t and_b = (arow[x >> 3u] & bit) ? 1u : 0u;
+            uint32_t xor_b = (xrow[x >> 3u] & bit) ? 1u : 0u;
+            uint32_t idx = (y * w + x) * 4u;
+            uint8_t rgb = (and_b == 0u && xor_b == 1u) ? 255u : 0u;
+            uint8_t a   = (and_b == 1u && xor_b == 0u) ? 0u : 255u;
+            rgba_out[idx + 0u] = rgb; rgba_out[idx + 1u] = rgb;
+            rgba_out[idx + 2u] = rgb; rgba_out[idx + 3u] = a;
+        }
+    }
+    return 1;
+}
+
 void bs_drv_set_cursor(HWND hwnd, HCURSOR handle) {
     (void)hwnd;
 
@@ -386,45 +406,22 @@ void bs_drv_set_cursor(HWND hwnd, HCURSOR handle) {
     int published = 0;
     if (w > 0u && h > 0u && w <= BS_INGRESS_CURSOR_MAX_DIM && h <= BS_INGRESS_CURSOR_MAX_DIM) {
         HDC hdc = NtGdiCreateCompatibleDC(0);
-        if (hdc) {
-            uint8_t rgba_out[BS_DRV_CURSOR_MAX_PIXELS * 4u];
-            uint8_t mask_bits[(BS_INGRESS_CURSOR_MAX_DIM / 8u + 4u) * BS_INGRESS_CURSOR_MAX_DIM * 2u];
+        size_t rgba_bytes = (size_t)w * (size_t)h * 4u;
+        size_t mask_bytes = (size_t)(((w + 31u) / 32u) * 4u) * (size_t)h * 2u;
+        uint8_t *scratch  = hdc ? (uint8_t *)bs_mem_host_alloc(NULL, rgba_bytes + mask_bytes, 16u) : NULL;
+        if (hdc && scratch) {
+            uint8_t *rgba_out  = scratch;
+            uint8_t *mask_bits = scratch + rgba_bytes;
             int decoded = 0;
 
             if (ii.hbmColor) {
-                decoded = drv_decode_color_cursor(hdc, &ii, w, h, rgba_out, mask_bits, sizeof(mask_bits));
+                decoded = drv_decode_color_cursor(hdc, &ii, w, h, rgba_out, mask_bits, mask_bytes);
             } else if (ii.hbmMask) {
-                uint32_t mstride = 0u;
-                if (read_1bpp_mask(hdc, ii.hbmMask, w, h * 2u, mask_bits, sizeof(mask_bits), &mstride)) {
-                    const uint8_t *xor_base = mask_bits + (size_t)h * (size_t)mstride;
-                    for (uint32_t y = 0u; y < h; y++) {
-                        const uint8_t *arow = mask_bits + (size_t)y * (size_t)mstride;
-                        const uint8_t *xrow = xor_base  + (size_t)y * (size_t)mstride;
-                        for (uint32_t x = 0u; x < w; x++) {
-                            uint32_t bit = 0x80u >> (x & 7u);
-                            uint32_t and_b = (arow[x >> 3u] & bit) ? 1u : 0u;
-                            uint32_t xor_b = (xrow[x >> 3u] & bit) ? 1u : 0u;
-                            uint32_t idx = (y * w + x) * 4u;
-                            if (and_b == 0u && xor_b == 0u) {
-                                rgba_out[idx + 0u] = 0u;   rgba_out[idx + 1u] = 0u;
-                                rgba_out[idx + 2u] = 0u;   rgba_out[idx + 3u] = 255u;
-                            } else if (and_b == 0u && xor_b == 1u) {
-                                rgba_out[idx + 0u] = 255u; rgba_out[idx + 1u] = 255u;
-                                rgba_out[idx + 2u] = 255u; rgba_out[idx + 3u] = 255u;
-                            } else if (and_b == 1u && xor_b == 0u) {
-                                rgba_out[idx + 0u] = 0u;   rgba_out[idx + 1u] = 0u;
-                                rgba_out[idx + 2u] = 0u;   rgba_out[idx + 3u] = 0u;
-                            } else {
-                                rgba_out[idx + 0u] = 0u;   rgba_out[idx + 1u] = 0u;
-                                rgba_out[idx + 2u] = 0u;   rgba_out[idx + 3u] = 255u;
-                            }
-                        }
-                    }
-                    decoded = 1;
-                }
+                decoded = drv_decode_mono_cursor(hdc, ii.hbmMask, w, h, rgba_out, mask_bits, mask_bytes);
             }
 
             NtGdiDeleteObjectApp(hdc);
+            hdc = NULL;
 
             if (decoded) {
                 uint32_t npix = w * h;
@@ -452,6 +449,8 @@ void bs_drv_set_cursor(HWND hwnd, HCURSOR handle) {
                 published = 1;
             }
         }
+        if (scratch) bs_mem_host_free(NULL, scratch);
+        if (hdc) NtGdiDeleteObjectApp(hdc);
     }
 
     if (!published) {
