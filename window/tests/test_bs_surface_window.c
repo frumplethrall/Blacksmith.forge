@@ -301,15 +301,16 @@ int main(void) {
         int rc_miss = bs_window_set_app_icon_path("/tmp/bs_missing_dock_icon_xyz.ico");
         const char *ico_p = "/tmp/bs_test_surface_dock_icon.ico";
         const char *bad_p = "/tmp/bs_test_surface_dock_bad.ico";
-        /* Minimal valid 2x2 32bpp Windows .ico (6 + 16 + 40 + 16 XOR + 8 AND = 86 bytes) */
-        uint8_t ico[86];
+        /* Minimal valid 16x16 32bpp Windows .ico (22 hdr + 40 DIB + 1024 XOR + 64 AND = 1150B) */
+        uint8_t ico[1150];
         bs_mem_zero(NULL, ico, sizeof(ico));
         ico[2] = 1u; ico[4] = 1u;                                     /* ICONDIR: type=1, count=1 */
-        ico[6] = 2u; ico[7] = 2u; ico[10] = 1u; ico[12] = 32u;        /* 2x2, 1 plane, 32bpp */
-        ico[14] = 64u; ico[18] = 22u;                                 /* size=64, offset=22 */
-        ico[22] = 40u; ico[26] = 2u; ico[30] = 4u;                    /* BITMAPINFOHEADER: w=2, h=2*2 */
+        ico[6] = 16u; ico[7] = 16u; ico[10] = 1u; ico[12] = 32u;      /* 16x16, 1 plane, 32bpp */
+        ico[14] = (uint8_t)(1128u & 0xFFu); ico[15] = (uint8_t)(1128u >> 8u);
+        ico[18] = 22u;                                                /* image offset = 22 */
+        ico[22] = 40u; ico[26] = 16u; ico[30] = 32u;                  /* BITMAPINFOHEADER: 16x(16*2) */
         ico[34] = 1u; ico[36] = 32u;                                  /* planes=1, bitCount=32 */
-        for (size_t i = 0u; i < 16u; i++) ico[62u + i] = 0xFFu;       /* 2x2 opaque white BGRA */
+        bs_mem_fill(NULL, ico + 62u, 0xFFu, 1024u);                   /* 16x16 opaque white BGRA */
         FILE *fp = fopen(ico_p, "wb");
         if (fp) { fwrite(ico, 1u, sizeof(ico), fp); fclose(fp); }
         FILE *fb = fopen(bad_p, "wb");
