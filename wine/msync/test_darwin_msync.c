@@ -209,6 +209,89 @@ static void *free_wait_worker(void *p) {
     return NULL;
 }
 
+/* ---- T12 helpers: Kind 6A regression coverage ---- */
+typedef struct {
+    darwin_msync_t *cli;
+    uint32_t        slots[2];
+    uint32_t        count, wait_all, alert_slot, tid;
+    uint64_t        timeout_ns;
+    _Atomic uint32_t *ready;
+    _Atomic int      *out_rc;
+} t12_wait_arg_t;
+
+static void *t12_wait_worker(void *p) {
+    t12_wait_arg_t *a = (t12_wait_arg_t *)p;
+    atomic_fetch_add(a->ready, 1u);
+    uint32_t idx = 0u;
+    int rc = darwin_msync_wait(a->cli, a->tid, a->count, a->slots, a->wait_all, a->alert_slot, a->timeout_ns, &idx);
+    if (a->out_rc) atomic_store(a->out_rc, rc);
+    return NULL;
+}
+
+static void *t12_pulse_thread(void *p) {
+    delay_sig_arg_t *a = (delay_sig_arg_t *)p;
+    usleep(a->delay_us);
+    (void)darwin_msync_pulse_event(a->ctx, a->slot, NULL);
+    return NULL;
+}
+
+static int run_t12_hardening(darwin_msync_t *srv, darwin_msync_t *cli) {
+    int err = 0;
+    /* T12a: WaitAll must not steal direct WaitSingle wakeups */
+    uint32_t s1 = darwin_msync_alloc_semaphore(srv, 0u, 16u), s2 = darwin_msync_alloc_event(srv, 1u, 0u, 0u);
+    _Atomic uint32_t rdy = 0u, srdy = 0u;
+    _Atomic int src = 99;
+    pthread_t wall[6], wsin;
+    t12_wait_arg_t wa[6], ws = { cli, { s1, 0u }, 1u, 0u, 0u, 1210u, 250000000ull, &srdy, &src };
+    for (int i = 0; i < 6; i++) {
+        wa[i] = (t12_wait_arg_t){ cli, { s1, s2 }, 2u, 1u, 0u, 1200u + (uint32_t)i, 120000000ull, &rdy, NULL };
+        pthread_create(&wall[i], NULL, t12_wait_worker, &wa[i]);
+    }
+    while (atomic_load(&rdy) < 6u) usleep(200);
+    usleep(10000);
+    pthread_create(&wsin, NULL, t12_wait_worker, &ws);
+    while (atomic_load(&srdy) < 1u) usleep(200);
+    usleep(10000);
+    darwin_msync_release_semaphore(cli, s1, 1u, NULL);
+    pthread_join(wsin, NULL);
+    for (int i = 0; i < 6; i++) pthread_join(wall[i], NULL);
+    if (atomic_load(&src) != DMSYNC_OK) err++;
+    darwin_msync_free_slot(srv, s1);
+    darwin_msync_free_slot(srv, s2);
+
+    /* T12b: Auto-reset pulse_credits must not leak to future waiters */
+    uint32_t ea = darwin_msync_alloc_event(srv, 0u, 0u, 0u), eb = darwin_msync_alloc_event(srv, 1u, 0u, 0u);
+    uint32_t ev = (ea < eb) ? ea : eb, blk = (ea < eb) ? eb : ea;
+    if (ev != ea) { darwin_msync_free_slot(srv, ea); darwin_msync_free_slot(srv, eb); ev = darwin_msync_alloc_event(srv, 0u, 0u, 0u); blk = darwin_msync_alloc_event(srv, 1u, 0u, 0u); }
+    atomic_store(&rdy, 0u);
+    t12_wait_arg_t wp = { cli, { ev, blk }, 2u, 1u, 0u, 1220u, 30000000ull, &rdy, &src };
+    pthread_create(&wsin, NULL, t12_wait_worker, &wp);
+    while (atomic_load(&rdy) < 1u) usleep(200);
+    usleep(5000);
+    darwin_msync_pulse_event(cli, ev, NULL);
+    pthread_join(wsin, NULL);
+    uint32_t idx = 0u;
+    if (darwin_msync_wait(cli, 1221u, 1u, &ev, 0u, 0u, 0u, &idx) != DMSYNC_TIMEOUT) err++;
+
+    /* T12c-f: tid==0 mutex, timeout overflow, non-mutex abandon, WaitAll alert pulse */
+    uint32_t mtx = darwin_msync_alloc_mutex(srv, 0u, 0u);
+    if (darwin_msync_wait(cli, 0u, 1u, &mtx, 0u, 0u, 0u, &idx) != DMSYNC_INVALID) err++;
+    if (darwin_msync_abandon_mutex(srv, ev, 123u) != DMSYNC_INVALID) err++;
+    delay_sig_arg_t d1 = { cli, ev, 10000u, 0 };
+    pthread_create(&wsin, NULL, delay_signal_thread, &d1);
+    if (darwin_msync_wait(cli, 1222u, 1u, &ev, 0u, 0u, UINT64_MAX - 10ull, &idx) != DMSYNC_OK) err++;
+    pthread_join(wsin, NULL);
+    uint32_t al = darwin_msync_alloc_event(srv, 1u, 0u, 1u);
+    delay_sig_arg_t d2 = { srv, al, 10000u, 0 };
+    pthread_create(&wsin, NULL, t12_pulse_thread, &d2);
+    uint32_t pair[2] = { ev, blk };
+    if (darwin_msync_wait(cli, 1223u, 2u, pair, 1u, al, 500000000ull, &idx) != DMSYNC_ALERTED) err++;
+    pthread_join(wsin, NULL);
+    darwin_msync_free_slot(srv, al); darwin_msync_free_slot(srv, mtx);
+    darwin_msync_free_slot(srv, ev); darwin_msync_free_slot(srv, blk);
+    return err;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     int fails = 0;
@@ -723,6 +806,13 @@ int main(void) {
         }
         if (t11) { fprintf(stderr, "[FAIL] T11_REUSED_DIRTY_FD: fails=%d\n", t11); fails++; }
         else     { printf("[PASS] T11_REUSED_DIRTY_FD: reused 0xFF-filled shm fd zeroed cleanly\n"); }
+    }
+
+    /* T12: Kind 6A hardening regressions (WaitAll wake steal, pulse credits, tid=0, timeout wrap, abandon, alert pulse) */
+    {
+        int t12 = run_t12_hardening(srv, cli);
+        if (t12) { fprintf(stderr, "[FAIL] T12_HARDENING_REGRESSIONS: fails=%d\n", t12); fails++; }
+        else     { printf("[PASS] T12_HARDENING_REGRESSIONS: WaitAll wake isolation, pulse credits, tid=0, timeout wrap, abandon, alert pulse exact\n"); }
     }
 
     darwin_msync_destroy(cli);
