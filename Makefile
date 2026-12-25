@@ -468,7 +468,7 @@ $(CAST_DYLIB_DIR)/vol.bsmith: $(OBJ)/casts_bs_cast_vol.o $(CAST_PLUGIN_OBJ) $(OB
 		-Wl,-exported_symbols_list,casts/src/bs_cast_entry.exp -o $@ $(OBJ)/casts_bs_cast_vol.o $(CAST_PLUGIN_OBJ) $(OBJ)/c_entry_vol.o $(LIB_HOST_DYLIB)
 	@codesign --force --sign - $@ >/dev/null 2>&1
 
-$(OBJ)/casts_%.o: casts/src/%.c casts/contract/bs_cast_vol.h anvil/contract/bs_anvil_cast_contract.h abi/bs_abi_handles.h bellows/contract/bs_bellows_mem_ops.h nibbler/contract/bs_nibbler.h | $(OBJ)
+$(OBJ)/casts_%.o: casts/src/%.c casts/contract/bs_cast_vol.h anvil/contract/bs_anvil_cast_contract.h abi/bs_abi_handles.h bellows/contract/bs_bellows_lock.h bellows/contract/bs_bellows_mem_ops.h nibbler/contract/bs_nibbler.h | $(OBJ)
 	$(CC) $(CFLAGS_OBJ) -fPIC $(INC_CASTS) -c $< -o $@
 
 $(LIB_CASTS): $(CASTS_OBJS)

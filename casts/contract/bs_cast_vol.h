@@ -42,7 +42,7 @@ typedef struct bs_cast_vol_deps {
     const bs_anvil_cast_contract_v1_t *cast_vt;       /* Required: bs_anvil_cast_get_contract_v1() */
     struct bs_nibbler                 *nibbler;       /* Optional write-only Nibbler tap */
     bs_mem_t                          *host_mem;      /* Optional Bellows host-memory handle */
-    uint32_t                           scratch_bytes; /* 0 -> BS_CAST_VOL_DEFAULT_SCRATCH_SZ */
+    uint32_t                           scratch_bytes; /* 0 -> 2 MiB default; non-zero clamped >= 4096B (256B-aligned) */
     uint32_t                           reserved;
 } bs_cast_vol_deps_t;
 
