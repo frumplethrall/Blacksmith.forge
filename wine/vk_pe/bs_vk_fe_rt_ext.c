@@ -178,25 +178,33 @@ static void vk_rt_fill_build_desc(const VkAccelerationStructureBuildGeometryInfo
     }
 }
 
+typedef struct vk_rt_as_addr_ent {
+    uint64_t addr;
+    uint32_t gen;
+} vk_rt_as_addr_ent_t;
+
 typedef struct vk_rt_inst_state {
-    uint64_t         *as_gpu_addr;
-    volatile int32_t  deferred_op_seq;
+    bs_vk_mutex_t        addr_lock;
+    vk_rt_as_addr_ent_t *as_gpu_addr;
+    volatile int32_t     deferred_op_seq;
 } vk_rt_inst_state_t;
 
 static void *vk_rt_inst_ctor(void) {
     vk_rt_inst_state_t *st = (vk_rt_inst_state_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*st));
     if (!st) return NULL;
-    st->as_gpu_addr = (uint64_t *)bs_mem_host_calloc(NULL, BS_CORE_RT_MAX_ACCEL_STRUCTS, sizeof(uint64_t));
+    st->as_gpu_addr = (vk_rt_as_addr_ent_t *)bs_mem_host_calloc(NULL, BS_CORE_RT_MAX_ACCEL_STRUCTS, sizeof(*st->as_gpu_addr));
     if (!st->as_gpu_addr) {
         bs_mem_host_free(NULL, st);
         return NULL;
     }
+    bs_vk_mutex_init(&st->addr_lock);
     st->deferred_op_seq = 1;
     return st;
 }
 static void vk_rt_inst_dtor(void *p) {
     vk_rt_inst_state_t *st = (vk_rt_inst_state_t *)p;
     if (!st) return;
+    bs_vk_mutex_destroy(&st->addr_lock);
     bs_mem_host_free(NULL, st->as_gpu_addr);
     bs_mem_host_free(NULL, st);
 }
@@ -260,7 +268,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateAccelerationStructureKHR(
                                   slot, 0u, (uint32_t)VK_ERROR_OUT_OF_DEVICE_MEMORY);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    if (rst) __atomic_store_n(&rst->as_gpu_addr[slot], 0ull, __ATOMIC_RELAXED);
+    if (rst) {
+        bs_vk_mutex_lock(&rst->addr_lock);
+        rst->as_gpu_addr[slot].addr = 0ull;
+        rst->as_gpu_addr[slot].gen  = gen;
+        bs_vk_mutex_unlock(&rst->addr_lock);
+    }
 
     vk_rt_ctrl_pkt_t pkt;
     (void)bs_mem_zero(NULL, &pkt, sizeof(pkt));
@@ -295,7 +308,12 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyAccelerationStructureKHR(
     (void)bs_vk_client_send_pkt(cli, VK_KIND_RT_CTRL, &pkt, (uint32_t)sizeof(pkt));
     vk_rt_inst_state_t *rst = vk_rt_inst(device);
     if (rst) {
-        __atomic_store_n(&rst->as_gpu_addr[slot], 0ull, __ATOMIC_RELAXED);
+        bs_vk_mutex_lock(&rst->addr_lock);
+        if (rst->as_gpu_addr[slot].gen == gen) {
+            rst->as_gpu_addr[slot].addr = 0ull;
+            rst->as_gpu_addr[slot].gen  = 0u;
+        }
+        bs_vk_mutex_unlock(&rst->addr_lock);
     }
 }
 
@@ -307,13 +325,19 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetAccelerationStructureDeviceAddressKHR
     if (slot == 0u || slot >= BS_CORE_RT_MAX_ACCEL_STRUCTS) return 0ull;
     vk_rt_inst_state_t *rst = vk_rt_inst(device);
     if (rst) {
-        uint64_t cached = __atomic_load_n(&rst->as_gpu_addr[slot], __ATOMIC_RELAXED);
+        bs_vk_mutex_lock(&rst->addr_lock);
+        uint64_t cached = (rst->as_gpu_addr[slot].gen == gen) ? rst->as_gpu_addr[slot].addr : 0ull;
+        bs_vk_mutex_unlock(&rst->addr_lock);
         if (cached != 0ull) return cached;
     }
     vk_ans_sync_pkt_t ans;
     if (bs_vk_fe_ask_query(device, VK_ASK_RT_AS_ADDR, slot, gen, 0ull, NULL, &ans, (uint32_t)sizeof(ans)) &&
         ans.committed_fn != 0ull) {
-        if (rst) __atomic_store_n(&rst->as_gpu_addr[slot], ans.committed_fn, __ATOMIC_RELAXED);
+        if (rst) {
+            bs_vk_mutex_lock(&rst->addr_lock);
+            if (rst->as_gpu_addr[slot].gen == gen) rst->as_gpu_addr[slot].addr = ans.committed_fn;
+            bs_vk_mutex_unlock(&rst->addr_lock);
+        }
         return ans.committed_fn;
     }
     return VK_RT_AS_ADDR_BASE + (uint64_t)slot;
@@ -346,6 +370,9 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBuildAccelerationStructuresKHR(
                 vk_rt_fill_blas_geoms_arr(&pInfos[i], NULL, ppBuildRangeInfos ? ppBuildRangeInfos[i] : NULL,
                                           (bs_core_rt_tri_geom_t *)guma, c->build_desc.geom_count);
             } else {
+                bs_vk_fe_nibbler_emit_dev(bs_vk_fe_cmdbuf_dev(commandBuffer), VK_FE_NIB_VK_ERROR,
+                                          VK_FE_OP_STAGING_ALLOC, alloc_sz, c->build_desc.geom_count,
+                                          (uint32_t)VK_ERROR_OUT_OF_HOST_MEMORY);
                 c->build_desc.geom_count = 0u;
             }
         }
