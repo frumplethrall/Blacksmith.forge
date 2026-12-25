@@ -79,10 +79,11 @@ void     bs_win_hotkeys_copy_validated(bs_window_hotkey_table_t *dst,
 uint16_t bs_win_mods_from_nsevent_flags(uintptr_t raw_flags);
 uint32_t bs_win_hotkeys_match(const bs_window_hotkey_table_t *table,
                               uint16_t keycode, uint16_t mods);
-void     bs_win_patron_hotkeys_init(bs_window_patron_hotkey_table_t *out);
-void     bs_win_patron_hotkeys_copy_validated(bs_window_patron_hotkey_table_t *dst,
-                                              const bs_window_patron_hotkey_table_t *src);
-int      bs_win_patron_hotkeys_match(const bs_window_patron_hotkey_table_t *table,
+void    *bs_win_patron_hotkeys_alloc(void);
+void     bs_win_patron_hotkeys_free(void *table);
+void     bs_win_patron_hotkeys_init(void *out);
+void     bs_win_patron_hotkeys_copy_validated(void *dst, const void *src);
+int      bs_win_patron_hotkeys_match(const void *table,
                                      uint16_t keycode, uint16_t mods,
                                      bs_patron_hotkey_event_t *out_ev);
 
