@@ -117,13 +117,15 @@ def check_dylib_deps_and_versions():
         "build/runtime/bin/blacksmith_vk_khronos.bsmith",
         "build/runtime/Casts/vol.bsmith",
         "build/runtime/bin/bs_forge_ingress.so",
-        "build/runtime/bin/drv/aarch64-unix/wineblacksmith.so",
     ):
         if not os.path.isfile(bsmith):
             continue
         ol = run_cmd(["otool", "-L", bsmith])
         if ol.returncode != 0 or want_macho not in ol.stdout:
             sys.exit(f"[FAIL] Gate A24b: {bsmith} missing Mach-O version {want_macho}:\n{ol.stdout}")
+
+    if os.path.exists("build/runtime/bin/drv") or os.path.exists("build/runtime/Shelves/shelf_wine1123"):
+        sys.exit("[FAIL] Gate A24b: Vineyard LGPL Wine driver or shelf_wine1123 leaked into Forge build/runtime/")
 
     vfile = os.path.join(PAYLOAD_DIR, "VERSION")
     if not os.path.isfile(vfile) or open(vfile, encoding="utf-8").read().strip() != want_ver:
